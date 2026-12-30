@@ -20,6 +20,7 @@ priv const GET_OBJECT: u32 = 17
 priv const COMMIT: u32 = 18
 priv const MANIFEST: u32 = 19
 priv const FORK: u32 = 20
+priv const PUT_DOWNLOAD: u32 = 21
 
 priv const PUSH_DENIED: str = "ichor.run accepts pushes through your local Ichor node. Install: curl -fsSL https://ichor.run/install | sh\n"
 priv const PRIVATE: str = "private, no-store"
@@ -51,6 +52,7 @@ priv layer HubApp(cfg: Config): http.App needs { std.sys.Fs, std.sys.Clock, netf
         b.add(.Post, "/v1/sync/commit", COMMIT)?
         b.add(.Get, "/v1/sync/repos/{owner}/{repo}/manifest", MANIFEST)?
         b.add(.Post, "/hub/{owner}/{repo}/fork", FORK)?
+        b.add(.Put, "/v1/hub/downloads/{file}", PUT_DOWNLOAD)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -67,6 +69,7 @@ priv layer HubApp(cfg: Config): http.App needs { std.sys.Fs, std.sys.Clock, netf
             ROBOTS => http.Response.text(200, "User-agent: *\nAllow: /\nDisallow: /v1/\nDisallow: /hub/\nDisallow: /diff\nDisallow: /archive\n").with_content_type(PLAIN)
             INSTALL => http.Response.text(200, installer(cfg.public_url)).with_content_type(PLAIN)
             DOWNLOAD => download(cfg, req.param(0) ?? "")
+            PUT_DOWNLOAD => put_download(cfg, req, req.param(0) ?? "")
             RECEIVE => deny_push()
             id if id == http.NO_ROUTE => http.unmatched_response(req) ?? http.Response.status(404)
             _ => catalog(cfg, req, std.sys.Clock.wall().ns / 1_000_000_000) ?? http.Response.error_json(500, "hub_error", "Hub catalog unavailable.")
@@ -103,16 +106,42 @@ printf 'Installed %s/ichor. Add %s to PATH if needed.\\n' "$$bin" "$$bin"
 """
 }
 
+priv fn allowed_download(file: str) -> bool {
+    file == "Ichor.dmg" || file == "ichor-cli-darwin-arm64" || file == "ichor-cli-darwin-amd64" ||
+        file == "ichor-cli-linux-arm64" || file == "ichor-cli-linux-amd64"
+}
+
 priv fn download(cfg: Config, file: str) -> http.Response needs { std.sys.Fs } {
+    if !allowed_download(file) { return http.Response.status(404) }
     let dmg = file == "Ichor.dmg"
-    if !dmg && file != "ichor-cli-darwin-arm64" && file != "ichor-cli-darwin-amd64" &&
-        file != "ichor-cli-linux-arm64" && file != "ichor-cli-linux-amd64" { return http.Response.status(404) }
-    if (try std.sys.Fs.read("${cfg.downloads}/$file")) is .Ok(bytes) {
-        return http.Response.bytes(200, move bytes).with_content_type(if dmg { "application/x-apple-diskimage" } else { "application/octet-stream" })
-            .with_header("Content-Disposition", "attachment; filename=\"$file\"")
+    let ctype = if dmg { "application/x-apple-diskimage" } else { "application/octet-stream" }
+    for path in ["${cfg.downloads}/$file", "${cfg.brand}/downloads/$file"] {
+        if (try std.sys.Fs.read(path)) is .Ok(bytes) {
+            return http.Response.bytes(200, move bytes).with_content_type(ctype)
+                .with_header("Content-Disposition", "attachment; filename=\"$file\"")
+        }
     }
     if dmg && !cfg.dmg_url.is_empty() { return http.Response.empty(302).with_header("Location", cfg.dmg_url) }
     http.Response.text(404, r##"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Download unavailable - Ichor</title><style>body{margin:12vh auto;padding:24px;max-width:38rem;background:#0a0a0a;color:#f7f1e5;font:18px/1.6 system-ui}a{color:#ffce78}</style><a href="/">ichor.run</a><h1>This download is not available yet.</h1><p>Install the CLI with the <a href="/install">install script</a> or check <a href="https://github.com/Ichor-run/ichor/releases">GitHub Releases</a>.</p></html>"##).with_content_type(HTML)
+}
+
+priv fn put_download(cfg: Config, req: http.Request, file: str) -> http.Response needs { std.sys.Fs, netffi.RawNet } {
+    if cfg.admin_token.is_empty() { return http.Response.error_json(403, "disabled", "Release uploads are disabled.") }
+    let hdr = req.header("authorization") ?? ""
+    let tok = hdr.strip_prefix("Bearer ") ?? ""
+    if tok.is_empty() || !std.crypto.ct_eq(std.bytes.of_str(tok), std.bytes.of_str(cfg.admin_token)) {
+        return http.Response.error_json(403, "forbidden", "Invalid hub admin token.")
+    }
+    if !allowed_download(file) { return http.Response.error_json(400, "invalid_file", "Unsupported download artifact name.") }
+    let body = req.body_bytes()
+    if body.is_empty() { return http.Response.error_json(400, "empty_body", "Artifact body cannot be empty.") }
+    let sha = netffi.sha256_hex(body) ?? return http.Response.error_json(500, "hash_error", "Failed to hash artifact.")
+    let _ = try std.sys.Fs.make_dir_all(cfg.downloads)
+    if (try std.sys.Fs.write_atomic("${cfg.downloads}/$file", body)) is .Err(_) {
+        return http.Response.error_json(500, "write_error", "Failed to persist release artifact.")
+    }
+    let sz = body.len()
+    http.Response.text(201, "{\"ok\":true,\"file\":\"$file\",\"bytes\":$sz,\"sha256\":\"$sha\"}").with_content_type("application/json")
 }
 
 priv fn deny_push() -> http.Response {

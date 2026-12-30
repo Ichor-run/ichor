@@ -69,12 +69,16 @@ const ROUTE_GITHUB_RULE_DELETE: u32 = 30
 const ROUTE_GITHUB_QUICK_ALLOC: u32 = 31
 const ROUTE_GITHUB_TEST_ROUTE: u32 = 32
 const ROUTE_API_ROUTE: u32 = 33
+const ROUTE_REPO_CI_TOGGLE: u32 = 137
+const ROUTE_SYNC_POLL_HUB: u32 = 138
 
 pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     register_forge_routes(mut b)?
     register_ci_routes(mut b)?
     register_settings_routes(mut b)?
     register_onboarding_routes(mut b)?
+    b.add(.Post, "/repos/{owner}/{repo}/ci-toggle", ROUTE_REPO_CI_TOGGLE)?
+    b.add(.Post, "/api/sync/poll-hub", ROUTE_SYNC_POLL_HUB)?
     b.add(.Get, "/healthz", ROUTE_HEALTH)?
     b.add(.Get, "/", ROUTE_OVERVIEW)?
     b.add(.Get, "/policy", ROUTE_POLICY_GET)?
@@ -138,9 +142,10 @@ pub layer PortalApp(defaults: PortalConfig): http.App needs { std.sys.Fs, std.sy
             defer store.close()
             return agent_route(mut store, req, now_s)
         }
-        if rid == ROUTE_SHELL_STATE || (rid >= ROUTE_SYNC_PUBLISH && rid <= ROUTE_SYNC_STATUS) {
+        if rid == ROUTE_SHELL_STATE || rid == ROUTE_SYNC_POLL_HUB || (rid >= ROUTE_SYNC_PUBLISH && rid <= ROUTE_SYNC_STATUS) {
             if !user.authenticated { return http.Response.status(401) }
             if !user.is_admin { return http.Response.status(403) }
+            if rid == ROUTE_SYNC_POLL_HUB { return poll_hub(cfg, now_s) }
             if rid != ROUTE_SHELL_STATE { return sync_route(cfg, req, now_s) }
         }
         let missing = rid == http.NO_ROUTE
@@ -512,6 +517,122 @@ pub layer PortalApp(defaults: PortalConfig): http.App needs { std.sys.Fs, std.sy
             _ => http.Response.status(404)
         }
     }
+}
+
+pub fn hub_poll_backoff_secs(consecutive_failures: u64) -> i64 {
+    match consecutive_failures {
+        0 => 30
+        1 => 60
+        2 => 120
+        _ => 300
+    }
+}
+
+pub fn run_hub_poll_step(cfg: PortalConfig, now_s: i64)
+    -> bool needs { std.sys.Fs, std.sys.Clock, netffi.RawNet, netffi.Transport } {
+    let live = effective_portal_config(cfg)
+    if live.settings_unavailable { return false }
+    if !paired_hub(live) { return true }
+    let response = poll_hub(live, now_s)
+    response.status >= 200 && response.status < 300
+}
+
+priv fn poll_hub(cfg: PortalConfig, now: i64)
+    -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet, netffi.Transport } {
+    let headers = hub_headers(cfg, false)
+    if !paired_hub(cfg) || headers.is_empty() { return http.Response.error_json(409, "unpaired", "Pair this node first.") }
+    let local = ichor_sync.SyncLocalStore.open_and_migrate(cfg.db_path) ?? return http.Response.status(500)
+    defer local.close()
+    let fs = forge.ForgeStore.open(cfg.db_path) ?? return http.Response.status(500)
+    defer fs.close()
+    let hub = hub_url(cfg)
+    let node = if cfg.ichor_hub_node_id.is_empty() {
+        netffi.hex_encode(std.crypto.sha256(std.bytes.of_str(cfg.ichor_hub_node_token)))
+    } else { cfg.ichor_hub_node_id.clone() }
+    let response = netffi.Transport.request("GET", "$hub/v1/hub/nodes/poll", headers, "", 15000) ?? return sync_error("Hub unavailable.")
+    if response.status != 200 { return sync_error("Hub poll failed.") }
+    let events = std.json.decode<Vec<sync_protocol.OutboundEnvelope>>(response.body) ?? return sync_error("Malformed hub poll.")
+    let pending = local.receive_forks(hub, node, events) ?? return http.Response.status(500)
+    let applied = 0u64
+    let code = 200u16
+    for event in pending {
+        let result = consume_fork(mut fs, cfg, event, now)
+        if result == 200 { applied += 1 }
+        if result < 500 { local.finish_fork(hub, node, event.id) ?? return http.Response.status(500) }
+        code = std.num.max(code, result)
+    }
+    http.Response.text(code, "{\"ok\":${code == 200},\"forks\":$applied,\"failed\":${pending.len() - applied}}")
+        .with_content_type("application/json")
+}
+
+priv fn consume_fork(mut fs: forge.ForgeStore, cfg: PortalConfig, event: sync_protocol.OutboundEnvelope, now: i64)
+    -> u16 needs { std.sys.Fs, std.sys.Clock, netffi.RawNet, netffi.Transport } {
+    let intent = std.json.decode<sync_protocol.ForkIntent>(event.payload_json) ?? return 422
+    if !forge.valid_slug(intent.source_owner) || !forge.valid_slug(intent.source_name) ||
+        !forge.valid_slug(intent.target_owner) || !forge.valid_slug(intent.target_name) ||
+        !forge.valid_slug(intent.source_repo_id) || !forge.valid_slug(event.repo_id) || event.repo_id == intent.source_repo_id ||
+        intent.id.is_empty() || intent.id != event.id || intent.snapshot_seq < 1 || intent.target_node_id.is_empty() ||
+        (!cfg.ichor_hub_node_id.is_empty() && intent.target_node_id != cfg.ichor_hub_node_id) { return 422 }
+    let existing = fs.get_repo(intent.target_owner, intent.target_name) ?? return 500
+    let previous = sync_base(cfg, existing) ?? return 500
+    if existing is .Some(repo) {
+        if repo.fork_of_id != intent.source_repo_id || (!repo.home_node_id.is_empty() && repo.home_node_id != intent.target_node_id) { return 409 }
+        if !previous.id.is_empty() && previous.id != event.repo_id { return 409 }
+    }
+    let .Ok(.Some(source)) = remote_snapshot(cfg, intent.source_owner, intent.source_name, 0) else { return 502 }
+    let m = source.manifest
+    if m.repo_id != intent.source_repo_id || m.visibility != "public" || m.seq < intent.snapshot_seq { return 422 }
+    if m.seq > intent.snapshot_seq {
+        let .Ok(.Some(target)) = remote_snapshot(cfg, intent.target_owner, intent.target_name, 0) else { return 502 }
+        if target.manifest.repo_id != event.repo_id || target.manifest.home_node_id != intent.target_node_id ||
+            target.manifest.seq != 1 || target.manifest.visibility != "public" { return 409 }
+        m = target.manifest.clone()
+    } else {
+        m.repo_id = event.repo_id.clone()
+        m.owner = intent.target_owner.clone()
+        m.name = intent.target_name.clone()
+        m.home_node_id = intent.target_node_id.clone()
+        m.seq = 1
+        m.epoch = 1
+        m.base_root = ""
+        m.published_at = intent.created_at
+        m.journal_root = sync_protocol.merkle_leaf_hash(sync_protocol.canonical_record(m))
+    }
+    if previous.seq == m.seq && previous.root != m.journal_root { return 409 }
+    let branch = m.projection.default_branch
+    if !(m.refs.any { ref => !ref.tombstone && ref.name == "refs/heads/$branch" && ref.oid == m.projection.head_oid }) { return 422 }
+    let nonce = netffi.random_hex(16) ?? return 500
+    let dir = ci_file(cfg, "fork-$nonce")
+    std.sys.Fs.create_dir_mode(dir, 0o700) ?? return 500
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let bundles: Vec<str> = []
+    for bundle in m.bundles {
+        let file = "$dir/${bundles.len()}.bundle"
+        if !download_bundle(cfg, bundle, file) { return 502 }
+        bundles.push(file)
+    }
+    for obj in m.lfs_objects {
+        if !download_object(cfg, obj.oid, obj.size_bytes, "$dir/${obj.oid}") { return 502 }
+    }
+    let repo = match existing {
+        .Some(r) => r.clone()
+        .None => forge.init_bare_fork(cfg.forge_storage, m.owner, m.name, branch, now) ?? return 500
+    }
+    let registered = existing.is_some()
+    defer { if !registered { let _ = try std.sys.Fs.remove_tree(repo.disk_path) } }
+    if !registered && !forge_http.install_proc_receive_hook(cfg.forge_storage.hooks_dir, repo.disk_path) { return 500 }
+    let result = ichor_sync.reconcile_hub_snapshot(repo.disk_path, bundles, m.refs) ?? return 502
+    if result.conflicts > 0 { return 409 }
+    if !registered {
+        let _ = fs.create_fork_repository(repo, intent.source_repo_id) ?? return 500
+        registered = true
+    }
+    for obj in m.lfs_objects {
+        let bytes = std.sys.Fs.read("$dir/${obj.oid}") ?? return 500
+        forge.lfs_put_object(mut fs, cfg.forge_storage, repo.id, obj.oid, obj.size_bytes, bytes) ?? return 500
+    }
+    if previous.seq == 0 && !record_snapshot(cfg, repo, m, "", now) { return 500 }
+    200
 }
 
 /// 5-second background tick loop:

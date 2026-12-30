@@ -7,6 +7,7 @@ priv struct Config {
     brand: str = "docs/brand"
     downloads: str = ""
     dmg_url: str = ""
+    admin_token: str = ""
     public_url: str = "https://ichor.run"
 }
 
@@ -51,6 +52,7 @@ pub fn main() -> u8 {
         cfg.brand = env("ICHOR_HUB_BRAND_DIR", cfg.brand)
         cfg.downloads = env("ICHOR_HUB_DOWNLOAD_DIR", cfg.downloads)
         cfg.dmg_url = env("ICHOR_HUB_DMG_URL", "")
+        cfg.admin_token = env("ICHOR_HUB_ADMIN_TOKEN", "")
         let url = env("ICHOR_HUB_PUBLIC_URL", cfg.public_url)
         cfg.public_url = url.strip_suffix("/") ?? url
         let opts = http.ServeOptions {

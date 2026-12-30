@@ -355,6 +355,23 @@ pub fn ForgeStore.create_repo(mut s: ForgeStore, v: Repo) needs { std.sys.Fs } f
     )?
 }
 
+pub fn init_bare_fork(config: ForgeStorageConfig, owner: str, name: str, branch: str, now_s: i64)
+    -> Repo needs { std.sys.Fs, netffi.RawNet } fails { Error } {
+    if !valid_slug(owner) || !valid_slug(name) || branch.is_empty() || branch.starts_with("-") || branch == "HEAD" || branch.contains("\x00") {
+        fail Error.Invalid { detail: "invalid fork identity or branch" }
+    }
+    let id = new_id()?
+    let shard = "${config.repos_dir}/${id[0..2]}"
+    let disk = "$shard/$id.git"
+    std.sys.Fs.make_dir_all(shard) catch { _ => fail Error.Io { detail: "cannot create repository shard" } }
+    std.sys.Fs.create_dir(disk) catch { _ => fail Error.Io { detail: "cannot reserve fork path" } }
+    errdefer { let _ = try std.sys.Fs.remove_tree(disk) }
+    let _ = git_text(disk, ["check-ref-format", "refs/heads/$branch"], "")?
+    init_bare(disk, branch, config.hooks_dir)?
+    Repo { id, owner: owner.clone(), name: name.clone(), default_branch: branch.clone(), disk_path: disk.clone(),
+        created_at: now_s, updated_at: now_s, ci_enabled: false }
+}
+
 pub fn ForgeStore.create_fork_repository(mut s: ForgeStore, repo: Repo, fork_of_id: str) -> Repo needs { std.sys.Fs } fails { Error } {
     if fork_of_id.is_empty() || fork_of_id == repo.id { fail Error.Invalid { detail: "invalid fork source" } }
     let forked = Repo { fork_of_id: fork_of_id.clone(), ci_enabled: false, ..repo.clone() }
@@ -362,15 +379,21 @@ pub fn ForgeStore.create_fork_repository(mut s: ForgeStore, repo: Repo, fork_of_
     forked
 }
 
+pub fn ForgeStore.set_repo_ci_enabled(mut s: ForgeStore, repo_id: str, enabled: bool, now_s: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    let changed = s.db.exec_params("UPDATE forge_repos SET ci_enabled=?, updated_at=? WHERE id=?",
+        [bool_val(enabled), int_val(now_s), text_val(repo_id)]) catch { e => fail Error.Db { detail: "write: $e" } }
+    changed == 1
+}
+
 pub fn ForgeStore.update_repo(mut s: ForgeStore, v: Repo) needs { std.sys.Fs } fails { Error } {
     if !valid_slug(v.owner) || !valid_slug(v.name) || !valid_slug(v.id) { fail Error.Invalid { detail: "invalid repo identity" } }
     execute_sql(mut s,
-        "UPDATE forge_repos SET owner=?, name=?, description=?, visibility=?, default_branch=?, mirror_url=?, mirror_mode=?, mirror_branch_filter=?, disable_github_actions=?, merge_strategy=?, updated_at=?, ci_enabled=CASE WHEN ?<>'' AND fork_of_id<>? THEN 0 ELSE ? END, fork_of_id=?, pool_id=?, home_node_id=?, sync_mode=?, ref_epoch=? WHERE id=?",
+        "UPDATE forge_repos SET owner=?, name=?, description=?, visibility=?, default_branch=?, mirror_url=?, mirror_mode=?, mirror_branch_filter=?, disable_github_actions=?, merge_strategy=?, updated_at=?, ci_enabled=CASE WHEN ?<>'' AND fork_of_id<>? THEN 0 ELSE ci_enabled END, fork_of_id=?, pool_id=?, home_node_id=?, sync_mode=?, ref_epoch=? WHERE id=?",
         [
             text_val(v.owner), text_val(v.name), text_val(v.description),
             text_val(v.visibility), text_val(v.default_branch), text_val(v.mirror_url),
             text_val(v.mirror_mode), text_val(v.mirror_branch_filter), bool_val(v.disable_github_actions),
-            text_val(v.merge_strategy), int_val(v.updated_at), text_val(v.fork_of_id), text_val(v.fork_of_id), bool_val(v.ci_enabled),
+            text_val(v.merge_strategy), int_val(v.updated_at), text_val(v.fork_of_id), text_val(v.fork_of_id),
             text_val(v.fork_of_id), text_val(v.pool_id), text_val(v.home_node_id), text_val(v.sync_mode), int_val(v.ref_epoch), text_val(v.id),
         ],
     )?

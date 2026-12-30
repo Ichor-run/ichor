@@ -15,7 +15,8 @@ COPY workspace.blood package.lock ./
 COPY pkg/ pkg/
 COPY app/ app/
 RUN blood pkg fetch && mkdir -p /out \
-    && BLOOD_CPU=generic blood build ichor_hub.main --release -o /out/ichor-hub
+    && BLOOD_CPU=generic blood build ichor_hub.main --release -o /out/ichor-hub \
+    && BLOOD_CPU=generic blood build ichor_cli.main --release -o /out/ichor-cli-linux-amd64
 
 FROM ubuntu:24.04
 
@@ -24,7 +25,9 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     && rm -rf /var/lib/apt/lists/* && mkdir -p /data
 
 WORKDIR /app
+RUN mkdir -p /app/downloads
 COPY --from=builder /out/ichor-hub /app/ichor-hub
+COPY --from=builder /out/ichor-cli-linux-amd64 /app/downloads/ichor-cli-linux-amd64
 COPY docs/brand/favicon.svg docs/brand/og-image.jpg LICENSE THIRD-PARTY-NOTICES.md /app/
 ENV ICHOR_HUB_DATA_DIR=/data ICHOR_HUB_BRAND_DIR=/app PORT=8080
 EXPOSE 8080

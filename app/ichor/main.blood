@@ -101,6 +101,8 @@ pub fn main() -> u8 {
             defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move hooks) }
             if (try ready.recv()) is .Ok(handle) {
                 defer handle.release()
+                let poller = fork { poll_hub_loop(cfg, handle) }
+                defer { std.tasks.Task.join_ok(move poller) }
                 defer handle.shutdown()
                 serve_portal(cfg, port.to_u16(), handle)
             } else {
@@ -149,6 +151,19 @@ priv fn serve_hooks(db: str, secret: str, ready: std.sync.Channel<http.ServerHan
     }
 }
 
+priv fn poll_hub_loop(cfg: portal.PortalConfig, handle: http.ServerHandle)
+    needs { std.sys.Fs, std.sys.Clock, netffi.RawNet, netffi.Transport } {
+    let failures: u64 = 0
+    while !handle.is_done() {
+        for _ in 0..portal.hub_poll_backoff_secs(failures).to_u64() {
+            std.sys.Clock.sleep(std.time.seconds(1))
+            if handle.is_done() { return }
+        }
+        let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+        if portal.run_hub_poll_step(cfg, now_s) { failures = 0 } else { failures += 1 }
+    }
+}
+
 priv fn serve_portal(settings: portal.PortalConfig, port: u16, handle: http.ServerHandle) -> u8
     needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, netffi.RawNet, netffi.Transport, netffi.Rs256 } {
     let cfg = settings.clone()
@@ -161,10 +176,12 @@ priv fn serve_portal(settings: portal.PortalConfig, port: u16, handle: http.Serv
         tick_ms: .Some(5_000),
     }
     provide { portal.PortalApp(cfg.clone()) } {
-        let result: Option<()> = try http.serve_with(port, opts) { tick_num =>
+        let tick_count: u64 = 0
+        let result: Option<()> = try http.serve_with(port, opts) { _ =>
             if handle.is_done() { http.TickAction.Stop } else {
+                tick_count += 1
                 let live = portal.effective_portal_config(cfg)
-                if !live.settings_unavailable { portal.run_control_tick(live, tick_num) }
+                if !live.settings_unavailable { portal.run_control_tick(live, tick_count) }
                 http.TickAction.Continue
             }
         }

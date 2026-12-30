@@ -367,7 +367,14 @@ INSERT INTO forge_repos VALUES ('old','org','demo','','private','main','','none'
             assert false
             return
         }
-        assert updated.ci_enabled && updated.ref_epoch == 5 && updated.sync_mode == "private_mirror"
+        assert !updated.ci_enabled && updated.ref_epoch == 5 && updated.sync_mode == "private_mirror"
+        assert !s.set_repo_ci_enabled("missing", true, 10)?
+        assert s.set_repo_ci_enabled(updated.id, true, 11)?
+        let enabled = s.get_repo_by_id(updated.id)? ?? fail Error.Invalid { detail: "missing fork" }
+        assert enabled.ci_enabled && enabled.updated_at == 11
+        updated.description = "new description"
+        s.update_repo(updated)?
+        assert (s.get_repo_by_id(updated.id)? ?? Repo { ci_enabled: false }).ci_enabled
         forked.sync_mode = "invalid"
         assert (try s.update_repo(forked)).is_err()
     }

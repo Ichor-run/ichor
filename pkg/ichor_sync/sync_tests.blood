@@ -144,6 +144,16 @@ test "cable pull, durable browser, fork, plain clone, empty restore and offline 
         assert fork.snapshot_seq == 1 && hub.stored_bytes()? == bytes
         let queue = hub.outbound("m")?
         assert queue.len() == 1 && queue[0].verb is .ForkRequested
+        let pending = restarted.receive_forks("hub", "m", queue)?
+        assert pending.len() == 1 && pending[0].id == fork.id
+        let inbox = SyncLocalStore.open_and_migrate(local_db)?
+        defer inbox.close()
+        assert inbox.receive_forks("hub", "n", [])?.is_empty()
+        assert inbox.receive_forks("other", "m", [])?.is_empty()
+        assert inbox.receive_forks("hub", "m", [])?.len() == 1
+        assert inbox.receive_forks("hub", "m", queue)?.len() == 1
+        inbox.finish_fork("hub", "m", fork.id)?
+        assert restarted.receive_forks("hub", "m", [])?.is_empty()
         let copy = hub.get_snapshot("target", "copy")? ?? fail forge.Error.Invalid { detail: "fork" }
         assert copy.owner == "target" && copy.home_node_id == "m" && copy.projection.head_oid == tip
         assert hub.pinned_path(copy.repo_id, lfs)? == hub.pinned_path("r", lfs)?

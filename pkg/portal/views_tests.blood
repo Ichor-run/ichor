@@ -664,6 +664,56 @@ test "repo tabs render and escape names, paths and content" {
     }
 }
 
+/// The code tab of a fork, or of a plain repo when `fork_of_id` is empty.
+priv fn fork_page(is_admin: bool, guest: bool, fork_of_id: str, ci_enabled: bool) -> str needs { std.sys.Fs } fails { core.StoreError } {
+    let repo = RepoCardView { fork_of_id: fork_of_id.clone(), ci_enabled, ..test_repo("flame", "public") }
+    render_repo_detail_page(viewer_badges(seeded_snapshot()?, is_admin), repo, "code", "main", "", [], "", "", [], [], [], guest, "", "")
+}
+
+test "a fork says its checks are off and only an admin can turn them on" {
+    provide { std.sys.MemFs } {
+        for is_admin in [true, false] {
+            let html = fork_page(is_admin, false, "r0", false)?
+            assert_document(html)
+            assert count_of(html, "<h2>Checks are off on this fork</h2>") == 1
+            assert html.contains("Forked code stays off until an admin approves it")
+            assert count_of(html, "/ci-toggle") == if is_admin { 1 } else { 0 }
+            assert html.contains("Enable checks</button>") == is_admin
+            assert !html.contains("Disable checks")
+        }
+        let html = fork_page(true, false, "r0", false)?
+        assert_form(html, "/repos/acme/flame/ci-toggle", ["ci_enabled"])
+        assert html.contains("<form method=\"post\" action=\"/repos/acme/flame/ci-toggle\"><input type=\"hidden\" name=\"ci_enabled\" value=\"1\">")
+    }
+}
+
+test "a fork with checks on lets only an admin turn them off again" {
+    provide { std.sys.MemFs } {
+        let html = fork_page(true, false, "r0", true)?
+        assert_page(html, "/repos")
+        assert_form(html, "/repos/acme/flame/ci-toggle", ["ci_enabled"])
+        assert count_of(html, "/ci-toggle") == 1
+        assert html.contains("action=\"/repos/acme/flame/ci-toggle\"><input type=\"hidden\" name=\"ci_enabled\" value=\"0\">")
+        assert html.contains("<button class=\"quiet\">Disable checks</button>")
+        assert !html.contains("Checks are off on this fork")
+        let member = fork_page(false, false, "r0", true)?
+        assert_document(member)
+        assert !member.contains("/ci-toggle") && !member.contains("Disable checks")
+    }
+}
+
+test "the checks switch stays off plain repos and guest pages" {
+    provide { std.sys.MemFs } {
+        for on in [true, false] {
+            for html in [fork_page(true, false, "", on)?, fork_page(true, true, "r0", on)?] {
+                assert_document(html)
+                assert !html.contains("/ci-toggle")
+                assert !html.contains("Checks are off on this fork")
+            }
+        }
+    }
+}
+
 test "anonymous visitors can read and clone but see no controls" {
     provide { std.sys.MemFs } {
         for tab in ["code", "commits", "branches", "crs", "settings"] {
@@ -801,6 +851,25 @@ test "the rail says who is signed in, signs them out and returns to the same pag
         assert monogram("alex") == "A"
         assert short_name("Linux Host 1 (Local Linux)") == "Linux Host 1"
         assert monogram("\u{e9}va") == "\u{e9}"
+    }
+}
+
+test "everyone can reopen get started from the rail and the phone menu" {
+    provide { std.sys.MemFs } {
+        let snap = seeded_snapshot()?
+        for is_admin in [true, false] {
+            let badges = viewer_badges(snap, is_admin)
+            for html in [render_overview_v2(badges, snap, [], "", ""), render_pools_v2(badges, snap, "", "")] {
+                let rail = html.split("<nav class=\"rail\"")[1].split("</nav>")[0].clone()
+                assert count_of(rail, "<a href=\"/onboarding\">") == 1
+                assert rail.contains("<span>Get started</span></a>")
+            }
+            let page = render_onboarding_page(badges, OnboardingStateView {}, "", "")
+            assert_document(page)
+            assert count_of(page, "aria-current=\"page\"") == 1
+            assert page.contains("<a href=\"/onboarding\" aria-current=\"page\"")
+            assert page.contains("<summary aria-current=\"true\">")
+        }
     }
 }
 
@@ -1482,6 +1551,30 @@ test "the hero page tells the whole story and offers every way to install" {
     assert count_of(html, "name=\"viewport\"") == 1
     assert !html.contains("<form")
     assert !html.contains(" src=\"/")
+}
+
+test "the hero page sells nothing that is not live yet" {
+    let html = render_ichor_hero_page(HubHeroStats {}, [])
+    assert_document(html)
+    assert_ascii(html)
+    assert count_of(html, "<span class=\"soon\">Coming soon</span>") == 2
+    let sync = html.split("<h3>Private sync</h3>")[1].split("</li>")[0].clone()
+    assert sync.starts_with("<span class=\"soon\">Coming soon</span>")
+    assert sync.contains("Planned at $$8/mo and not on sale yet.")
+    assert !html.contains("<b>$$8/mo</b>")
+    let rise = html.split("<ol class=\"rise\">")[1].split("</ol>")[0].split("<li")
+    assert rise.len() == 4
+    for i in 1..3 {
+        assert rise[i].contains("<span class=\"st\">Live today</span>")
+        assert !rise[i].contains("Coming soon")
+    }
+    assert rise[1].contains("Your machines")
+    assert rise[2].contains("Add Azure or AWS")
+    assert rise[3].contains("<span class=\"soon\">Coming soon</span><h3>Ichor Cloud Burst</h3>")
+    assert rise[3].contains("Not live yet. One prepaid balance across Spot providers")
+    assert !rise[3].contains("Live today")
+    let open = html.split("<h3>Public repos</h3>")[1].split("</li>")[0].clone()
+    for part in ["<b>$$0</b>", "Live today", "1-click forks with checks off", "read-only git clone"] { assert open.contains(part) }
 }
 
 test "the hero page never shows a zero as a number to be proud of" {

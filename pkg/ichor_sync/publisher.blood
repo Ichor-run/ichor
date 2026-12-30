@@ -14,6 +14,10 @@ CREATE TABLE IF NOT EXISTS sync_repository (
 CREATE TABLE IF NOT EXISTS sync_outbox (
     id TEXT PRIMARY KEY, repo_id TEXT NOT NULL UNIQUE, proposal_json TEXT NOT NULL, created_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS sync_pending_fork (
+    hub TEXT NOT NULL, node_id TEXT NOT NULL, id TEXT NOT NULL, envelope_json TEXT NOT NULL,
+    PRIMARY KEY (hub,node_id,id)
+);
 CREATE TABLE IF NOT EXISTS sync_object (
     digest TEXT PRIMARY KEY, disk_path TEXT NOT NULL, size_bytes INTEGER NOT NULL
 );
@@ -27,6 +31,31 @@ COMMIT;
 }
 
 pub fn SyncLocalStore.close(move s: SyncLocalStore) needs { std.sys.Fs } { s.db.close() }
+
+pub fn SyncLocalStore.receive_forks(mut s: SyncLocalStore, hub: str, node_id: str, events: [sync_protocol.OutboundEnvelope])
+    -> Vec<sync_protocol.OutboundEnvelope> needs { std.sys.Fs } fails { forge.Error } {
+    if !events.is_empty() {
+        script(mut s.db, "BEGIN IMMEDIATE")?
+        errdefer { let _ = try script(mut s.db, "ROLLBACK") }
+        for event in events {
+            if !(event.verb is .ForkRequested) { continue }
+            let _ = write(mut s.db, "INSERT OR IGNORE INTO sync_pending_fork VALUES(?,?,?,?)",
+                [txt(hub), txt(node_id), txt(event.id), txt(std.json.encode(event))])?
+        }
+        script(mut s.db, "COMMIT")?
+    }
+    let rows = query(mut s.db, "SELECT envelope_json FROM sync_pending_fork WHERE hub=? AND node_id=? ORDER BY rowid",
+        [txt(hub), txt(node_id)])?
+    let pending: Vec<sync_protocol.OutboundEnvelope> = []
+    for i in 0..rows.len() {
+        pending.push(std.json.decode<sync_protocol.OutboundEnvelope>(field(rows, 0, i)) ?? fail invalid("invalid pending fork"))
+    }
+    pending
+}
+
+pub fn SyncLocalStore.finish_fork(mut s: SyncLocalStore, hub: str, node_id: str, id: str) needs { std.sys.Fs } fails { forge.Error } {
+    let _ = write(mut s.db, "DELETE FROM sync_pending_fork WHERE hub=? AND node_id=? AND id=?", [txt(hub), txt(node_id), txt(id)])?
+}
 
 pub fn SyncLocalStore.conflict_count(mut s: SyncLocalStore) -> i64 needs { std.sys.Fs } fails { forge.Error } {
     number(query(mut s.db, "SELECT COUNT(*) FROM sync_conflict", [])?, 0)

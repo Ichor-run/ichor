@@ -9,6 +9,12 @@ layer FakePortalTransport: netffi.Transport {
         timeout_ms: u64,
     ) -> netffi.HttpReply fails { netffi.Error } {
         let _ = (method.len(), headers_nl.len(), body.len(), timeout_ms)
+        if url == "https://offline.example/v1/hub/nodes/poll" {
+            fail netffi.Error.Transport { code: 7, detail: "offline" }
+        }
+        if url == "https://busy.example/v1/hub/nodes/poll" {
+            return netffi.HttpReply { status: 503, body: "[]", headers: "" }
+        }
         if url.contains("oauth2/v2.0/token") {
             return netffi.HttpReply { status: 200, body: "{\"access_token\":\"az_tok\"}", headers: "" }
         }
@@ -38,7 +44,7 @@ test "portal router compiles cleanly with all public endpoints" {
     let b = http.RouterBuilder.new()
     register_routes(mut b)?
     let r = b.compile()?
-    assert r.len() == 136
+    assert r.len() == 138
 }
 
 test "form parsing and url decoding handle special chars" {
@@ -609,6 +615,34 @@ test "cache v2 stages raw blocks and publishes only complete binary block lists 
     }
 }
 
+test "only admins can toggle repository checks and receive a signed flash" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        let fs = forge.ForgeStore.open(cfg.db_path)?
+        defer fs.close()
+        let fork = fs.create_fork_repository(forge.Repo { id: "fork", owner: "dev", name: "demo" }, "source")?
+        let url = "/repos/dev/demo/ci-toggle"
+        provide { PortalApp(cfg.clone()) } {
+            assert http.call(.Post, url, settings_session("member"), "ci_enabled=1").status == 403
+            assert http.call(.Post, url, SETTINGS_ADMIN, "ci_enabled=yes").status == 400
+            assert http.call(.Post, url, SETTINGS_ADMIN).status == 400
+            assert !fs.list_repos()?[0].ci_enabled
+            for (value, enabled) in [("1", true), ("0", false), ("true", true), ("false", false)] {
+                let response = http.call(.Post, url, SETTINGS_ADMIN, "ci_enabled=$value")
+                assert response.status == 303 && response.header("Location") == .Some("/repos/dev/demo")
+                let word = if enabled { "enabled" } else { "disabled" }
+                let payload = "ok|Checks $word for this repository."
+                let encoded = netffi.base64url_encode(std.bytes.of_str(payload))
+                assert test_cookie(response, "ichor_flash") == "$encoded.${signature(cfg, payload)}"
+                let persisted = fs.get_repo_by_id(fork.id)? ?? fail forge.Error.Invalid { detail: "missing fork" }
+                assert persisted.ci_enabled == enabled
+            }
+        }
+    }
+}
+
 test "only admins delete repositories and their bare storage through the UI and API" {
     provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
         let dir = std.r#test.TempDir.new()?
@@ -659,6 +693,187 @@ priv fn fixture_commit(repo: forge.Repo, branch: str, parent: str, tree: str, me
     let sha = fixture_git(repo, ["hash-object", "-t", "commit", "-w", "--stdin"], raw)?
     let _ = fixture_git(repo, ["update-ref", "refs/heads/$branch", sha.clone()])?
     sha
+}
+
+layer ForkHub(root: str): http.App needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/v1/hub/nodes/poll", 1)?
+        b.add(.Get, "/v1/sync/repos/team/demo/manifest", 2)?
+        b.add(.Get, "/v1/sync/objects/{digest}", 3)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.header("Authorization") != .Some("Bearer node-token") { return http.Response.status(403) }
+        if req.route_id() == 1 {
+            let queue = std.sys.Fs.read_text("$root/poll") ?? return http.Response.status(500)
+            std.sys.Fs.write_atomic("$root/poll", "[]") ?? return http.Response.status(500)
+            return http.Response.text(200, queue)
+        }
+        if req.route_id() == 2 { return http.Response.bytes(200, std.sys.Fs.read("$root/manifest") ?? return http.Response.status(500)) }
+        let digest = req.param(0) ?? ""
+        if !forge.valid_oid(digest) { return http.Response.status(404) }
+        http.Response.bytes(200, std.sys.Fs.read("$root/$digest") ?? return http.Response.status(404))
+    }
+}
+
+priv fn serve_fork_fixture(listener: std.os.Fd, done: std.sync.Atomic<bool>) -> bool
+    needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let serve: Option<()> = try http.serve_on(listener, http.ServeOptions { tick_ms: .Some(20) }) { _ =>
+        if done.load(.Acquire) { http.TickAction.Stop } else { http.TickAction.Continue }
+    }
+    serve.is_some()
+}
+
+test "hub polling backs off from the healthy interval and caps at five minutes" {
+    assert hub_poll_backoff_secs(0) == 30
+    assert hub_poll_backoff_secs(1) == 60
+    assert hub_poll_backoff_secs(2) == 120
+    assert hub_poll_backoff_secs(3) == 300
+    assert hub_poll_backoff_secs(std.u64.MAX) == 300
+}
+
+test "hub poll step reloads pairing and reports transport and server failures" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalTransport } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        cfg.ichor_hub_url = "https://offline.example"
+        assert run_hub_poll_step(cfg, 10)
+        std.sys.Fs.write_atomic(dir.join("settings.secrets.json")?, "{\"ichor_hub_node_token\":\"node-token\"}")?
+        assert !run_hub_poll_step(cfg, 11)
+        cfg.ichor_hub_url = "https://busy.example"
+        assert !run_hub_poll_step(cfg, 12)
+    }
+}
+
+test "poll hub restores a fork with checks off until an admin opts in, and replay preserves local pushes" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, netffi.RawNet, netffi.TransportLive, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        let fs = forge.ForgeStore.open(cfg.db_path)?
+        defer fs.close()
+        let jobs = core.Store.open(cfg.db_path)?
+        defer jobs.close()
+        let source = forge.create_bare_repo(mut fs, cfg.forge_storage, "team", "demo", "", "public", "main")?
+        let yaml = "name: CI\nwhen:\n  events: [push]\n  branches: [main]\njobs:\n  build:\n    runs-on: [self-hosted, linux]\n    steps:\n      - blood test\n"
+        let blob = fixture_git(source, ["hash-object", "-w", "--stdin"], yaml)?
+        let workflows = fixture_git(source, ["mktree"], "100644 blob $blob\tci.yml\n")?
+        let inner = fixture_git(source, ["mktree"], "040000 tree $workflows\tworkflows\n")?
+        let readme = fixture_git(source, ["hash-object", "-w", "--stdin"], "# Local fork\n")?
+        let tree = fixture_git(source, ["mktree"], "040000 tree $inner\t.ichor\n100644 blob $readme\tREADME.md\n")?
+        let base = fixture_commit(source, "main", "", tree, "base")?
+        let root = dir.path()
+        let bundle = ichor_sync.export_snapshot_bundle(source.disk_path, ["refs/heads/main"], [], root, 128)?
+        assert bundle.chunks.len() > 1
+        let hub = ichor_sync.HubStore.open_and_migrate(dir.join("hub.db")?, "fixture")?
+        defer hub.close()
+        hub.register_node("origin", "team", "original", "desktop", "a")?
+        hub.register_node("node", "dev", "fork", "desktop", "b")?
+        hub.register_repository(source.id, "team", "demo", "public", "origin")?
+        for chunk in bundle.chunks { hub.stage_object(source.id, "git", chunk.sha256, "$root/${chunk.sha256}", 10)? }
+        let oid = netffi.sha256_hex(b"asset")?
+        std.sys.Fs.write_atomic("$root/$oid", b"asset")?
+        hub.stage_object(source.id, "lfs", oid, "$root/$oid", 10)?
+        let proposal = sync_protocol.PublishProposal {
+            lease: hub.issue_lease(source.id, "origin", 1, 100)?,
+            manifest: sync_protocol.SnapshotManifest {
+                repo_id: source.id.clone(), owner: "team", name: "demo", visibility: "public", home_node_id: "origin",
+                seq: 1, epoch: 1, published_at: 11, refs: [sync_protocol.RefEntry { name: "refs/heads/main", oid: base.clone() }],
+                bundles: [bundle.clone()], projection: ichor_sync.generate_browser_projection(source.disk_path, "main")?,
+                lfs_objects: [sync_protocol.LfsObjectRef { oid: oid.clone(), size_bytes: 5 }],
+            },
+        }
+        let head = ichor_sync.commit_publication(mut hub, proposal, 11)
+        assert head.ok
+        let _ = ichor_sync.create_fork_intent(mut hub, "team", "demo", "dev", "copy", "node", 12)?
+        let m = hub.get_snapshot("team", "demo")? ?? fail forge.Error.Invalid { detail: "missing source" }
+        std.sys.Fs.write_atomic("$root/manifest", std.json.encode(RemoteSnapshot { manifest: m, journal_head: head }))?
+        let queue = hub.outbound("node")?
+        let events = std.json.encode(queue)
+        std.sys.Fs.write_atomic("$root/poll", events)?
+        let listener = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let hooks = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move hooks)
+        assert forge_http.install_global_hooks(cfg.forge_storage.hooks_dir)
+        cfg.ichor_hub_url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
+        cfg.ichor_hub_node_token = "node-token"
+        cfg.ichor_hub_node_id = "node"
+        let done = std.sync.Atomic.new(false)
+        scope {
+            let remote = fork { provide { ForkHub(root.clone()) } { serve_fork_fixture(listener, done) } }
+            let gate = fork { provide { HookApp(cfg.db_path.clone(), "fixture") } { serve_fork_fixture(hooks, done) } }
+            defer {
+                done.store(true, .Release)
+                assert std.tasks.Task.join_ok(move remote)
+                assert std.tasks.Task.join_ok(move gate)
+            }
+            provide { PortalApp(cfg.clone()) } {
+                let poll = "/api/sync/poll-hub"
+                assert http.call(.Post, poll).status == 401
+                assert http.call(.Post, poll, settings_session("member")).status == 403
+                assert std.sys.Fs.read_text("$root/poll")? == events
+                let chunk_path = "$root/${bundle.chunks[0].sha256}"
+                let bytes = std.sys.Fs.read(chunk_path)?
+                std.sys.Fs.write_atomic(chunk_path, Vec.zeroed_u8(bytes.len()))?
+                assert http.call(.Post, poll, SETTINGS_ADMIN).status == 502
+                assert std.sys.Fs.read_text("$root/poll")? == "[]" && fs.get_repo("dev", "copy")?.is_none()
+                std.sys.Fs.write_atomic(chunk_path, bytes)?
+                assert http.call(.Post, poll, SETTINGS_ADMIN).status == 200
+                let repo = fs.get_repo("dev", "copy")? ?? fail forge.Error.Invalid { detail: "missing fork" }
+                assert !repo.ci_enabled && repo.fork_of_id == source.id
+                let target = hub.get_snapshot("dev", "copy")? ?? fail forge.Error.Invalid { detail: "missing hub fork" }
+                let recorded = sync_base(cfg, .Some(repo.clone())) ?? fail forge.Error.Invalid { detail: "missing fork base" }
+                assert recorded.id == target.repo_id && recorded.seq == target.seq && recorded.root == target.journal_root
+                let asset = forge.lfs_get_object_path(mut fs, cfg.forge_storage, repo.id, oid)? ?? fail forge.Error.Invalid { detail: "missing asset" }
+                assert std.sys.Fs.read_text(asset)? == "asset"
+                assert fixture_git(repo, ["rev-parse", "--is-bare-repository"])? == "true"
+                assert fixture_git(repo, ["rev-parse", "HEAD"])? == base
+                assert forge.read_blob(repo.disk_path, "main", "README.md")? == .Some("# Local fork\n")
+                assert forge.read_blob(repo.disk_path, "main", ".ichor/workflows/ci.yml")? == .Some(yaml.clone())
+                assert test_body(http.call(.Get, "/repos/dev/copy", SETTINGS_ADMIN)).contains("/repos/dev/copy/ci-toggle")
+                let env = ["HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1", "ICHOR_REPO_ID=${repo.id}", "ICHOR_REPO_SLUG=dev/copy",
+                    "ICHOR_TOKEN_ID=0", "ICHOR_ACTOR_LABEL=dev", "ICHOR_IS_ADMIN=true", "ICHOR_MAX_BLOB_BYTES=10485760",
+                    "ICHOR_INTERNAL_URL=http://127.0.0.1:${std.sys.Net.local_port(hooks)?}", "ICHOR_HOOK_SECRET=fixture"]
+                let tip = base.clone()
+                for enabled in [false, true] {
+                    if enabled {
+                        assert http.call(.Post, "/repos/dev/copy/ci-toggle", SETTINGS_ADMIN, "ci_enabled=1").status == 303
+                        std.sys.Fs.write_atomic("$root/poll", events)?
+                        run_control_tick(cfg, 6)
+                        assert std.sys.Fs.read_text("$root/poll")? == events
+                        assert run_hub_poll_step(cfg, 13)
+                        assert std.sys.Fs.read_text("$root/poll")? == "[]"
+                        let again = fs.get_repo("dev", "copy")? ?? fail forge.Error.Invalid { detail: "lost fork" }
+                        assert again.id == repo.id && again.ci_enabled && fs.list_repos()?.len() == 2
+                        assert fixture_git(again, ["rev-parse", "HEAD"])? == tip
+                    }
+                    tip = fixture_commit(source, "main", tip, tree, "push $enabled")?
+                    let pushed = netffi.exec_pipe(["git", "push", repo.disk_path.clone(), "refs/heads/main"], env, source.disk_path, b"")?
+                    if pushed.exit_code != 0 { fail forge.Error.Git { detail: std.text.from_utf8(pushed.stderr)? } }
+                    assert fixture_git(repo, ["rev-parse", "HEAD"])? == tip
+                    let count = if enabled { 1u64 } else { 0u64 }
+                    assert jobs.list_queued_jobs(10)?.len() == count
+                    assert fs.list_check_runs(repo.id, tip)?.len() == count && fs.list_tokens()?.len() == count
+                }
+                let unsafe = queue.clone()
+                let intent = std.json.decode<sync_protocol.ForkIntent>(unsafe[0].payload_json)?
+                intent.target_name = "../outside"
+                unsafe[0].payload_json = std.json.encode(intent)
+                std.sys.Fs.write_atomic("$root/poll", std.json.encode(unsafe))?
+                assert http.call(.Post, poll, SETTINGS_ADMIN).status == 422
+                intent.target_name = "demo"
+                intent.target_owner = "team"
+                unsafe[0].payload_json = std.json.encode(intent)
+                std.sys.Fs.write_atomic("$root/poll", std.json.encode(unsafe))?
+                assert http.call(.Post, poll, SETTINGS_ADMIN).status == 409
+                assert fs.list_repos()?.len() == 2
+                assert http.call(.Post, poll, SETTINGS_ADMIN).status == 200
+                for entry in std.sys.Fs.list(root)? { assert !entry.name.starts_with("fork-") }
+            }
+        }
+    }
 }
 
 test "post receive updates an open change without push options and release queue runs on its target" {

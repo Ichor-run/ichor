@@ -97,6 +97,9 @@ test "fork push dispatch waits for explicit CI enablement before creating jobs o
         assert s.list_check_runs(forked.id, sha)?.is_empty()
         forked.ci_enabled = true
         s.update_repo(forked)?
+        let still_off = s.get_repo_by_id(forked.id)? ?? fail forge.Error.Invalid { detail: "missing fork" }
+        assert !still_off.ci_enabled
+        assert s.set_repo_ci_enabled(forked.id, true, 10)?
         let enabled = s.get_repo_by_id(forked.id)? ?? fail forge.Error.Invalid { detail: "missing fork" }
         let result = dispatch_repo_event_to_ci(mut s, mut c, enabled, "push", "main", sha, 0, "full")
         assert result.workflows_matched == 1 && result.jobs_enqueued == 1 && result.job_tokens_minted == 1

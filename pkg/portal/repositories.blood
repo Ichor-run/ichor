@@ -16,6 +16,7 @@ priv fn repo_card(mut s: forge.ForgeStore, repo: forge.Repo, branches: Vec<forge
         id: repo.id.clone(), owner: repo.owner.clone(), name: repo.name.clone(), description: repo.description.clone(),
         visibility: repo.visibility.clone(), default_branch: repo.default_branch.clone(), mirror_url: repo.mirror_url.clone(),
         mirror_mode: repo.mirror_mode.clone(), disable_github_actions: repo.disable_github_actions,
+        fork_of_id: repo.fork_of_id.clone(), ci_enabled: repo.ci_enabled,
         branch_count: branches.len().to_i64(), agent_branch_count: 0, open_cr_count: 0, queued_cr_count: 0,
         lfs_count: 0, lfs_bytes: 0, updated_ago: age_text(now, repo.updated_at), clone_url: "$url/${repo.owner}/${repo.name}.git",
     }
@@ -175,6 +176,16 @@ priv fn forge_page(mut s: forge.ForgeStore, cfg: PortalConfig, req: http.Request
     let guest = !user.authenticated || form_get(query, "anon", "") == "1"
     if guest && (repo.visibility != "public" || rid != ROUTE_REPO) { return http.Response.status(404) }
     if rid == ROUTE_REPO { return repository_detail(mut s, repo, badges, cfg.public_url, guest, query, now, kind, flash)? }
+    if rid == ROUTE_REPO_CI_TOGGLE {
+        let enabled = match form_get(form, "ci_enabled", "") {
+            "1" | "true" => true
+            "0" | "false" => false
+            _ => return http.Response.status(400)
+        }
+        if !s.set_repo_ci_enabled(repo.id, enabled, now)? { return http.Response.status(404) }
+        let message = if enabled { "Checks enabled for this repository." } else { "Checks disabled for this repository." }
+        return banner(cfg, "/repos/$owner/$name", "ok", message)
+    }
     if rid == ROUTE_REPO_DELETE {
         delete_repository(mut s, cfg.forge_storage, repo)?
         return banner(cfg, "/repos", "ok", "Repository $owner/$name deleted.")

@@ -286,3 +286,25 @@ test "offline public snapshot serves pages, immutable bytes and Git, then forks 
         }
     }
 }
+
+test "release download upload requires admin token, rejects unknown names and serves persisted bytes" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let base_cfg = configure(d.path())?
+        provide { HubApp(base_cfg.clone()) } {
+            assert http.call_req(http.TestReq.put("/v1/hub/downloads/Ichor.dmg").bearer("any").body_bytes(b"dmg")).status == 403
+        }
+        let cfg = Config { admin_token: "hub-release-secret-123", ..base_cfg }
+        provide { HubApp(cfg) } {
+            assert http.call_req(http.TestReq.put("/v1/hub/downloads/Ichor.dmg").body_bytes(b"dmg")).status == 403
+            assert http.call_req(http.TestReq.put("/v1/hub/downloads/Ichor.dmg").bearer("wrong").body_bytes(b"dmg")).status == 403
+            assert http.call_req(http.TestReq.put("/v1/hub/downloads/evil.sh").bearer("hub-release-secret-123").body_bytes(b"x")).status == 400
+            let up = http.call_req(http.TestReq.put("/v1/hub/downloads/Ichor.dmg").bearer("hub-release-secret-123").body_bytes(b"FAKE-DMG-BYTES"))
+            assert up.status == 201 && up.body_text()?.contains("\"file\":\"Ichor.dmg\"")
+            let dl = http.call_req(http.TestReq.get("/download/Ichor.dmg"))
+            assert dl.status == 200 && dl.body_text()? == "FAKE-DMG-BYTES"
+            assert dl.header("content-type") == .Some("application/x-apple-diskimage")
+        }
+    }
+}
