@@ -44,7 +44,7 @@ pub fn dispatch_repo_event_to_ci(mut fstore: forge.ForgeStore, mut cstore: core.
     event_name: str, branch: str, commit_sha: str, cr_id: i64, ci_mode: str) -> CiDispatchSummary
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, netffi.RawNet } {
     let result = CiDispatchSummary {}
-    if ci_mode == "skip" { return result }
+    if !repo.ci_enabled || ci_mode == "skip" { return result }
     let now = now_seconds()
     for wf in forge_ci.discover_workflows_at_sha(repo.disk_path, commit_sha) {
         if !forge_ci.workflow_matches_event(wf, event_name, branch) { continue }

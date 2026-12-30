@@ -6,6 +6,12 @@ pub struct HttpReply {
     pub headers: str
 }
 
+pub struct HttpFileResponse {
+    pub status: u32
+    pub bytes_transferred: u64
+    pub headers: str
+}
+
 pub enum Error {
     Transport { code: i32, detail: str }
     Crypto { code: i32, detail: str }
@@ -122,6 +128,44 @@ pub layer TransportLive: Transport needs { RawNet } {
         let hdr_str = std.text.from_utf8_slice(out_hdr_vec.view_of()[0..hlen]) ?? ""
         HttpReply { status: out_status, body: body_str, headers: hdr_str }
     }
+}
+
+pub fn http_put_file(url: str, headers_json: str, file_path: str, timeout_ms: i64) -> HttpFileResponse needs { RawNet } fails { Error } {
+    http_file("FILE-PUT", url, headers_json, file_path, timeout_ms)?
+}
+
+pub fn http_get_file(url: str, headers_json: str, out_path: str, timeout_ms: i64) -> HttpFileResponse needs { RawNet } fails { Error } {
+    http_file("FILE-GET", url, headers_json, out_path, timeout_ms)?
+}
+
+priv fn http_file(method: str, url: str, headers_json: str, path: str, timeout_ms: i64) -> HttpFileResponse needs { RawNet } fails { Error } {
+    if (!url.starts_with("https://") && !url.starts_with("http://")) || url.contains("\x00") || path.is_empty() || path.contains("\x00") {
+        fail Error.Transport { code: -1, detail: "invalid HTTP URL or file path" }
+    }
+    let headers = ""
+    if !headers_json.is_empty() {
+        let fields = std.json.decode<Map<str, str>>(headers_json) catch {
+            _ => fail Error.Transport { code: -1, detail: "expected JSON header object" }
+        }
+        for name in fields.keys_view() {
+            let value = fields.get(name) ?? ""
+            if name.is_empty() || name.contains(":") || name.contains("\r") || name.contains("\n") || name.contains("\x00") ||
+                value.contains("\r") || value.contains("\n") || value.contains("\x00") {
+                fail Error.Transport { code: -1, detail: "invalid HTTP header" }
+            }
+            headers.push("$name: $value\n")
+        }
+    }
+    let empty: Vec<u8> = []
+    let hdr = Vec.zeroed_u8(65_536)
+    let count: u64 = 0
+    let size: u64 = 0
+    let status: u32 = 0
+    let rc = RawNet.http_request(method, url, headers, path, if timeout_ms > 0 { timeout_ms.to_u64() } else { 30_000 },
+        mut empty.slice_mut(0, 0), mut count, mut hdr.slice_mut(0, hdr.len()), mut size, mut status)
+    if rc != 0 { fail Error.Transport { code: rc, detail: "HTTP file transfer failed" } }
+    let text = std.text.from_utf8_slice(hdr.view_of()[0..std.num.min(size, hdr.len())]) ?? ""
+    HttpFileResponse { status, bytes_transferred: count, headers: text }
 }
 
 pub layer Rs256Live: Rs256 needs { RawNet } {
@@ -331,4 +375,50 @@ pub fn random_hex(nbytes: u64) -> str needs { RawNet } fails { Error } {
     let out = Vec.zeroed_u8(nbytes * 2)
     let rc = RawNet.random_hex(mut out.slice_mut(0, out.len()))
     hex_result(rc, out)?
+}
+
+test "file HTTP round trips binary data beyond the text limit and preserves files on errors" {
+    provide { std.sys.Host, RawNet, TransportLive } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let server = std.sys.spawn_stdin(std.sys.Command {
+            program: "/usr/bin/env", cwd: d.path().clone(), stdout: .Capture, stderr: .Inherit, timeout_ns: 15_000_000_000,
+            args: ["python3", "-c", """
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+class Handler(BaseHTTPRequestHandler):
+    def do_PUT(self):
+        if self.headers.get('X-Test') != 'disk':
+            return self.send_error(403)
+        Path('object').write_bytes(self.rfile.read(int(self.headers['Content-Length'])))
+        self.send_response(201)
+        self.end_headers()
+        self.wfile.write(b'X' * 3000000)
+    def do_GET(self):
+        if self.path == '/missing':
+            return self.send_error(404)
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(Path('object').read_bytes() if self.path == '/object' else b'ok')
+Path('input').write_bytes(bytes(range(256)) * 32769)
+server = HTTPServer(('127.0.0.1', 0), Handler)
+print(server.server_port, flush=True)
+server.serve_forever()
+"""],
+        })?
+        defer server.abort()
+        let port = std.bytes.Bytes.new()
+        assert server.read_within(mut port, 5_000_000_000)? > 0
+        let url = "http://127.0.0.1:${port.to_str()?.trim()}"
+        let dest = d.join("output")?
+        let sent = http_put_file("$url/object", r#"{"X-Test":"disk"}"#, d.join("input")?, 5000)?
+        let got = http_get_file("$url/object", "{}", dest, 5000)?
+        assert sent.status == 201 && sent.bytes_transferred == 8_388_864
+        assert got.status == 200 && got.bytes_transferred == sent.bytes_transferred
+        let digest = "3b5013c594c83f64be0f38fb5a63c21f4e59141933c56b26d4dd2e480be6fddb"
+        assert sha256_file(d.join("input")?)? == digest && sha256_file(dest)? == digest
+        assert http_get_file("$url/missing", "", dest, 5000)?.status == 404
+        assert sha256_file(dest)? == digest
+        assert Transport.request("GET", "$url/health", "", "", 5000)?.body == "ok"
+    }
 }

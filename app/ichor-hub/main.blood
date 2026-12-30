@@ -1,0 +1,67 @@
+namespace ichor_hub
+
+priv struct Config {
+    root: str
+    db: str
+    key: str
+    brand: str = "docs/brand"
+    downloads: str = ""
+    dmg_url: str = ""
+    public_url: str = "https://ichor.run"
+}
+
+priv fn env(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) if !v.is_empty() => v
+        _ => fallback
+    }
+}
+
+priv fn signing_key(root: str) -> str needs { std.sys.Fs, netffi.RawNet } fails { std.sys.IoError, netffi.Error, std.Malformed } {
+    let file = "$root/signing.key"
+    if std.sys.Fs.exists(file)? { return std.sys.Fs.read_text(file)?.trim() }
+    let key = netffi.random_hex(32)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .CreateNew, 384)?
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    std.sys.Fs.write_all(fd, std.bytes.of_str(key))?
+    key
+}
+
+priv fn configure(dir: str) -> Config needs { std.sys.Fs, netffi.RawNet } fails { forge.Error, netffi.Error, std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all(dir)?
+    let root = std.sys.Fs.resolve(dir)?
+    let db = "$root/hub.db"
+    std.sys.Fs.make_dir_all("$root/objects")?
+    if !std.sys.Fs.exists("$db.objects")? { std.sys.Fs.symlink("objects", "$db.objects")? }
+    std.sys.Fs.make_dir_all("$root/git-cache")?
+    let key = signing_key(root)?
+    let hub = ichor_sync.HubStore.open_and_migrate(db, key)?
+    hub.close()
+    Config { root: root.clone(), db, key, downloads: "$root/downloads" }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, netffi.RawNet } {
+        let port = std.num.parse_u64(env("PORT", "8080")) ?? return 1
+        if port == 0 || port > 65535 { return 1 }
+        let cfg = configure(env("ICHOR_HUB_DATA_DIR", "./ichor-hub-data")) ?? {
+            std.sys.Stdio.eprintln("ichor-hub: cannot open catalog or signing key")
+            return 1
+        }
+        cfg.brand = env("ICHOR_HUB_BRAND_DIR", cfg.brand)
+        cfg.downloads = env("ICHOR_HUB_DOWNLOAD_DIR", cfg.downloads)
+        cfg.dmg_url = env("ICHOR_HUB_DMG_URL", "")
+        let url = env("ICHOR_HUB_PUBLIC_URL", cfg.public_url)
+        cfg.public_url = url.strip_suffix("/") ?? url
+        let opts = http.ServeOptions {
+            addr: if env("ICHOR_HUB_LOOPBACK", "0") == "1" { http.LOOPBACK } else { http.ANY_ADDR },
+            config: http.Config { max_body: 104_857_600, idle_ms: 120_000, write_ms: 600_000 },
+        }
+        provide { HubApp(cfg) } {
+            std.sys.Stdio.eprintln("ichor-hub listening on port $port")
+            let result: Option<()> = try http.serve_with(port.to_u16(), opts) { _ => http.TickAction.Continue }
+            if result.is_none() { return 1 }
+        }
+        0
+    }
+}

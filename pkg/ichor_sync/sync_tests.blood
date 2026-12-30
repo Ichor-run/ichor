@@ -1,0 +1,295 @@
+namespace ichor_sync
+
+priv fn seed_tip(repo: str, parent: str, text: str, name: str = "README.md") -> str needs { netffi.RawNet } fails { forge.Error } {
+    let oid = git(repo, ["hash-object", "-w", "--stdin"], text)?.trim()
+    let tree = git(repo, ["mktree"], "100644 blob $oid\t$name\n")?.trim()
+    let link = if parent.is_empty() { "" } else { "parent $parent\n" }
+    let who = "fixture <ci@example.invalid> 1700000000 +0000"
+    let tip = git(repo, ["hash-object", "-t", "commit", "-w", "--stdin"], "tree $tree\n${link}author $who\ncommitter $who\n\nsnapshot\n")?.trim()
+    let _ = git(repo, ["update-ref", "refs/heads/main", tip.clone(), parent.clone()])?
+    tip
+}
+
+priv fn stage_bundle(mut hub: HubStore, bundle: sync_protocol.BundleManifest, dir: str) needs { std.sys.Fs, netffi.RawNet } fails { forge.Error } {
+    for chunk in bundle.chunks { hub.stage_object("r", "git", chunk.sha256, "$dir/${chunk.sha256}", 10)? }
+}
+
+test "legacy hub objects migrate once without billing ambiguous shared pools" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let file = d.join("hub.db")?
+        {
+            let hub = HubStore.open_and_migrate(file, "test-key")?
+            defer hub.close()
+            hub.register_node("n", "team", "node", "desktop", "hash")?
+            hub.register_node("m", "other", "other", "desktop", "hash2")?
+            hub.register_repository("solo", "team", "solo", "private", "n")?
+            hub.register_repository("open", "team", "open", "public", "n")?
+            insert_repo(mut hub, "fork", "other", "open", "public", "m", "open", "open")?
+            script(mut hub.db, """
+DROP TABLE hub_objects;
+CREATE TABLE hub_objects (digest TEXT, pool_id TEXT, kind TEXT, size_bytes INTEGER, state TEXT,
+    storage_gen TEXT, disk_path TEXT, created_at INTEGER, PRIMARY KEY(pool_id,digest));
+INSERT INTO hub_objects VALUES ('a','solo','git',1,'live','g1','a',1),('b','open','lfs',2,'staged','g2','b',2);
+""")?
+        }
+        let data = d.join("object")?
+        std.sys.Fs.write_atomic(data, b"payload")?
+        let digest = netffi.sha256_hex(b"payload")?
+        for id in ["fork", "open"] {
+            let hub = HubStore.open_and_migrate(file, "test-key")?
+            defer hub.close()
+            hub.stage_object(id, "git", digest, data, 3)?
+            let rows = query(mut hub.db, "SELECT uploader_owner FROM hub_objects ORDER BY created_at", [])?
+            assert rows.len() == 3 && field(rows, 0, 0) == "team" && field(rows, 0, 1).is_empty()
+            assert field(rows, 0, 2) == "other" && hub.stored_bytes()? == 10
+        }
+    }
+}
+
+test "cable pull, durable browser, fork, plain clone, empty restore and offline divergence" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let src = d.join("source")?
+        let out = d.join("chunks")?
+        let dst = d.join("restore")?
+        let pack = d.join("public.bundle")?
+        let _ = git(d.path(), ["init", "--bare", "-b", "main", src.clone()])?
+        let base = seed_tip(src, "", "first\n")?
+        let tip = seed_tip(src, base, "# Offline\n")?
+        let main = "refs/heads/main"
+        for hidden in ["refs/ichor/parked/one", "refs/ichor/queue/batch-1", "refs/heads/merge-queue/test"] {
+            let _ = git(src, ["update-ref", hidden.clone(), base.clone()])?
+            assert (try export_snapshot_bundle(src, [main.clone(), hidden.clone()], [], out, 64)).is_err()
+        }
+        let bundle = export_snapshot_bundle(src, [main.clone()], [], out, 64)?
+        assert bundle.chunks.len() > 1 && bundle.kind is .Full
+        let view_data = generate_browser_projection(src, "main", 4)?
+        assert view_data.commits.len() == 2 && view_data.commits[0].parents[0] == base
+        let hub = HubStore.open_and_migrate(d.join("hub.db")?, "test-key")?
+        defer hub.close()
+        hub.register_node("n", "origin", "node", "desktop", "hash")?
+        hub.register_node("m", "target", "other", "desktop", "hash2")?
+        hub.register_repository("r", "origin", "demo", "public", "n")?
+        let lease = hub.issue_lease("r", "n", 1, 100)?
+        let lfs = netffi.sha256_hex(b"payload")?
+        std.sys.Fs.write_atomic("$out/$lfs", b"payload")?
+        hub.stage_object("r", "lfs", lfs, "$out/$lfs", 10)?
+        let manifest = sync_protocol.SnapshotManifest {
+            repo_id: "r", owner: "origin", name: "demo", visibility: "public", home_node_id: "n",
+            seq: 1, epoch: 1, refs: [sync_protocol.RefEntry { name: main.clone(), oid: tip.clone() }],
+            bundles: [bundle.clone()], projection: view_data, published_at: 11,
+            lfs_objects: [sync_protocol.LfsObjectRef { oid: lfs.clone(), size_bytes: 7 }],
+        }
+        let proposal = sync_protocol.PublishProposal { lease, manifest }
+        assert !commit_publication(mut hub, proposal, 11).ok
+        stage_bundle(mut hub, bundle, out)?
+        let stale = proposal.clone()
+        stale.manifest.epoch = 2
+        assert !commit_publication(mut hub, stale, 11).ok
+        stale = proposal.clone()
+        stale.lease.node_id = "m"
+        assert !commit_publication(mut hub, stale, 11).ok
+        assert !commit_publication(mut hub, proposal, 100).ok
+        stale = proposal.clone()
+        stale.manifest.base_root = "wrong"
+        assert !commit_publication(mut hub, stale, 11).ok
+        stale = proposal.clone()
+        stale.manifest.seq = 2
+        assert !commit_publication(mut hub, stale, 11).ok
+        let first = bundle.chunks[0].sha256
+        assert hub.mark_deleting("r", first)?
+        assert !commit_publication(mut hub, proposal, 11).ok
+        assert hub.get_snapshot("origin", "demo")?.is_none()
+        assert (try hub.stage_object("r", "git", first, "$out/$first", 11)).is_err()
+        hub.finish_delete("r", first)?
+        hub.stage_object("r", "git", first, "$out/$first", 11)?
+        let local_db = d.join("publisher.db")?
+        let queued = {
+            let writer = SyncLocalStore.open_and_migrate(local_db)?
+            defer writer.close()
+            writer.queue_publication(src, out, proposal)?
+        }
+        let restarted = SyncLocalStore.open_and_migrate(local_db)?
+        defer restarted.close()
+        let pending = restarted.pending_publication("r")? ?? fail invalid("lost outbox")
+        assert pending.manifest.projection.head_oid == tip
+        assert file_hash(restarted.object_path(first)?)? == first
+        let receipt = commit_publication(mut hub, pending, 12)
+        assert receipt.ok
+        assert (try restarted.acknowledge(queued, receipt, "wrong", [])).is_err()
+        let other = receipt.clone()
+        other.journal_root = sync_protocol.merkle_leaf_hash("competing publication")
+        other.tree_head_sig = sync_protocol.sign_tree_head("test-key", "r", 1, 1, other.journal_root)
+        assert (try restarted.acknowledge(queued, other, "test-key", [])).is_err()
+        assert restarted.pending_publication("r")?.is_some()
+        restarted.acknowledge(queued, receipt, "test-key", [])?
+        assert restarted.pending_publication("r")?.is_none()
+        assert sync_protocol.verify_tree_head("test-key", "r", 1, 1, receipt.journal_root, receipt.tree_head_sig)
+        assert !commit_publication(mut hub, proposal, 12).ok
+        assert !hub.mark_deleting("r", lfs)?
+        assert !hub.mark_deleting("r", first)?
+        std.sys.Fs.remove_tree(src)?
+        std.sys.Fs.remove_tree(out)?
+        assert !std.sys.Fs.exists(src)?
+        let reader = HubStore.open_and_migrate(d.join("hub.db")?, "test-key")?
+        defer reader.close()
+        let stored = reader.get_projection("origin", "demo")? ?? fail forge.Error.Invalid { detail: "offline" }
+        assert stored.readme_md == "# Offline\n" && stored.file_blobs.get("README.md")? == "# Offline\n"
+        assert stored.head_oid == tip && stored.root_tree[0].path == "README.md"
+        let bytes = hub.stored_bytes()?
+        let fork = create_fork_intent(mut hub, "origin", "demo", "target", "copy", "m", 13)?
+        assert fork.snapshot_seq == 1 && hub.stored_bytes()? == bytes
+        let queue = hub.outbound("m")?
+        assert queue.len() == 1 && queue[0].verb is .ForkRequested
+        let copy = hub.get_snapshot("target", "copy")? ?? fail forge.Error.Invalid { detail: "fork" }
+        assert copy.owner == "target" && copy.home_node_id == "m" && copy.projection.head_oid == tip
+        assert hub.pinned_path(copy.repo_id, lfs)? == hub.pinned_path("r", lfs)?
+        export_readonly_public_pack(mut hub, "target", "copy", pack)?
+        let advertised = git(d.path(), ["bundle", "list-heads", pack.clone()])?
+        assert !advertised.contains("ichor/") && !advertised.contains("queue/")
+        let _ = git(d.path(), ["clone", "--quiet", pack.clone(), "work"])?
+        assert std.sys.Fs.read_text("${d.path()}/work/README.md")? == "# Offline\n"
+        let _ = git(d.path(), ["init", "--bare", "-b", "main", dst.clone()])?
+        let restored = reconcile_hub_snapshot(dst, [pack.clone()], copy.refs)?
+        assert restored.advanced == 1 && restored.conflicts == 0
+        assert git(dst, ["rev-parse", main.clone()])?.trim() == tip
+        assert git(dst, ["show", "main:README.md"])? == "# Offline\n"
+        let newer = seed_tip(dst, tip, "next snapshot\n")?
+        let replacement = export_snapshot_bundle(dst, [main.clone()], [], out)?
+        stage_bundle(mut hub, replacement, out)?
+        let next = proposal.clone()
+        next.manifest.seq = 2
+        next.manifest.base_root = receipt.journal_root.clone()
+        next.expected_refs = proposal.manifest.refs.clone()
+        next.manifest.refs[0].oid = newer.clone()
+        next.manifest.refs[0].generation = 2
+        next.manifest.bundles = [replacement]
+        next.manifest.lfs_objects = []
+        next.manifest.projection = generate_browser_projection(dst, "main")?
+        let queued_next = restarted.queue_publication(src, out, next)?
+        let published_next = commit_publication(mut hub, next, 14)
+        assert published_next.ok
+        assert (try restarted.acknowledge(queued_next, published_next, "test-key", [])).is_err()
+        restarted.acknowledge(queued_next, published_next, "test-key", hub.consistency_proof("r", 1)?)?
+        assert (try hub.pinned_path("r", lfs)).is_err()
+        assert !hub.mark_deleting("r", lfs)?
+        assert file_hash(hub.pinned_path(copy.repo_id, lfs)?)? == lfs
+        assert reconcile_hub_snapshot(dst, [pack.clone()], copy.refs)?.advanced == 0
+        assert git(dst, ["rev-parse", main.clone()])?.trim() == newer
+        let _ = git(dst, ["update-ref", main.clone(), base.clone(), newer.clone()])?
+        let local = seed_tip(dst, base, "offline change\n")?
+        let divergent = reconcile_hub_snapshot(dst, [pack.clone()], copy.refs)?
+        assert divergent.conflicts == 1 && divergent.advanced == 0
+        assert git(dst, ["rev-parse", main.clone()])?.trim() == local
+        assert git(dst, ["rev-parse", "refs/ichor/hub/main"])?.trim() == tip
+        let sync = SyncLocalStore.open_and_migrate("$dst/ichor-sync.db")?
+        defer sync.close()
+        assert sync.conflict_count()? == 1
+        let file = hub.pinned_path(copy.repo_id, first)?
+        std.sys.Fs.write_atomic(file, b"corrupt")?
+        assert (try export_readonly_public_pack(mut hub, "target", "copy", "$pack.bad")).is_err()
+        assert !std.sys.Fs.exists("$pack.bad")?
+    }
+}
+
+test "preflight blocks secret classes and environment files without returning secret text" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let _ = git(d.path(), ["init", "--bare", "-b", "main"])?
+        let tip = ""
+        for value in ["-----BEGIN OPENSSH PRIVATE KEY-----", "AKIA0000000000000000", "ghp_1234567890abcdef", "github_pat_fake000000000", "sk-ant-fake00000000000", "sk-fake0000000000000", "-----BEGIN PRIVATE KEY-----"] {
+            tip = seed_tip(d.path(), tip, value)?
+            let hits = scan_pre_publish_secrets(d.path(), "refs/heads/main")?
+            assert hits.contains("README.md") && !std.json.encode(hits).contains(value)
+        }
+        tip = seed_tip(d.path(), tip, "ordinary")?
+        assert scan_pre_publish_secrets(d.path(), "refs/heads/main")?.contains("history")
+        let _ = seed_tip(d.path(), tip, "ordinary", ".env")?
+        assert scan_pre_publish_secrets(d.path(), "refs/heads/main")?.contains(".env")
+        assert (try export_snapshot_bundle(d.path(), ["refs/heads/main"], [], d.join("blocked")?)).is_err()
+    }
+}
+
+test "incremental publication, epoch rotation, journal rollback, quotas and protected ancestry" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let src = d.join("source")?
+        let out = d.join("chunks")?
+        let dst = d.join("dst")?
+        let main = "refs/heads/main"
+        let _ = git(d.path(), ["init", "--bare", "-b", "main", src.clone()])?
+        let _ = git(d.path(), ["init", "--bare", "-b", "main", dst.clone()])?
+        let base = seed_tip(src, "", "old\n")?
+        let full = export_snapshot_bundle(src, [main.clone()], [], out)?
+        let hub = HubStore.open_and_migrate(d.join("hub.db")?, "key")?
+        defer hub.close()
+        hub.register_node("node", "group", "node", "desktop", "token")?
+        hub.register_repository("r", "group", "repo", "private", "node")?
+        stage_bundle(mut hub, full, out)?
+        let proposal = sync_protocol.PublishProposal {
+            lease: hub.issue_lease("r", "node", 1, 90)?,
+            manifest: sync_protocol.SnapshotManifest {
+                repo_id: "r", owner: "group", name: "repo", visibility: "private", home_node_id: "node",
+                seq: 1, epoch: 1, refs: [sync_protocol.RefEntry { name: main.clone(), oid: base.clone() }],
+                projection: generate_browser_projection(src, "main")?, bundles: [full.clone()], published_at: 11,
+            },
+        }
+        let path = "$out/${full.chunks[0].sha256}"
+        assert reconcile_hub_snapshot(dst, [path.clone()], proposal.manifest.refs)?.advanced == 1
+        let first = commit_publication(mut hub, proposal, 12)
+        assert first.ok
+        assert (try export_readonly_public_pack(mut hub, "group", "repo", d.join("private.bundle")?)).is_err()
+        assert (try create_fork_intent(mut hub, "group", "repo", "group", "copy", "node", 13)).is_err()
+        let tip = seed_tip(src, base, "new version\n")?
+        let delta = export_snapshot_bundle(src, [main.clone()], [base.clone()], out)?
+        assert delta.kind is .Delta
+        stage_bundle(mut hub, delta, out)?
+        let next = proposal.clone()
+        next.expected_refs = proposal.manifest.refs.clone()
+        next.manifest.seq = 2
+        next.manifest.base_root = first.journal_root.clone()
+        next.manifest.refs[0].oid = tip.clone()
+        next.manifest.refs[0].generation = 2
+        next.manifest.projection = generate_browser_projection(src, "main")?
+        next.manifest.bundles.push(delta.clone())
+        let delta_file = "$out/${delta.chunks[0].sha256}"
+        let ff = reconcile_hub_snapshot(dst, [delta_file.clone()], next.manifest.refs)?
+        assert ff.advanced == 1 && git(dst, ["rev-parse", "main"])?.trim() == tip
+        hub.rotate_epoch("r", 1, "node")?
+        assert commit_publication(mut hub, next, 13).error.contains("stale lease")
+        next.lease = hub.issue_lease("r", "node", 2, 100)?
+        next.manifest.epoch = 2
+        let bad = next.clone()
+        bad.expected_refs[0].oid = tip.clone()
+        assert commit_publication(mut hub, bad, 13).error.contains("stale ref")
+        bad = next.clone()
+        bad.manifest.journal_root = "wrong"
+        assert commit_publication(mut hub, bad, 13).error.contains("journal root mismatch")
+        assert (try hub.pinned_path("r", delta.chunks[0].sha256)).is_err()
+        assert hub.pinned_path("r", full.chunks[0].sha256)?.len() > 0
+        let _ = write(mut hub.db, "UPDATE hub_account_quotas SET max_file_bytes=6", [])?
+        assert commit_publication(mut hub, next, 13).error.contains("quota")
+        let _ = write(mut hub.db, "UPDATE hub_account_quotas SET max_file_bytes=104857600,sync_per_minute=1", [])?
+        assert commit_publication(mut hub, next, 13).error.contains("quota")
+        let second = commit_publication(mut hub, next, 61)
+        assert second.ok && second.seq == 2 && second.epoch == 2
+        let proof = hub.consistency_proof("r", 1)?
+        assert sync_protocol.verify_consistency_proof(1, 2, first.journal_root, second.journal_root, proof)
+        let rewind = proposal.clone()
+        rewind.lease = next.lease.clone()
+        rewind.expected_refs = next.manifest.refs.clone()
+        rewind.manifest.epoch = 2
+        rewind.manifest.seq = 3
+        rewind.manifest.refs[0].generation = 3
+        rewind.manifest.base_root = second.journal_root.clone()
+        let refused = commit_publication(mut hub, rewind, 62)
+        assert !refused.ok && refused.error.contains("ancestry")
+        let published = hub.get_snapshot("group", "repo")? ?? fail invalid("missing snapshot")
+        assert published.seq == 2 && published.projection.head_oid == tip
+    }
+}

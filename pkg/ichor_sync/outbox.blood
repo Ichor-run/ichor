@@ -1,0 +1,76 @@
+namespace ichor_sync
+
+priv fn index_object(mut s: SyncLocalStore, dir: str, digest: str, size: i64) needs { std.sys.Fs, netffi.RawNet } fails { forge.Error } {
+    if !forge.valid_oid(digest) { fail invalid("invalid local digest") }
+    let file = "$dir/$digest"
+    let stat = std.sys.Fs.stat(file) ?? fail invalid("missing local object")
+    if !(stat.kind is .File) || size < 0 || stat.len != size.to_u64() || file_hash(file)? != digest {
+        fail invalid("invalid local object")
+    }
+    let _ = write(mut s.db, "INSERT OR REPLACE INTO sync_object VALUES(?,?,?)", [txt(digest), txt(file), num(size)])?
+}
+
+pub fn SyncLocalStore.queue_publication(mut s: SyncLocalStore, repo: str, object_dir: str, proposal: sync_protocol.PublishProposal) -> str needs { std.sys.Fs, netffi.RawNet } fails { forge.Error } {
+    let dir = std.sys.Fs.resolve(object_dir) ?? fail invalid("missing local object directory")
+    let m = proposal.manifest
+    if m.seq <= 0 || m.repo_id != proposal.lease.repo_id || m.epoch != proposal.lease.epoch { fail invalid("invalid proposal") }
+    let json = std.json.encode(proposal)
+    let id = sync_protocol.merkle_leaf_hash(json)
+    script(mut s.db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try script(mut s.db, "ROLLBACK") }
+    let _ = write(mut s.db, "INSERT OR IGNORE INTO sync_repository VALUES(?,?,?,?,?)",
+        [txt(m.repo_id), txt(repo), num(m.epoch), num(m.seq - 1), txt(m.base_root)])?
+    let row = query(mut s.db, "SELECT bare_repo_path,epoch,published_seq,published_root FROM sync_repository WHERE repo_id=?", [txt(m.repo_id)])?
+    if row.is_empty() || field(row, 0) != repo || m.epoch < number(row, 1) || number(row, 2) != m.seq - 1 || field(row, 3) != m.base_root {
+        fail invalid("local snapshot base mismatch")
+    }
+    for b in m.bundles {
+        for c in b.chunks { index_object(mut s, dir, c.sha256, c.length)? }
+    }
+    for obj in m.lfs_objects { index_object(mut s, dir, obj.oid, obj.size_bytes)? }
+    let _ = write(mut s.db, "INSERT INTO sync_outbox VALUES(?,?,?,?)", [txt(id), txt(m.repo_id), txt(json), num(m.published_at)])?
+    script(mut s.db, "COMMIT")?
+    id
+}
+
+pub fn SyncLocalStore.pending_publication(mut s: SyncLocalStore, repo_id: str) -> Option<sync_protocol.PublishProposal> needs { std.sys.Fs } fails { forge.Error } {
+    let row = query(mut s.db, "SELECT proposal_json FROM sync_outbox WHERE repo_id=?", [txt(repo_id)])?
+    if row.is_empty() { return .None }
+    .Some(std.json.decode<sync_protocol.PublishProposal>(field(row, 0)) ?? fail invalid("invalid outbox"))
+}
+
+pub fn SyncLocalStore.object_path(mut s: SyncLocalStore, digest: str) -> str needs { std.sys.Fs } fails { forge.Error } {
+    let row = query(mut s.db, "SELECT disk_path FROM sync_object WHERE digest=?", [txt(digest)])?
+    if row.is_empty() { fail invalid("unknown local object") }
+    field(row, 0)
+}
+
+pub fn SyncLocalStore.acknowledge(mut s: SyncLocalStore, id: str, receipt: sync_protocol.PublishReceipt, key: str, proof: [str]) needs { std.sys.Fs } fails { forge.Error } {
+    script(mut s.db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try script(mut s.db, "ROLLBACK") }
+    let row = query(mut s.db, "SELECT proposal_json FROM sync_outbox WHERE id=?", [txt(id)])?
+    let p = std.json.decode<sync_protocol.PublishProposal>(field(row, 0)) ?? fail invalid("missing publication")
+    let m = p.manifest
+    if !receipt.ok || receipt.seq != m.seq || receipt.epoch != m.epoch ||
+        (!m.journal_root.is_empty() && receipt.journal_root != m.journal_root) ||
+        !sync_protocol.verify_tree_head(key, m.repo_id, m.seq, m.epoch, receipt.journal_root, receipt.tree_head_sig) {
+        fail invalid("invalid publication receipt")
+    }
+    let leaf = sync_protocol.merkle_leaf_hash(sync_protocol.canonical_record(m))
+    if m.seq == 1 {
+        if !proof.is_empty() || receipt.journal_root != leaf { fail invalid("unexpected initial record") }
+    } else {
+        let old = (m.seq - 1).to_u64()
+        let leaf_index = if (old & (old - 1)) == 0 { 0u64 } else { 1u64 }
+        if proof.len() <= leaf_index || proof[leaf_index] != leaf ||
+            !sync_protocol.verify_consistency_proof(old, old + 1, m.base_root, receipt.journal_root, proof) {
+            fail invalid("unverified journal extension")
+        }
+    }
+    let changed = write(mut s.db, """
+UPDATE sync_repository SET published_seq=?,published_root=?,epoch=? WHERE repo_id=? AND published_seq=? AND published_root=?
+""", [num(m.seq), txt(receipt.journal_root), num(m.epoch), txt(m.repo_id), num(m.seq - 1), txt(m.base_root)])?
+    if changed != 1 { fail invalid("local snapshot changed") }
+    let _ = write(mut s.db, "DELETE FROM sync_outbox WHERE id=?", [txt(id)])?
+    script(mut s.db, "COMMIT")?
+}

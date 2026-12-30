@@ -1,0 +1,1309 @@
+namespace ichor_cli
+
+pub const CLI_VERSION: str = "0.1.0"
+pub const BLOOD_VERSION: str = "v0.0.19"
+pub const DEFAULT_LOCAL_URL: str = "http://127.0.0.1:8080"
+pub const DEFAULT_HUB_URL: str = "https://ichor.run"
+pub const HTTP_TIMEOUT_MS: u64 = 15_000
+pub const HEALTH_TIMEOUT_MS: u64 = 2_000
+pub const GIT_TIMEOUT_NS: u64 = 300_000_000_000
+
+pub const EXIT_OK: u8 = 0u8
+pub const EXIT_ERR: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+
+pub struct CliOutput {
+    pub exit_code: u8
+    pub stdout: str
+    pub stderr: str
+}
+
+@derive(std.Json)
+pub struct HubConfig {
+    pub hub_url: str
+    pub token: str
+}
+
+pub struct ParsedRepo {
+    pub owner: str
+    pub name: str
+    pub slug: str
+}
+
+@derive(std.Json)
+struct VersionDoc {
+    name: str
+    version: str
+    blood: str
+}
+
+@derive(std.Json)
+struct ErrorDoc {
+    ok: bool
+    exit_code: u8
+    error: str
+}
+
+@derive(std.Json)
+struct HelpDoc {
+    name: str
+    version: str
+    blood: str
+    commands: Vec<str>
+}
+
+@derive(std.Json)
+struct ShellMenuDoc {
+    title: str = ""
+    url: str = ""
+}
+
+@derive(std.Json)
+struct ShellStateDoc {
+    schema: i64 = 0
+    icon: str = ""
+    pill: str = ""
+    title: str = ""
+    lines: Vec<str> = []
+    menu: Vec<ShellMenuDoc> = []
+    stay_awake: bool = false
+    open_url: str = ""
+    refresh_secs: i64 = 0
+}
+
+@derive(std.Json)
+struct UpDoc {
+    ok: bool
+    address: str
+    state: str
+    already_running: bool
+    started: bool
+    pid: u32 = 0
+}
+
+@derive(std.Json)
+struct RepoPayload {
+    owner: str
+    name: str
+    repo: str
+}
+
+@derive(std.Json)
+struct PushPublishPayload {
+    remote: str
+    repo: str = ""
+}
+
+@derive(std.Json)
+struct CloneDoc {
+    ok: bool
+    repo: str
+    url: str
+    dir: str
+    sync_pulled: bool
+}
+
+@derive(std.Json)
+struct PushDoc {
+    ok: bool
+    remote: str
+    cr: bool
+    title: str
+    repo: str
+    sync_notified: bool
+}
+
+@derive(std.Json)
+struct PairPayload {
+    hub_url: str
+    token: str
+}
+
+@derive(std.Json)
+struct PairDoc {
+    ok: bool
+    hub_url: str
+    mode: str
+    config_path: str
+    token_prefix: str
+}
+
+@derive(std.Json)
+struct TokenMintPayload {
+    name: str
+    kind: str
+    scopes: Vec<str>
+    repos: Vec<str>
+    branch_prefix: str
+    read_only: bool
+    expires_at: i64
+}
+
+@derive(std.Json)
+struct TokenMintResp {
+    id: i64 = 0
+    token: str = ""
+    read_only: bool = false
+    expires_at: i64 = 0
+}
+
+@derive(std.Json)
+struct McpHttpServer {
+    r#type: str
+    url: str
+    headers: Map<str, str>
+}
+
+@derive(std.Json)
+struct ClaudeMcpConfig {
+    mcpServers: Map<str, McpHttpServer>
+}
+
+@derive(std.Json)
+struct T3McpConfig {
+    name: str
+    transport: str
+    url: str
+    headers: Map<str, str>
+}
+
+@derive(std.Json)
+struct AgentAddDoc {
+    ok: bool
+    client: str
+    repo: str
+    branch_prefix: str
+    token_id: i64
+    token: str
+    mcp_url: str
+    config: str
+}
+
+@derive(std.Json)
+struct GitSetupDoc {
+    ok: bool
+    local_url: str
+    instead_of: str
+    command: str
+    applied: bool
+}
+
+@derive(std.Json)
+struct SyncActionDoc {
+    ok: bool
+    repo: str
+    status: u32
+    message: str
+}
+
+@derive(std.Json)
+struct ForkActionDoc {
+    ok: bool
+    repo: str
+    hub_url: str
+    status: u32
+    message: str
+}
+
+pub enum CliCmd {
+    Help { json: bool }
+    Version { json: bool }
+    Status { json: bool }
+    Up { json: bool }
+    Clone { repo: str, dir: str, json: bool }
+    Push { cr: bool, title: str, remote: str, json: bool }
+    Sync { repo: str, now: bool, json: bool }
+    Fork { repo: str, hub: str, json: bool }
+    Pair { hub_url: str, token: str, json: bool }
+    AgentAdd { client: str, repo: str, json: bool }
+    GitSetup { apply: bool, json: bool }
+}
+
+pub fn ok_out(text: str) -> CliOutput {
+    CliOutput { exit_code: EXIT_OK, stdout: ensure_newline(text), stderr: "" }
+}
+
+pub fn err_out(json_mode: bool, code: u8, msg: str) -> CliOutput {
+    if json_mode {
+        let doc = ErrorDoc { ok: false, exit_code: code, error: msg.clone() }
+        return CliOutput { exit_code: code, stdout: "${std.json.encode(doc)}\n", stderr: "" }
+    }
+    CliOutput { exit_code: code, stdout: "", stderr: "ichor: $msg\n" }
+}
+
+priv fn ensure_newline(s: str) -> str {
+    if s.is_empty() || s.ends_with("\n") { s.clone() } else { "$s\n" }
+}
+
+pub fn trim_trailing_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn has_ctl_or_space(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b == 127 { return true }
+    }
+    false
+}
+
+priv fn has_ctl(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 { return true }
+    }
+    false
+}
+
+priv fn is_slug_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+        b == '-' || b == '_' || b == '.'
+}
+
+priv fn is_valid_slug_part(part: str) -> bool {
+    if part.is_empty() || part.starts_with(".") || part.starts_with("-") || part.contains("..") {
+        return false
+    }
+    for i in 0..part.len() {
+        if !is_slug_char(part.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn validate_base_url(raw: str) -> Option<str> {
+    let trimmed = trim_trailing_slash(raw.trim())
+    if trimmed.is_empty() || has_ctl_or_space(trimmed) { return .None }
+    if trimmed.contains("?") || trimmed.contains("#") { return .None }
+    let rest = if trimmed.starts_with("https://") {
+        trimmed[8..trimmed.len()]
+    } else if trimmed.starts_with("http://") {
+        trimmed[7..trimmed.len()]
+    } else {
+        return .None
+    }
+    if rest.is_empty() || rest.starts_with("/") || rest.starts_with(":") { return .None }
+    if rest.contains("@") { return .None }
+    .Some(trimmed)
+}
+
+pub fn validate_repo_slug(raw: str) -> Option<ParsedRepo> {
+    let trimmed = raw.trim()
+    let slash_idx: Option<u64> = .None
+    let slash_count: u64 = 0
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) == '/' {
+            slash_count += 1
+            slash_idx = .Some(i)
+        }
+    }
+    if slash_count != 1 { return .None }
+    let .Some(idx) = slash_idx else { return .None }
+    let owner = trimmed[0..idx].clone()
+    let name = trimmed[idx + 1..trimmed.len()].clone()
+    if !is_valid_slug_part(owner) || !is_valid_slug_part(name) { return .None }
+    .Some(ParsedRepo { owner, name, slug: trimmed.clone() })
+}
+
+pub fn validate_agent_kind(raw: str) -> Option<str> {
+    let kind = std.text.ascii_lower_str(raw.trim())
+    if kind == "claude" || kind == "codex" || kind == "t3" {
+        .Some(kind)
+    } else {
+        .None
+    }
+}
+
+pub fn validate_token(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || has_ctl_or_space(trimmed) { return .None }
+    .Some(trimmed)
+}
+
+pub fn validate_remote(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed.starts_with("-") || has_ctl_or_space(trimmed) { return .None }
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if !is_slug_char(b) && b != '/' { return .None }
+    }
+    .Some(trimmed)
+}
+
+pub fn parse_repo_from_remote_url(raw_url: str) -> Option<str> {
+    let trimmed = trim_trailing_slash(raw_url.trim())
+    let no_git = if trimmed.ends_with(".git") {
+        trimmed[0..trimmed.len() - 4]
+    } else {
+        trimmed[0..trimmed.len()]
+    }
+    let after_scheme = if no_git.starts_with("https://") {
+        no_git[8..no_git.len()]
+    } else if no_git.starts_with("http://") {
+        no_git[7..no_git.len()]
+    } else {
+        return .None
+    }
+    let first_slash: Option<u64> = .None
+    for i in 0..after_scheme.len() {
+        if after_scheme.byte(i) == '/' {
+            first_slash = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = first_slash else { return .None }
+    let path_part = after_scheme[idx + 1..after_scheme.len()].clone()
+    let parsed = validate_repo_slug(path_part) ?? return .None
+    .Some(parsed.slug)
+}
+
+pub fn render_version(json_mode: bool) -> str {
+    if json_mode {
+        return std.json.encode(VersionDoc {
+            name: "ichor",
+            version: CLI_VERSION,
+            blood: BLOOD_VERSION,
+        })
+    }
+    "ichor $CLI_VERSION (Blood $BLOOD_VERSION)"
+}
+
+pub fn render_help(json_mode: bool) -> str {
+    if json_mode {
+        return std.json.encode(HelpDoc {
+            name: "ichor",
+            version: CLI_VERSION,
+            blood: BLOOD_VERSION,
+            commands: [
+                "version",
+                "status",
+                "up",
+                "clone",
+                "push",
+                "sync",
+                "fork",
+                "pair",
+                "agent add",
+                "git-setup",
+                "help",
+            ],
+        })
+    }
+    let lines: Vec<str> = [
+        "ichor $CLI_VERSION (Blood $BLOOD_VERSION)",
+        "",
+        "Usage: ichor <command> [options]",
+        "",
+        "Commands:",
+        "  version [--json]                        Show CLI and Blood version",
+        "  status [--json]                         Show local node state from /shell/state",
+        "  up [--json]                             Ensure the local ichor server is running",
+        "  clone <owner>/<repo> [--dir <path>] [--json]",
+        "                                          Pull from hub if paired and git clone locally",
+        "  push [--cr] [--title <title>] [--remote <origin>] [--json]",
+        "                                          Push to local node and publish sync update",
+        "  sync [<owner>/<repo>] [--now] [--json]  Show sync status or trigger immediate publish",
+        "  fork <owner>/<repo> [--hub <url>] [--json]",
+        "                                          Fork a repository on ichor.run to this node",
+        "  pair <hub-url> <token> [--json]         Link local node with ichor.run",
+        "  agent add <claude|codex|t3> [--repo <owner>/<repo>] [--json]",
+        "                                          Mint an ich_agt_* token and print MCP config",
+        "  git-setup [--apply] [--json]            Configure git insteadOf for https://ichor.run/",
+        "  help                                    Show this help message",
+        "",
+        "Environment:",
+        "  ICHOR_LOCAL_URL   Local node URL (default: $DEFAULT_LOCAL_URL)",
+        "  ICHOR_HUB_URL     Hub URL (default: $DEFAULT_HUB_URL)",
+        "  ICHOR_ADMIN_TOKEN Bearer token for local node (fallback: ~/.ichor/token)",
+        "  ICHOR_HUB_TOKEN   Bearer token for hub (fallback: ~/.ichor/hub.json)",
+        "  ICHOR_SERVER_BIN  Explicit path to local ichor server binary for `ichor up`",
+        "  ICHOR_CONFIG_DIR  Config directory (default: ~/.ichor)",
+        "",
+        "Exit codes: 0 ok, 1 runtime error, 2 usage error",
+    ]
+    join_lines(lines)
+}
+
+pub fn render_git_setup_cmd(local_url: str) -> str {
+    let base = trim_trailing_slash(local_url.trim())
+    "git config --global url.\"$base/\".insteadOf \"https://ichor.run/\""
+}
+
+pub fn render_mcp_config(client_kind: str, portal_url: str, agent_token: str) -> str {
+    let kind = std.text.ascii_lower_str(client_kind.trim())
+    let base = trim_trailing_slash(portal_url.trim())
+    let mcp_url = "$base/mcp"
+    let headers: Map<str, str> = Map.new()
+    headers.insert("Authorization", "Bearer ${agent_token.trim()}")
+    if kind == "claude" {
+        let servers: Map<str, McpHttpServer> = Map.new()
+        servers.insert("ichor", McpHttpServer { r#type: "http", url: mcp_url, headers })
+        return std.json.encode(ClaudeMcpConfig { mcpServers: servers })
+    }
+    if kind == "codex" {
+        let url_json = std.json.encode(mcp_url)
+        let auth_json = std.json.encode("Bearer ${agent_token.trim()}")
+        return "[mcp_servers.ichor]\nurl = $url_json\nhttp_headers = { Authorization = $auth_json }"
+    }
+    std.json.encode(T3McpConfig {
+        name: "ichor",
+        transport: "http",
+        url: mcp_url,
+        headers,
+    })
+}
+
+priv fn join_lines(lines: [str]) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..lines.len() {
+        b.push_str(lines[i])
+        b.push_byte('\n')
+    }
+    b.to_str() ?? ""
+}
+
+priv fn token_preview(token: str) -> str {
+    if token.len() <= 8 {
+        return "***"
+    }
+    "${token[0..8]}..."
+}
+
+priv fn is_json_flag(arg: str) -> bool {
+    arg == "--json"
+}
+
+priv fn has_json_flag(args: [str]) -> bool {
+    for a in args {
+        if a == "--json" { return true }
+    }
+    false
+}
+
+pub fn parse_args(raw_args: [str]) -> Result<CliCmd, str> {
+    let json = false
+    let rest: Vec<str> = []
+    for a in raw_args {
+        if is_json_flag(a) {
+            json = true
+        } else {
+            rest.push(a.clone())
+        }
+    }
+    if rest.is_empty() {
+        return .Ok(CliCmd.Help { json })
+    }
+    let sub = rest[0].clone()
+    let tail = rest[1..rest.len()]
+    match sub {
+        "-h" | "--help" | "help" => .Ok(CliCmd.Help { json })
+        "version" | "--version" | "-V" => {
+            if !tail.is_empty() { return .Err("unexpected argument for version: ${tail[0]}") }
+            .Ok(CliCmd.Version { json })
+        }
+        "status" => {
+            if !tail.is_empty() { return .Err("unexpected argument for status: ${tail[0]}") }
+            .Ok(CliCmd.Status { json })
+        }
+        "up" => {
+            if !tail.is_empty() { return .Err("unexpected argument for up: ${tail[0]}") }
+            .Ok(CliCmd.Up { json })
+        }
+        "clone" => parse_clone(tail, json)
+        "push" => parse_push(tail, json)
+        "sync" => parse_sync(tail, json)
+        "fork" => parse_fork(tail, json)
+        "pair" => parse_pair(tail, json)
+        "agent" => parse_agent(tail, json)
+        "git-setup" => parse_git_setup(tail, json)
+        _ => .Err("unknown command: $sub (run 'ichor --help')")
+    }
+}
+
+priv fn parse_clone(args: [str], json: bool) -> Result<CliCmd, str> {
+    let repo = ""
+    let dir = ""
+    loop (i: u64 = 0) {
+        if i >= args.len() { break }
+        let a = args[i]
+        if a == "--dir" {
+            if i + 1 >= args.len() { return .Err("--dir requires a path") }
+            dir = args[i + 1].clone()
+            if dir.trim().is_empty() || has_ctl(dir) { return .Err("invalid --dir path") }
+            continue(i + 2)
+        }
+        if a.starts_with("-") { return .Err("unknown flag for clone: $a") }
+        if !repo.is_empty() { return .Err("unexpected extra argument for clone: $a") }
+        repo = a.clone()
+        continue(i + 1)
+    }
+    if repo.is_empty() { return .Err("clone requires <owner>/<repo>") }
+    let parsed = validate_repo_slug(repo) ?? return .Err("invalid repo slug '$repo' (expected <owner>/<repo>)")
+    .Ok(CliCmd.Clone { repo: parsed.slug, dir, json })
+}
+
+priv fn parse_push(args: [str], json: bool) -> Result<CliCmd, str> {
+    let cr = false
+    let title = ""
+    let remote = "origin"
+    let has_title = false
+    loop (i: u64 = 0) {
+        if i >= args.len() { break }
+        let a = args[i]
+        if a == "--cr" {
+            cr = true
+            continue(i + 1)
+        }
+        if a == "--title" {
+            if i + 1 >= args.len() { return .Err("--title requires a value") }
+            title = args[i + 1].clone()
+            has_title = true
+            if title.trim().is_empty() || has_ctl(title) { return .Err("invalid --title value") }
+            continue(i + 2)
+        }
+        if a == "--remote" {
+            if i + 1 >= args.len() { return .Err("--remote requires a name") }
+            let r = validate_remote(args[i + 1]) ?? return .Err("invalid remote name: ${args[i + 1]}")
+            remote = r
+            continue(i + 2)
+        }
+        return .Err("unknown argument for push: $a")
+    }
+    if has_title && !cr {
+        return .Err("--title requires --cr")
+    }
+    .Ok(CliCmd.Push { cr, title, remote, json })
+}
+
+priv fn parse_sync(args: [str], json: bool) -> Result<CliCmd, str> {
+    let repo = ""
+    let now = false
+    loop (i: u64 = 0) {
+        if i >= args.len() { break }
+        let a = args[i]
+        if a == "--now" {
+            now = true
+            continue(i + 1)
+        }
+        if a.starts_with("-") { return .Err("unknown flag for sync: $a") }
+        if !repo.is_empty() { return .Err("unexpected extra argument for sync: $a") }
+        let parsed = validate_repo_slug(a) ?? return .Err("invalid repo slug '$a' (expected <owner>/<repo>)")
+        repo = parsed.slug
+        continue(i + 1)
+    }
+    if now && repo.is_empty() {
+        return .Err("sync --now requires <owner>/<repo>")
+    }
+    .Ok(CliCmd.Sync { repo, now, json })
+}
+
+priv fn parse_fork(args: [str], json: bool) -> Result<CliCmd, str> {
+    let repo = ""
+    let hub = ""
+    loop (i: u64 = 0) {
+        if i >= args.len() { break }
+        let a = args[i]
+        if a == "--hub" {
+            if i + 1 >= args.len() { return .Err("--hub requires a URL") }
+            let u = validate_base_url(args[i + 1]) ?? return .Err("invalid --hub URL: ${args[i + 1]}")
+            hub = u
+            continue(i + 2)
+        }
+        if a.starts_with("-") { return .Err("unknown flag for fork: $a") }
+        if !repo.is_empty() { return .Err("unexpected extra argument for fork: $a") }
+        let parsed = validate_repo_slug(a) ?? return .Err("invalid repo slug '$a' (expected <owner>/<repo>)")
+        repo = parsed.slug
+        continue(i + 1)
+    }
+    if repo.is_empty() { return .Err("fork requires <owner>/<repo>") }
+    .Ok(CliCmd.Fork { repo, hub, json })
+}
+
+priv fn parse_pair(args: [str], json: bool) -> Result<CliCmd, str> {
+    let pos: Vec<str> = []
+    for a in args {
+        if a.starts_with("-") { return .Err("unknown flag for pair: $a") }
+        pos.push(a.clone())
+    }
+    if pos.len() != 2 {
+        return .Err("pair requires <hub-url> <token>")
+    }
+    let hub_url = validate_base_url(pos[0]) ?? return .Err("invalid hub URL: ${pos[0]}")
+    let token = validate_token(pos[1]) ?? return .Err("invalid pairing token")
+    .Ok(CliCmd.Pair { hub_url, token, json })
+}
+
+priv fn parse_agent(args: [str], json: bool) -> Result<CliCmd, str> {
+    if args.is_empty() || args[0] != "add" {
+        return .Err("usage: ichor agent add <claude|codex|t3> [--repo <owner>/<repo>] [--json]")
+    }
+    let client = ""
+    let repo = ""
+    loop (i: u64 = 1) {
+        if i >= args.len() { break }
+        let a = args[i]
+        if a == "--repo" {
+            if i + 1 >= args.len() { return .Err("--repo requires <owner>/<repo>") }
+            let parsed = validate_repo_slug(args[i + 1]) ?? return .Err("invalid --repo slug '${args[i + 1]}' (expected <owner>/<repo>)")
+            repo = parsed.slug
+            continue(i + 2)
+        }
+        if a.starts_with("-") { return .Err("unknown flag for agent add: $a") }
+        if !client.is_empty() { return .Err("unexpected extra argument for agent add: $a") }
+        let kind = validate_agent_kind(a) ?? return .Err("invalid agent client '$a' (expected claude, codex, or t3)")
+        client = kind
+        continue(i + 1)
+    }
+    if client.is_empty() {
+        return .Err("agent add requires a client: claude, codex, or t3")
+    }
+    .Ok(CliCmd.AgentAdd { client, repo, json })
+}
+
+priv fn parse_git_setup(args: [str], json: bool) -> Result<CliCmd, str> {
+    let apply = false
+    for a in args {
+        if a == "--apply" {
+            apply = true
+        } else {
+            return .Err("unknown argument for git-setup: $a")
+        }
+    }
+    .Ok(CliCmd.GitSetup { apply, json })
+}
+
+priv fn env_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) if !v.trim().is_empty() => .Some(v.trim().clone())
+        _ => .None
+    }
+}
+
+priv fn ichor_config_dir() -> Option<str> needs { std.sys.Env } {
+    if env_non_empty("ICHOR_CONFIG_DIR") is .Some(d) {
+        return .Some(trim_trailing_slash(d))
+    }
+    if env_non_empty("HOME") is .Some(home) {
+        return .Some(std.path.join(home, ".ichor"))
+    }
+    .None
+}
+
+priv fn read_file_trimmed(path: str) -> Option<str> needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists { return .None }
+    let text = std.sys.Fs.read_text(path) ?? return .None
+    let t = text.trim().clone()
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+priv fn read_local_url() -> Result<str, str> needs { std.sys.Env } {
+    let raw = env_non_empty("ICHOR_LOCAL_URL") ?? DEFAULT_LOCAL_URL
+    match validate_base_url(raw) {
+        .Some(u) => .Ok(u)
+        .None => .Err("invalid ICHOR_LOCAL_URL: $raw")
+    }
+}
+
+priv fn read_local_token() -> str needs { std.sys.Env, std.sys.Fs } {
+    if env_non_empty("ICHOR_ADMIN_TOKEN") is .Some(t) {
+        return t
+    }
+    if ichor_config_dir() is .Some(dir) {
+        if read_file_trimmed(std.path.join(dir, "token")) is .Some(t) {
+            return t
+        }
+    }
+    ""
+}
+
+priv fn read_hub_config() -> Option<HubConfig> needs { std.sys.Env, std.sys.Fs } {
+    let dir = ichor_config_dir() ?? return .None
+    let raw = read_file_trimmed(std.path.join(dir, "hub.json")) ?? return .None
+    let cfg = std.json.decode<HubConfig>(raw) ?? return .None
+    .Some(cfg)
+}
+
+priv fn read_hub_url(flag_url: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    if !flag_url.is_empty() {
+        return match validate_base_url(flag_url) {
+            .Some(u) => .Ok(u)
+            .None => .Err("invalid hub URL: $flag_url")
+        }
+    }
+    if env_non_empty("ICHOR_HUB_URL") is .Some(u) {
+        return match validate_base_url(u) {
+            .Some(v) => .Ok(v)
+            .None => .Err("invalid ICHOR_HUB_URL: $u")
+        }
+    }
+    if read_hub_config() is .Some(cfg) {
+        if validate_base_url(cfg.hub_url) is .Some(v) {
+            return .Ok(v)
+        }
+    }
+    .Ok(DEFAULT_HUB_URL)
+}
+
+priv fn read_hub_token() -> str needs { std.sys.Env, std.sys.Fs } {
+    if env_non_empty("ICHOR_HUB_TOKEN") is .Some(t) {
+        return t
+    }
+    if read_hub_config() is .Some(cfg) {
+        if !cfg.token.trim().is_empty() {
+            return cfg.token.trim().clone()
+        }
+    }
+    ""
+}
+
+pub fn save_hub_config(hub_url: str, token: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    let dir = ichor_config_dir() ?? return .Err("cannot determine config directory (set HOME or ICHOR_CONFIG_DIR)")
+    let dir_exists = std.sys.Fs.exists(dir) ?? false
+    if !dir_exists {
+        let mk = try std.sys.Fs.create_dir_mode(dir, 0o700u32)
+        if mk is .Err(_) {
+            let mk_all = try std.sys.Fs.make_dir_all(dir)
+            if mk_all is .Err(e) {
+                return .Err("cannot create config dir $dir: $e")
+            }
+        }
+    }
+    let path = std.path.join(dir, "hub.json")
+    let payload = "${std.json.encode(HubConfig { hub_url: hub_url.clone(), token: token.clone() })}\n"
+    let file = std.sys.AtomicFile.create(path, 0o600u32) catch {
+        e => return .Err("cannot create $path: $e")
+    }
+    let write_res = try file.write_all(std.bytes.of_str(payload).view_of())
+    if write_res is .Err(e) {
+        file.abort()
+        return .Err("cannot write $path: $e")
+    }
+    let commit_res = try file.commit()
+    if commit_res is .Err(e) {
+        return .Err("cannot commit $path: $e")
+    }
+    .Ok(path)
+}
+
+priv fn auth_headers(token: str, has_json_body: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("Accept: application/json\n")
+    if has_json_body {
+        b.push_str("Content-Type: application/json\n")
+    }
+    if !token.is_empty() {
+        b.push_str("Authorization: Bearer $token\n")
+    }
+    b.to_str() ?? ""
+}
+
+priv fn transport_err_msg(e: netffi.Error) -> str {
+    match e {
+        .Transport { detail, .. } => detail.clone()
+        .Crypto { detail, .. } => detail.clone()
+        .Utf8 { detail } => detail.clone()
+    }
+}
+
+priv fn is_2xx(status: u32) -> bool {
+    status >= 200u32 && status < 300u32
+}
+
+priv fn http_call(method: str, url: str, token: str, body: str, timeout_ms: u64) -> Result<netffi.HttpReply, str> needs { netffi.Transport } {
+    let hdrs = auth_headers(token, !body.is_empty())
+    let res = try netffi.Transport.request(method, url, hdrs, body, timeout_ms)
+    match res {
+        .Ok(reply) => .Ok(reply)
+        .Err(e) => .Err(transport_err_msg(e))
+    }
+}
+
+priv fn format_status_human(local_url: str, body: str) -> str {
+    let parsed = try std.json.decode<ShellStateDoc>(body)
+    if parsed is .Ok(doc) && !doc.title.is_empty() {
+        let b = std.bytes.Bytes.new()
+        let icon = if doc.icon.is_empty() { "unknown" } else { doc.icon }
+        b.push_str("ichor: ${doc.title} [$icon]")
+        if !doc.pill.is_empty() {
+            b.push_str(" (${doc.pill})")
+        }
+        b.push_str(" at $local_url\n")
+        for line in doc.lines {
+            b.push_str("  $line\n")
+        }
+        return b.to_str() ?? ""
+    }
+    "ichor: ok at $local_url\n$body"
+}
+
+priv fn find_sibling_server_bin(self_p: str, env_override: str) -> Option<str> needs { std.sys.Fs } {
+    if !env_override.is_empty() {
+        let exists = std.sys.Fs.exists(env_override) ?? false
+        if exists { return .Some(env_override.clone()) }
+        return .None
+    }
+    if self_p.is_empty() { return .None }
+    let parent = std.path.parent(self_p) ?? return .None
+    let candidate = std.path.join(parent, "ichor")
+    if candidate == self_p { return .None }
+    let exists = std.sys.Fs.exists(candidate) ?? false
+    if exists { .Some(candidate) } else { .None }
+}
+
+priv fn run_process(program: str, args: [str], cwd: str) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let argv: Vec<str> = []
+    for a in args {
+        argv.push(a.clone())
+    }
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: argv,
+        cwd: cwd.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: GIT_TIMEOUT_NS,
+    }
+    match (try std.sys.Process.run_status(cmd)) {
+        .Ok(out) => .Ok(out)
+        .Err(e) => .Err("failed to execute $program: $e")
+    }
+}
+
+priv fn exit_code_of(status: std.sys.Exit) -> u8 {
+    match status {
+        .Code { code } => code
+        .Signal { number } => 128u8.wrapping_add(number)
+        .Unknown => 1u8
+    }
+}
+
+priv fn cmd_status(json: bool) -> CliOutput needs { std.sys.Env, std.sys.Fs, netffi.Transport } {
+    let local_url = match read_local_url() {
+        .Ok(u) => u
+        .Err(e) => return err_out(json, EXIT_USAGE, e)
+    }
+    let token = read_local_token()
+    let reply = match http_call("GET", "$local_url/shell/state", token, "", HTTP_TIMEOUT_MS) {
+        .Ok(r) => r
+        .Err(e) => return err_out(json, EXIT_ERR, "cannot reach $local_url/shell/state: $e")
+    }
+    if !is_2xx(reply.status) {
+        return err_out(json, EXIT_ERR, "GET $local_url/shell/state failed (HTTP ${reply.status})")
+    }
+    if json {
+        return ok_out(reply.body)
+    }
+    ok_out(format_status_human(local_url, reply.body))
+}
+
+priv fn check_health(local_url: str) -> bool needs { netffi.Transport } {
+    match http_call("GET", "$local_url/healthz", "", "", HEALTH_TIMEOUT_MS) {
+        .Ok(r) => is_2xx(r.status)
+        .Err(_) => false
+    }
+}
+
+priv fn cmd_up(json: bool) -> CliOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, netffi.Transport } {
+    let local_url = match read_local_url() {
+        .Ok(u) => u
+        .Err(e) => return err_out(json, EXIT_USAGE, e)
+    }
+    if check_health(local_url) {
+        if json {
+            return ok_out(std.json.encode(UpDoc {
+                ok: true,
+                address: local_url,
+                state: "running",
+                already_running: true,
+                started: false,
+                pid: 0u32,
+            }))
+        }
+        return ok_out("ichor is running at $local_url")
+    }
+    let self_p = std.sys.Process.self_path() ?? ""
+    let env_bin = env_non_empty("ICHOR_SERVER_BIN") ?? ""
+    let server_bin = find_sibling_server_bin(self_p, env_bin) ?? {
+        return err_out(json, EXIT_ERR, "local ichor server is not running at $local_url and no server binary was found (set ICHOR_SERVER_BIN)")
+    }
+    let cmd = std.sys.Command {
+        program: server_bin.clone(),
+        args: [],
+        cwd: ".",
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 0u64,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = match (try std.sys.spawn_io(cmd, opts)) {
+        .Ok(c) => c
+        .Err(e) => return err_out(json, EXIT_ERR, "failed to launch $server_bin: $e")
+    }
+    let pid = match child.detach() {
+        .Ok(p) => p
+        .Err(de) => {
+            let std.sys.IoDetachError { child: leaked, error: derr } = move de
+            leaked.abort()
+            return err_out(json, EXIT_ERR, "failed to detach $server_bin: $derr")
+        }
+    }
+    let healthy = false
+    loop (attempt: u64 = 0) {
+        if attempt >= 20u64 { break }
+        std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 })
+        if check_health(local_url) {
+            healthy = true
+            break
+        }
+        continue(attempt + 1u64)
+    }
+    if !healthy {
+        return err_out(json, EXIT_ERR, "launched $server_bin (pid $pid) but $local_url/healthz did not become healthy")
+    }
+    if json {
+        return ok_out(std.json.encode(UpDoc {
+            ok: true,
+            address: local_url,
+            state: "running",
+            already_running: false,
+            started: true,
+            pid,
+        }))
+    }
+    ok_out("ichor started at $local_url (pid $pid)")
+}
+
+priv fn cmd_clone(repo_slug: str, dir: str, json: bool) -> CliOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, netffi.Transport } {
+    let parsed = validate_repo_slug(repo_slug) ?? return err_out(json, EXIT_USAGE, "invalid repo slug: $repo_slug")
+    let local_url = match read_local_url() {
+        .Ok(u) => u
+        .Err(e) => return err_out(json, EXIT_USAGE, e)
+    }
+    let token = read_local_token()
+    let payload = std.json.encode(RepoPayload { owner: parsed.owner.clone(), name: parsed.name.clone(), repo: parsed.slug.clone() })
+    let sync_pulled = match http_call("POST", "$local_url/api/sync/pull", token, payload, HTTP_TIMEOUT_MS) {
+        .Ok(r) => is_2xx(r.status)
+        .Err(_) => false
+    }
+    let clone_url = "$local_url/${parsed.slug}.git"
+    let git_args: Vec<str> = ["clone", "--", clone_url.clone()]
+    if !dir.is_empty() {
+        git_args.push(dir.clone())
+    }
+    let out = match run_process("git", git_args, ".") {
+        .Ok(o) => o
+        .Err(e) => return err_out(json, EXIT_ERR, e)
+    }
+    let code = exit_code_of(out.status)
+    if code != 0u8 {
+        let detail = out.stderr.trim()
+        let msg = if detail.is_empty() { "git clone failed (exit $code)" } else { "git clone failed: $detail" }
+        return err_out(json, EXIT_ERR, msg)
+    }
+    let target_dir = if dir.is_empty() { parsed.name.clone() } else { dir.clone() }
+    if json {
+        return ok_out(std.json.encode(CloneDoc {
+            ok: true,
+            repo: parsed.slug.clone(),
+            url: clone_url,
+            dir: target_dir,
+            sync_pulled,
+        }))
+    }
+    let sync_note = if sync_pulled { " (synced from hub)" } else { "" }
+    ok_out("cloned ${parsed.slug} into $target_dir from $clone_url$sync_note")
+}
+
+priv fn cmd_push(cr: bool, title: str, remote: str, json: bool) -> CliOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, netffi.Transport } {
+    let local_url = match read_local_url() {
+        .Ok(u) => u
+        .Err(e) => return err_out(json, EXIT_USAGE, e)
+    }
+    let git_args: Vec<str> = ["push"]
+    if cr {
+        git_args.push("-o")
+        git_args.push("cr.create")
+        if !title.is_empty() {
+            git_args.push("-o")
+            git_args.push("cr.title=$title")
+        }
+    }
+    git_args.push(remote.clone())
+    let out = match run_process("git", git_args, ".") {
+        .Ok(o) => o
+        .Err(e) => return err_out(json, EXIT_ERR, e)
+    }
+    let code = exit_code_of(out.status)
+    if code != 0u8 {
+        let detail = out.stderr.trim()
+        let msg = if detail.is_empty() { "git push failed (exit $code)" } else { "git push failed: $detail" }
+        return err_out(json, EXIT_ERR, msg)
+    }
+    let detected_repo = match run_process("git", ["remote", "get-url", remote.clone()], ".") {
+        .Ok(r) if exit_code_of(r.status) == 0u8 => parse_repo_from_remote_url(r.stdout) ?? ""
+        _ => ""
+    }
+    let token = read_local_token()
+    let payload = std.json.encode(PushPublishPayload { remote: remote.clone(), repo: detected_repo.clone() })
+    let sync_notified = match http_call("POST", "$local_url/api/sync/publish", token, payload, HTTP_TIMEOUT_MS) {
+        .Ok(r) => is_2xx(r.status)
+        .Err(_) => false
+    }
+    if json {
+        return ok_out(std.json.encode(PushDoc {
+            ok: true,
+            remote: remote.clone(),
+            cr,
+            title: title.clone(),
+            repo: detected_repo,
+            sync_notified,
+        }))
+    }
+    let cr_note = if cr { " (change request requested)" } else { "" }
+    let sync_note = if sync_notified { "; sync published" } else { "" }
+    ok_out("pushed to $remote$cr_note$sync_note")
+}
+
+priv fn cmd_sync(repo_slug: str, now: bool, json: bool) -> CliOutput needs { std.sys.Env, std.sys.Fs, netffi.Transport } {
+    let local_url = match read_local_url() {
+        .Ok(u) => u
+        .Err(e) => return err_out(json, EXIT_USAGE, e)
+    }
+    let token = read_local_token()
+    if now {
+        let parsed = validate_repo_slug(repo_slug) ?? return err_out(json, EXIT_USAGE, "sync --now requires <owner>/<repo>")
+        let payload = std.json.encode(RepoPayload { owner: parsed.owner.clone(), name: parsed.name.clone(), repo: parsed.slug.clone() })
+        let reply = match http_call("POST", "$local_url/api/sync/publish", token, payload, HTTP_TIMEOUT_MS) {
+            .Ok(r) => r
+            .Err(e) => return err_out(json, EXIT_ERR, "sync publish failed: $e")
+        }
+        if !is_2xx(reply.status) {
+            return err_out(json, EXIT_ERR, "POST $local_url/api/sync/publish failed (HTTP ${reply.status})")
+        }
+        if json {
+            if !reply.body.trim().is_empty() { return ok_out(reply.body) }
+            return ok_out(std.json.encode(SyncActionDoc {
+                ok: true,
+                repo: parsed.slug.clone(),
+                status: reply.status,
+                message: "published",
+            }))
+        }
+        return ok_out("sync published for ${parsed.slug}")
+    }
+    let url = if repo_slug.is_empty() {
+        "$local_url/api/sync/status"
+    } else {
+        "$local_url/api/sync/status?repo=$repo_slug"
+    }
+    let reply = match http_call("GET", url, token, "", HTTP_TIMEOUT_MS) {
+        .Ok(r) => r
+        .Err(e) => return err_out(json, EXIT_ERR, "sync status failed: $e")
+    }
+    if !is_2xx(reply.status) {
+        return err_out(json, EXIT_ERR, "GET $url failed (HTTP ${reply.status})")
+    }
+    if json {
+        return ok_out(reply.body)
+    }
+    let body = reply.body.trim()
+    if body.is_empty() {
+        return ok_out("sync status: ok")
+    }
+    ok_out("sync status:\n$body")
+}
+
+priv fn cmd_fork(repo_slug: str, hub_flag: str, json: bool) -> CliOutput needs { std.sys.Env, std.sys.Fs, netffi.Transport } {
+    let parsed = validate_repo_slug(repo_slug) ?? return err_out(json, EXIT_USAGE, "invalid repo slug: $repo_slug")
+    let hub_url = match read_hub_url(hub_flag) {
+        .Ok(u) => u
+        .Err(e) => return err_out(json, EXIT_USAGE, e)
+    }
+    let token = read_hub_token()
+    let payload = std.json.encode(RepoPayload { owner: parsed.owner.clone(), name: parsed.name.clone(), repo: parsed.slug.clone() })
+    let url = "$hub_url/hub/${parsed.slug}/fork"
+    let reply = match http_call("POST", url, token, payload, HTTP_TIMEOUT_MS) {
+        .Ok(r) => r
+        .Err(e) => return err_out(json, EXIT_ERR, "fork request failed: $e")
+    }
+    if !is_2xx(reply.status) {
+        return err_out(json, EXIT_ERR, "POST $url failed (HTTP ${reply.status})")
+    }
+    if json {
+        if !reply.body.trim().is_empty() { return ok_out(reply.body) }
+        return ok_out(std.json.encode(ForkActionDoc {
+            ok: true,
+            repo: parsed.slug.clone(),
+            hub_url,
+            status: reply.status,
+            message: "fork requested",
+        }))
+    }
+    ok_out("fork requested for ${parsed.slug} from $hub_url (HTTP ${reply.status})")
+}
+
+priv fn cmd_pair(hub_url: str, token: str, json: bool) -> CliOutput needs { std.sys.Env, std.sys.Fs, netffi.Transport } {
+    let valid_hub = validate_base_url(hub_url) ?? return err_out(json, EXIT_USAGE, "invalid hub URL: $hub_url")
+    let valid_tok = validate_token(token) ?? return err_out(json, EXIT_USAGE, "invalid pairing token")
+    let local_url = match read_local_url() {
+        .Ok(u) => u
+        .Err(e) => return err_out(json, EXIT_USAGE, e)
+    }
+    let admin_tok = read_local_token()
+    let payload = std.json.encode(PairPayload { hub_url: valid_hub.clone(), token: valid_tok.clone() })
+    let mode = "local_file"
+    match http_call("POST", "$local_url/onboarding/hub/pair", admin_tok, payload, HTTP_TIMEOUT_MS) {
+        .Ok(r) => {
+            if !is_2xx(r.status) {
+                return err_out(json, EXIT_ERR, "POST $local_url/onboarding/hub/pair failed (HTTP ${r.status})")
+            }
+            mode = "server"
+        }
+        .Err(_) => {
+            mode = "local_file"
+        }
+    }
+    let path = match save_hub_config(valid_hub, valid_tok) {
+        .Ok(p) => p
+        .Err(e) => return err_out(json, EXIT_ERR, e)
+    }
+    if json {
+        return ok_out(std.json.encode(PairDoc {
+            ok: true,
+            hub_url: valid_hub,
+            mode,
+            config_path: path,
+            token_prefix: token_preview(valid_tok),
+        }))
+    }
+    if mode == "server" {
+        return ok_out("paired with $valid_hub (saved to $path, mode 0600)")
+    }
+    ok_out("local node unreachable; saved hub config for $valid_hub to $path (mode 0600)")
+}
+
+priv fn cmd_agent_add(client: str, repo: str, json: bool) -> CliOutput needs { std.sys.Env, std.sys.Fs, netffi.Transport } {
+    let kind = validate_agent_kind(client) ?? return err_out(json, EXIT_USAGE, "invalid agent client '$client' (expected claude, codex, or t3)")
+    let repo_scope = "*"
+    let token_name = "ichor-$kind-all"
+    if !repo.is_empty() {
+        let parsed = validate_repo_slug(repo) ?? return err_out(json, EXIT_USAGE, "invalid repo slug: $repo")
+        repo_scope = parsed.slug.clone()
+        token_name = "ichor-$kind-${parsed.name}"
+    }
+    let local_url = match read_local_url() {
+        .Ok(u) => u
+        .Err(e) => return err_out(json, EXIT_USAGE, e)
+    }
+    let branch_prefix = "$kind/*"
+    let payload = std.json.encode(TokenMintPayload {
+        name: token_name,
+        kind: "agent",
+        scopes: ["git:read", "git:write", "cr:read", "cr:write", "check:read"],
+        repos: [repo_scope.clone()],
+        branch_prefix: branch_prefix.clone(),
+        read_only: false,
+        expires_at: 0i64,
+    })
+    let admin_tok = read_local_token()
+    let reply = match http_call("POST", "$local_url/api/v1/tokens", admin_tok, payload, HTTP_TIMEOUT_MS) {
+        .Ok(r) => r
+        .Err(e) => return err_out(json, EXIT_ERR, "token mint request failed: $e")
+    }
+    if !is_2xx(reply.status) {
+        return err_out(json, EXIT_ERR, "POST $local_url/api/v1/tokens failed (HTTP ${reply.status})")
+    }
+    let minted = match (try std.json.decode<TokenMintResp>(reply.body)) {
+        .Ok(m) => m
+        .Err(_) => return err_out(json, EXIT_ERR, "invalid JSON response from /api/v1/tokens")
+    }
+    if minted.token.trim().is_empty() {
+        return err_out(json, EXIT_ERR, "server response did not contain a token")
+    }
+    let config = render_mcp_config(kind, local_url, minted.token)
+    if json {
+        return ok_out(std.json.encode(AgentAddDoc {
+            ok: true,
+            client: kind,
+            repo: repo_scope,
+            branch_prefix,
+            token_id: minted.id,
+            token: minted.token,
+            mcp_url: "$local_url/mcp",
+            config,
+        }))
+    }
+    ok_out(config)
+}
+
+priv fn cmd_git_setup(apply: bool, json: bool) -> CliOutput needs { std.sys.Env, std.sys.Process } {
+    let local_url = match read_local_url() {
+        .Ok(u) => u
+        .Err(e) => return err_out(json, EXIT_USAGE, e)
+    }
+    if local_url == DEFAULT_HUB_URL {
+        return err_out(json, EXIT_USAGE, "ICHOR_LOCAL_URL equals $DEFAULT_HUB_URL; refusing to create a rewrite loop")
+    }
+    let key = "url.$local_url/.insteadOf"
+    let instead_of = "https://ichor.run/"
+    let rendered = render_git_setup_cmd(local_url)
+    let applied = false
+    if apply {
+        let out = match run_process("git", ["config", "--global", key, instead_of.clone()], ".") {
+            .Ok(o) => o
+            .Err(e) => return err_out(json, EXIT_ERR, e)
+        }
+        let code = exit_code_of(out.status)
+        if code != 0u8 {
+            let detail = out.stderr.trim()
+            let msg = if detail.is_empty() { "git config failed (exit $code)" } else { "git config failed: $detail" }
+            return err_out(json, EXIT_ERR, msg)
+        }
+        applied = true
+    }
+    if json {
+        return ok_out(std.json.encode(GitSetupDoc {
+            ok: true,
+            local_url,
+            instead_of,
+            command: rendered,
+            applied,
+        }))
+    }
+    if applied {
+        return ok_out("applied: $rendered")
+    }
+    ok_out(rendered)
+}
+
+pub fn run_cli(args: [str]) -> CliOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, netffi.Transport } {
+    let json_hint = has_json_flag(args)
+    let cmd = match parse_args(args) {
+        .Ok(c) => c
+        .Err(e) => return err_out(json_hint, EXIT_USAGE, e)
+    }
+    match cmd {
+        .Help { json } => ok_out(render_help(json))
+        .Version { json } => ok_out(render_version(json))
+        .Status { json } => cmd_status(json)
+        .Up { json } => cmd_up(json)
+        .Clone { repo, dir, json } => cmd_clone(repo, dir, json)
+        .Push { cr, title, remote, json } => cmd_push(cr, title, remote, json)
+        .Sync { repo, now, json } => cmd_sync(repo, now, json)
+        .Fork { repo, hub, json } => cmd_fork(repo, hub, json)
+        .Pair { hub_url, token, json } => cmd_pair(hub_url, token, json)
+        .AgentAdd { client, repo, json } => cmd_agent_add(client, repo, json)
+        .GitSetup { apply, json } => cmd_git_setup(apply, json)
+    }
+}

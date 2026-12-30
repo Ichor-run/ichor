@@ -1,0 +1,10 @@
+Package {
+    name: "onboarding"
+    version: "0.1.0"
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "netffi", source: .Path { path: "../netffi" }, allow_ffi: true }
+        Dep { name: "core", source: .Path { path: "../core" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "providers", source: .Path { path: "../providers" }, caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
+    ]
+}

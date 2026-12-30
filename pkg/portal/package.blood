@@ -20,5 +20,8 @@ Package {
         Dep { name: "ci_exec", source: .Path { path: "../ci_exec" }, caps: [.Fs], allow_ffi: true }
         Dep { name: "ci_reviewer", source: .Path { path: "../ci_reviewer" }, allow_ffi: true }
         Dep { name: "ci_graph", source: .Path { path: "../ci_graph" }, caps: [.Clock, .Env, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "sync_protocol", source: .Path { path: "../sync_protocol" }, allow_ffi: true }
+        Dep { name: "ichor_sync", source: .Path { path: "../ichor_sync" }, caps: [.Clock, .Fs, .Stdio, .Process], allow_ffi: true }
+        Dep { name: "onboarding", source: .Path { path: "../onboarding" }, caps: [.Clock, .Env, .Fs, .Process, .Stdio], allow_ffi: true }
     ]
 }

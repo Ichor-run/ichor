@@ -1,0 +1,391 @@
+namespace ichor_cli
+
+layer FakeCliTransport: netffi.Transport {
+    fn request(
+        method: str,
+        url: str,
+        headers_nl: str,
+        body: str,
+        timeout_ms: u64,
+    ) -> netffi.HttpReply fails { netffi.Error } {
+        let _ = timeout_ms
+        assert !headers_nl.contains("LOCAL-ADMIN-MARKER-123")
+        if method == "POST" && url == "http://127.0.0.1:38911/hub/someone/project/fork" {
+            assert !headers_nl.contains("Authorization:")
+            return netffi.HttpReply { status: 401u32, body: "", headers: "" }
+        }
+        if method == "GET" && url == "http://127.0.0.1:8080/healthz" {
+            return netffi.HttpReply { status: 200u32, body: "{\"status\":\"ok\",\"service\":\"ichor\"}", headers: "" }
+        }
+        if method == "GET" && url == "http://127.0.0.1:8080/shell/state" {
+            if headers_nl.contains("Authorization: Bearer bad-tok") {
+                return netffi.HttpReply { status: 401u32, body: "{\"error\":\"unauthorized\"}", headers: "" }
+            }
+            if !headers_nl.contains("Authorization: Bearer test-admin") {
+                return netffi.HttpReply { status: 401u32, body: "{\"error\":\"missing token\"}", headers: "" }
+            }
+            return netffi.HttpReply {
+                status: 200u32,
+                body: "{\"schema\":1,\"icon\":\"idle\",\"pill\":\"\",\"title\":\"Ready\",\"lines\":[\"2 of 4 slots busy\",\"Paired with ichor.run\"],\"menu\":[],\"stay_awake\":false,\"open_url\":\"/\",\"refresh_secs\":15}",
+                headers: "",
+            }
+        }
+        if method == "GET" && url == "http://127.0.0.1:8080/api/sync/status" {
+            return netffi.HttpReply { status: 200u32, body: "{\"paired\":true,\"pending\":0}", headers: "" }
+        }
+        if method == "GET" && url == "http://127.0.0.1:8080/api/sync/status?repo=acme/flame" {
+            return netffi.HttpReply { status: 200u32, body: "{\"repo\":\"acme/flame\",\"seq\":3}", headers: "" }
+        }
+        if method == "POST" && url == "http://127.0.0.1:8080/api/sync/publish" {
+            if !body.contains("\"repo\":\"acme/flame\"") {
+                return netffi.HttpReply { status: 400u32, body: "{\"error\":\"missing repo\"}", headers: "" }
+            }
+            return netffi.HttpReply { status: 200u32, body: "{\"ok\":true,\"seq\":4}", headers: "" }
+        }
+        if method == "POST" && url == "https://ichor.run/hub/acme/flame/fork" {
+            if !headers_nl.contains("Authorization: Bearer hub-tok-123456") {
+                return netffi.HttpReply { status: 401u32, body: "{\"error\":\"auth required\"}", headers: "" }
+            }
+            return netffi.HttpReply { status: 202u32, body: "{\"ok\":true,\"repo\":\"acme/flame\",\"status\":\"queued\"}", headers: "" }
+        }
+        if method == "POST" && url == "https://hub.example.test/hub/acme/flame/fork" {
+            return netffi.HttpReply { status: 200u32, body: "{\"ok\":true,\"hub\":\"custom\"}", headers: "" }
+        }
+        if method == "POST" && url == "http://127.0.0.1:8080/onboarding/hub/pair" {
+            if body.contains("reject-token") {
+                return netffi.HttpReply { status: 401u32, body: "{\"error\":\"invalid pairing token\"}", headers: "" }
+            }
+            return netffi.HttpReply { status: 200u32, body: "{\"ok\":true}", headers: "" }
+        }
+        if method == "POST" && url == "http://127.0.0.1:8080/api/v1/tokens" {
+            if body.contains("\"branch_prefix\":\"claude/*\"") && body.contains("\"repos\":[\"acme/flame\"]") {
+                return netffi.HttpReply { status: 201u32, body: "{\"id\":42,\"token\":\"ich_agt_0123456789abcdef0123456789abcdef\",\"read_only\":false,\"expires_at\":0}", headers: "" }
+            }
+            if body.contains("\"branch_prefix\":\"codex/*\"") && body.contains("\"repos\":[\"*\"]") {
+                return netffi.HttpReply { status: 201u32, body: "{\"id\":43,\"token\":\"ich_agt_abcdef0123456789abcdef0123456789\",\"read_only\":false,\"expires_at\":0}", headers: "" }
+            }
+            if body.contains("\"branch_prefix\":\"t3/*\"") {
+                return netffi.HttpReply { status: 201u32, body: "{\"id\":44,\"token\":\"ich_agt_fedcba9876543210fedcba9876543210\",\"read_only\":false,\"expires_at\":0}", headers: "" }
+            }
+            return netffi.HttpReply { status: 403u32, body: "{\"error\":\"unexpected mint body\"}", headers: "" }
+        }
+        netffi.HttpReply { status: 404u32, body: "{\"error\":\"not found\"}", headers: "" }
+    }
+}
+
+layer OfflineCliTransport: netffi.Transport {
+    fn request(
+        method: str,
+        url: str,
+        headers_nl: str,
+        body: str,
+        timeout_ms: u64,
+    ) -> netffi.HttpReply fails { netffi.Error } {
+        let _ = (method.len(), url.len(), headers_nl.len(), body.len(), timeout_ms)
+        fail netffi.Error.Transport { code: -7, detail: "connection refused" }
+    }
+}
+
+test "version and help output in human and json modes" {
+    provide { std.sys.Host, FakeCliTransport } {
+        let vh = run_cli(["version"])
+        assert vh.exit_code == 0u8
+        assert vh.stdout.contains("ichor 0.1.0")
+        assert vh.stdout.contains("Blood v0.0.19")
+        assert vh.stderr.is_empty()
+
+        let vj = run_cli(["version", "--json"])
+        assert vj.exit_code == 0u8
+        assert vj.stdout.contains("\"version\":\"0.1.0\"")
+        assert vj.stdout.contains("\"blood\":\"v0.0.19\"")
+
+        let hh = run_cli(["--help"])
+        assert hh.exit_code == 0u8
+        assert hh.stdout.contains("git-setup")
+        assert hh.stdout.contains("agent add")
+
+        let h2 = run_cli(["help"])
+        assert h2.exit_code == 0u8
+        assert h2.stdout == hh.stdout
+
+        let empty = run_cli([])
+        assert empty.exit_code == 0u8
+        assert empty.stdout == hh.stdout
+
+        let hj = run_cli(["help", "--json"])
+        assert hj.exit_code == 0u8
+        assert hj.stdout.contains("\"commands\":[")
+    }
+}
+
+test "url, repo slug, agent kind, token, and remote validators" {
+    assert validate_base_url("http://127.0.0.1:8080/") == .Some("http://127.0.0.1:8080")
+    assert validate_base_url("https://ichor.run///") == .Some("https://ichor.run")
+    assert validate_base_url("ftp://ichor.run").is_none()
+    assert validate_base_url("https://ichor.run?x=1").is_none()
+    assert validate_base_url("https://ichor.run#frag").is_none()
+    assert validate_base_url("https://user:pass@ichor.run").is_none()
+    assert validate_base_url("https://ichor.run bad").is_none()
+    assert validate_base_url("https://").is_none()
+
+    let ok = validate_repo_slug("acme/flame-2.0")
+    assert ok is .Some(p) && p.owner == "acme" && p.name == "flame-2.0" && p.slug == "acme/flame-2.0"
+    assert validate_repo_slug("acme").is_none()
+    assert validate_repo_slug("a/b/c").is_none()
+    assert validate_repo_slug("../evil").is_none()
+    assert validate_repo_slug("acme/..").is_none()
+    assert validate_repo_slug("acme/-bad").is_none()
+    assert validate_repo_slug("acme/with space").is_none()
+
+    assert validate_agent_kind("claude") == .Some("claude")
+    assert validate_agent_kind("Codex") == .Some("codex")
+    assert validate_agent_kind("T3") == .Some("t3")
+    assert validate_agent_kind("cursor").is_none()
+
+    assert validate_token("tok_abc") == .Some("tok_abc")
+    assert validate_token("").is_none()
+    assert validate_token("tok\nnewline").is_none()
+
+    assert validate_remote("origin") == .Some("origin")
+    assert validate_remote("-bad").is_none()
+    assert validate_remote("bad remote").is_none()
+
+    assert parse_repo_from_remote_url("http://127.0.0.1:8080/acme/flame.git") == .Some("acme/flame")
+    assert parse_repo_from_remote_url("https://ichor.run/acme/flame") == .Some("acme/flame")
+    assert parse_repo_from_remote_url("git@example.com:acme/flame.git").is_none()
+}
+
+test "arg parsing and usage exit codes" {
+    provide { std.sys.Host, FakeCliTransport } {
+        let bad_cmd = run_cli(["bogus"])
+        assert bad_cmd.exit_code == 2u8
+        assert bad_cmd.stderr.contains("unknown command")
+
+        let bad_cmd_j = run_cli(["bogus", "--json"])
+        assert bad_cmd_j.exit_code == 2u8
+        assert bad_cmd_j.stdout.contains("\"ok\":false")
+        assert bad_cmd_j.stdout.contains("\"exit_code\":2")
+
+        assert run_cli(["clone"]).exit_code == 2u8
+        assert run_cli(["clone", "badslug"]).exit_code == 2u8
+        assert run_cli(["push", "--title", "hello"]).exit_code == 2u8
+        assert run_cli(["push", "--remote", "-evil"]).exit_code == 2u8
+        assert run_cli(["sync", "--now"]).exit_code == 2u8
+        assert run_cli(["fork", "not-a-slug"]).exit_code == 2u8
+        assert run_cli(["pair", "https://ichor.run"]).exit_code == 2u8
+        assert run_cli(["pair", "ftp://bad", "tok"]).exit_code == 2u8
+        assert run_cli(["agent"]).exit_code == 2u8
+        assert run_cli(["agent", "add", "unknown"]).exit_code == 2u8
+        assert run_cli(["agent", "add", "claude", "--repo", "bad"]).exit_code == 2u8
+        assert run_cli(["git-setup", "--nope"]).exit_code == 2u8
+    }
+}
+
+test "git-setup renders insteadOf command and refuses rewrite loop" {
+    provide { std.sys.Host, FakeCliTransport } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("ICHOR_LOCAL_URL", "http://127.0.0.1:8080")
+            let h = run_cli(["git-setup"])
+            assert h.exit_code == 0u8
+            assert h.stdout.trim() == "git config --global url.\"http://127.0.0.1:8080/\".insteadOf \"https://ichor.run/\""
+
+            let j = run_cli(["git-setup", "--json"])
+            assert j.exit_code == 0u8
+            assert j.stdout.contains("\"applied\":false")
+            assert j.stdout.contains("\"instead_of\":\"https://ichor.run/\"")
+
+            std.sys.Env.Test.set("ICHOR_LOCAL_URL", "https://ichor.run/")
+            let loop_err = run_cli(["git-setup"])
+            assert loop_err.exit_code == 2u8
+            assert loop_err.stderr.contains("rewrite loop")
+        }
+    }
+}
+
+test "status uses bearer token and renders human summary or raw json" {
+    provide { std.sys.Host, FakeCliTransport } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("ICHOR_LOCAL_URL", "http://127.0.0.1:8080")
+            std.sys.Env.Test.set("ICHOR_ADMIN_TOKEN", "test-admin")
+            let h = run_cli(["status"])
+            assert h.exit_code == 0u8
+            assert h.stdout.contains("ichor: Ready [idle]")
+            assert h.stdout.contains("2 of 4 slots busy")
+
+            let j = run_cli(["status", "--json"])
+            assert j.exit_code == 0u8
+            assert j.stdout.contains("\"schema\":1")
+            assert j.stdout.contains("\"icon\":\"idle\"")
+
+            std.sys.Env.Test.set("ICHOR_ADMIN_TOKEN", "bad-tok")
+            let unauth = run_cli(["status"])
+            assert unauth.exit_code == 1u8
+            assert unauth.stderr.contains("HTTP 401")
+        }
+    }
+}
+
+test "status fails cleanly when node is offline" {
+    provide { std.sys.Host, OfflineCliTransport } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("ICHOR_LOCAL_URL", "http://127.0.0.1:8080")
+            let r = run_cli(["status", "--json"])
+            assert r.exit_code == 1u8
+            assert r.stdout.contains("\"ok\":false")
+            assert r.stdout.contains("connection refused")
+        }
+    }
+}
+
+test "up reports already running when healthy and fails offline without server binary" {
+    provide { std.sys.Host, FakeCliTransport } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("ICHOR_LOCAL_URL", "http://127.0.0.1:8080")
+            let h = run_cli(["up"])
+            assert h.exit_code == 0u8
+            assert h.stdout.contains("ichor is running at http://127.0.0.1:8080")
+
+            let j = run_cli(["up", "--json"])
+            assert j.exit_code == 0u8
+            assert j.stdout.contains("\"already_running\":true")
+            assert j.stdout.contains("\"state\":\"running\"")
+        }
+    }
+    provide { std.sys.Host, OfflineCliTransport } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("ICHOR_LOCAL_URL", "http://127.0.0.1:8080")
+            std.sys.Env.Test.set("ICHOR_SERVER_BIN", "/nonexistent/ichor-server")
+            let r = run_cli(["up"])
+            assert r.exit_code == 1u8
+            assert r.stderr.contains("no server binary")
+        }
+    }
+}
+
+test "sync queries status and publishes with --now" {
+    provide { std.sys.Host, FakeCliTransport } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("ICHOR_LOCAL_URL", "http://127.0.0.1:8080")
+            let s = run_cli(["sync", "--json"])
+            assert s.exit_code == 0u8
+            assert s.stdout.contains("\"paired\":true")
+
+            let sr = run_cli(["sync", "acme/flame", "--json"])
+            assert sr.exit_code == 0u8
+            assert sr.stdout.contains("\"seq\":3")
+
+            let p = run_cli(["sync", "acme/flame", "--now"])
+            assert p.exit_code == 0u8
+            assert p.stdout.contains("sync published for acme/flame")
+
+            let pj = run_cli(["sync", "acme/flame", "--now", "--json"])
+            assert pj.exit_code == 0u8
+            assert pj.stdout.contains("\"seq\":4")
+        }
+    }
+}
+
+test "fork never sends local admin credentials to a custom hub" {
+    provide { std.sys.Host, FakeCliTransport } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("ICHOR_ADMIN_TOKEN", "LOCAL-ADMIN-MARKER-123")
+            let r = run_cli(["fork", "someone/project", "--hub", "http://127.0.0.1:38911"])
+            assert r.exit_code == 1u8 && r.stderr.contains("HTTP 401")
+        }
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        std.sys.write_text(d.join("token")?, "LOCAL-ADMIN-MARKER-123")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("ICHOR_CONFIG_DIR", d.path())
+            assert read_local_token() == "LOCAL-ADMIN-MARKER-123"
+            assert read_hub_token().is_empty()
+        }
+    }
+}
+
+test "fork calls default and custom hub with auth token" {
+    provide { std.sys.Host, FakeCliTransport } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("ICHOR_HUB_URL", "https://ichor.run")
+            std.sys.Env.Test.set("ICHOR_HUB_TOKEN", "hub-tok-123456")
+            let r = run_cli(["fork", "acme/flame"])
+            assert r.exit_code == 0u8
+            assert r.stdout.contains("HTTP 202")
+
+            let rj = run_cli(["fork", "acme/flame", "--hub", "https://hub.example.test", "--json"])
+            assert rj.exit_code == 0u8
+            assert rj.stdout.contains("\"hub\":\"custom\"")
+        }
+    }
+}
+
+test "pair links via server, persists mode 0600 hub.json, and handles offline fallback" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg_dir = d.join("ichor-cfg")?
+
+        provide { FakeCliTransport, std.sys.Env.Test } {
+            std.sys.Env.Test.set("ICHOR_LOCAL_URL", "http://127.0.0.1:8080")
+            std.sys.Env.Test.set("ICHOR_CONFIG_DIR", cfg_dir.clone())
+
+            let rej = run_cli(["pair", "https://ichor.run", "reject-token"])
+            assert rej.exit_code == 1u8
+            assert rej.stderr.contains("HTTP 401")
+
+            let ok = run_cli(["pair", "https://ichor.run", "pair-secret-9999", "--json"])
+            assert ok.exit_code == 0u8
+            assert ok.stdout.contains("\"mode\":\"server\"")
+            assert !ok.stdout.contains("pair-secret-9999")
+
+            let hub_path = std.path.join(cfg_dir, "hub.json")
+            let st = std.sys.Fs.stat(hub_path)?
+            assert (st.mode & 0o777u16) == 0o600u16
+            let content = std.sys.Fs.read_text(hub_path)?
+            assert content.contains("\"hub_url\":\"https://ichor.run\"")
+            assert content.contains("\"token\":\"pair-secret-9999\"")
+        }
+
+        provide { OfflineCliTransport, std.sys.Env.Test } {
+            std.sys.Env.Test.set("ICHOR_LOCAL_URL", "http://127.0.0.1:8080")
+            std.sys.Env.Test.set("ICHOR_CONFIG_DIR", cfg_dir.clone())
+            let off = run_cli(["pair", "https://ichor.run", "offline-secret-8888", "--json"])
+            assert off.exit_code == 0u8
+            assert off.stdout.contains("\"mode\":\"local_file\"")
+            assert !off.stdout.contains("offline-secret-8888")
+            let hub_path = std.path.join(cfg_dir, "hub.json")
+            let st = std.sys.Fs.stat(hub_path)?
+            assert (st.mode & 0o777u16) == 0o600u16
+        }
+    }
+}
+
+test "agent add mints scoped token and renders mcp config for claude, codex, and t3" {
+    provide { std.sys.Host, FakeCliTransport } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("ICHOR_LOCAL_URL", "http://127.0.0.1:8080")
+            std.sys.Env.Test.set("ICHOR_ADMIN_TOKEN", "test-admin")
+
+            let cl = run_cli(["agent", "add", "claude", "--repo", "acme/flame"])
+            assert cl.exit_code == 0u8
+            assert cl.stdout.contains("\"mcpServers\"")
+            assert cl.stdout.contains("ich_agt_0123456789abcdef0123456789abcdef")
+
+            let clj = run_cli(["agent", "add", "claude", "--repo", "acme/flame", "--json"])
+            assert clj.exit_code == 0u8
+            assert clj.stdout.contains("\"branch_prefix\":\"claude/*\"")
+            assert clj.stdout.contains("\"token_id\":42")
+
+            let cx = run_cli(["agent", "add", "codex"])
+            assert cx.exit_code == 0u8
+            assert cx.stdout.contains("[mcp_servers.ichor]")
+            assert cx.stdout.contains("ich_agt_abcdef0123456789abcdef0123456789")
+
+            let t3j = run_cli(["agent", "add", "t3", "--json"])
+            assert t3j.exit_code == 0u8
+            assert t3j.stdout.contains("\"client\":\"t3\"")
+            assert t3j.stdout.contains("\"branch_prefix\":\"t3/*\"")
+            assert t3j.stdout.contains("\"token_id\":44")
+        }
+    }
+}

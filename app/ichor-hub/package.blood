@@ -1,0 +1,14 @@
+Package {
+    name: "ichor_hub"
+    version: "0.1.0"
+    entry: "ichor_hub.main"
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "netffi", source: .Path { path: "../../pkg/netffi" }, allow_ffi: true }
+        Dep { name: "forge", source: .Path { path: "../../pkg/forge" }, caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "sync_protocol", source: .Path { path: "../../pkg/sync_protocol" }, allow_ffi: true }
+        Dep { name: "ichor_sync", source: .Path { path: "../../pkg/ichor_sync" }, caps: [.Clock, .Fs, .Stdio, .Process], allow_ffi: true }
+        Dep { name: "portal", source: .Path { path: "../../pkg/portal" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+    ]
+}

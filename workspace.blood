@@ -16,9 +16,14 @@ Workspace {
         "pkg/ci_exec",
         "pkg/ci_reviewer",
         "pkg/ci_graph",
+        "pkg/sync_protocol",
+        "pkg/ichor_sync",
+        "pkg/onboarding",
         "pkg/portal",
         "app/ichor",
-        "app/ichor-agent"
+        "app/ichor-agent",
+        "app/ichor-hub",
+        "app/ichor-cli"
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }

@@ -1,0 +1,10 @@
+Package {
+    name: "ichor_cli"
+    version: "0.1.0"
+    entry: "ichor_cli.main"
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "netffi", source: .Path { path: "../../pkg/netffi" }, allow_ffi: true }
+        Dep { name: "sync_protocol", source: .Path { path: "../../pkg/sync_protocol" }, allow_ffi: true }
+    ]
+}

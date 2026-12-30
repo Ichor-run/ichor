@@ -237,8 +237,25 @@ CREATE INDEX IF NOT EXISTS forge_queue_order ON forge_merge_queue(repo_id, posit
 CREATE INDEX IF NOT EXISTS forge_audit_repo ON forge_audit_events(repo_id, id);
 CREATE INDEX IF NOT EXISTS forge_verdict_rev ON forge_cr_verdicts(cr_id, rev_num);
 CREATE INDEX IF NOT EXISTS forge_comment_rev ON forge_cr_comments(cr_id, rev_num);
-COMMIT;
 """)?
+    let info = query_rows(mut s, "SELECT * FROM forge_repos LIMIT 0", [])?
+    for (name, definition) in [
+        ("fork_of_id", "TEXT NOT NULL DEFAULT ''"),
+        ("ci_enabled", "INTEGER NOT NULL DEFAULT 1 CHECK(ci_enabled IN (0,1))"),
+        ("pool_id", "TEXT NOT NULL DEFAULT ''"),
+        ("home_node_id", "TEXT NOT NULL DEFAULT ''"),
+        ("sync_mode", "TEXT NOT NULL DEFAULT 'local_only' CHECK(sync_mode IN ('local_only','public_mirror','private_mirror'))"),
+        ("ref_epoch", "INTEGER NOT NULL DEFAULT 0 CHECK(ref_epoch>=0)"),
+    ] {
+        let present = for column in info.columns {
+            if column.name == name { break true }
+        } else { false }
+        if !present {
+            s.script("ALTER TABLE forge_repos ADD COLUMN $name $definition")?
+            if name == "ci_enabled" { s.script("UPDATE forge_repos SET ci_enabled=0 WHERE fork_of_id<>''")? }
+        }
+    }
+    s.commit()?
     let schema_rows = query_rows(mut s, "SELECT sql FROM sqlite_master WHERE type='table' AND name='forge_crs'", [])?
     if schema_rows.len() > 0 {
         let ddl = text_cell(schema_rows, 0, 0)
@@ -296,6 +313,8 @@ pub fn ForgeStore.update_mirror(mut s: ForgeStore, id: str, url: str, mode: str,
         [text_val(url), text_val(mode), text_val(filter), bool_val(disable_actions), int_val(updated_at), text_val(id)])?
 }
 
+const REPO_COLUMNS: str = "id, owner, name, description, visibility, default_branch, mirror_url, mirror_mode, mirror_branch_filter, disable_github_actions, merge_strategy, disk_path, created_at, updated_at, ci_enabled, fork_of_id, pool_id, home_node_id, sync_mode, ref_epoch"
+
 priv fn read_repo(rows: bsqlite.RowSet, i: u64) -> Repo {
     Repo {
         id: text_cell(rows, i, 0),
@@ -312,32 +331,47 @@ priv fn read_repo(rows: bsqlite.RowSet, i: u64) -> Repo {
         disk_path: text_cell(rows, i, 11),
         created_at: int_cell(rows, i, 12),
         updated_at: int_cell(rows, i, 13),
+        ci_enabled: int_cell(rows, i, 14) != 0,
+        fork_of_id: text_cell(rows, i, 15),
+        pool_id: text_cell(rows, i, 16),
+        home_node_id: text_cell(rows, i, 17),
+        sync_mode: text_cell(rows, i, 18),
+        ref_epoch: int_cell(rows, i, 19),
     }
 }
 
 pub fn ForgeStore.create_repo(mut s: ForgeStore, v: Repo) needs { std.sys.Fs } fails { Error } {
     if !valid_slug(v.owner) || !valid_slug(v.name) || !valid_slug(v.id) { fail Error.Invalid { detail: "invalid repo identity" } }
     execute_sql(mut s,
-        "INSERT INTO forge_repos (id, owner, name, description, visibility, default_branch, mirror_url, mirror_mode, mirror_branch_filter, disable_github_actions, merge_strategy, disk_path, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO forge_repos ($REPO_COLUMNS) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [
             text_val(v.id), text_val(v.owner), text_val(v.name),
             text_val(v.description), text_val(v.visibility), text_val(v.default_branch),
             text_val(v.mirror_url), text_val(v.mirror_mode), text_val(v.mirror_branch_filter),
             bool_val(v.disable_github_actions), text_val(v.merge_strategy), text_val(v.disk_path),
-            int_val(v.created_at), int_val(v.updated_at),
+            int_val(v.created_at), int_val(v.updated_at), bool_val(v.ci_enabled && v.fork_of_id.is_empty()),
+            text_val(v.fork_of_id), text_val(v.pool_id), text_val(v.home_node_id), text_val(v.sync_mode), int_val(v.ref_epoch),
         ],
     )?
+}
+
+pub fn ForgeStore.create_fork_repository(mut s: ForgeStore, repo: Repo, fork_of_id: str) -> Repo needs { std.sys.Fs } fails { Error } {
+    if fork_of_id.is_empty() || fork_of_id == repo.id { fail Error.Invalid { detail: "invalid fork source" } }
+    let forked = Repo { fork_of_id: fork_of_id.clone(), ci_enabled: false, ..repo.clone() }
+    s.create_repo(forked)?
+    forked
 }
 
 pub fn ForgeStore.update_repo(mut s: ForgeStore, v: Repo) needs { std.sys.Fs } fails { Error } {
     if !valid_slug(v.owner) || !valid_slug(v.name) || !valid_slug(v.id) { fail Error.Invalid { detail: "invalid repo identity" } }
     execute_sql(mut s,
-        "UPDATE forge_repos SET owner=?, name=?, description=?, visibility=?, default_branch=?, mirror_url=?, mirror_mode=?, mirror_branch_filter=?, disable_github_actions=?, merge_strategy=?, updated_at=? WHERE id=?",
+        "UPDATE forge_repos SET owner=?, name=?, description=?, visibility=?, default_branch=?, mirror_url=?, mirror_mode=?, mirror_branch_filter=?, disable_github_actions=?, merge_strategy=?, updated_at=?, ci_enabled=CASE WHEN ?<>'' AND fork_of_id<>? THEN 0 ELSE ? END, fork_of_id=?, pool_id=?, home_node_id=?, sync_mode=?, ref_epoch=? WHERE id=?",
         [
             text_val(v.owner), text_val(v.name), text_val(v.description),
             text_val(v.visibility), text_val(v.default_branch), text_val(v.mirror_url),
             text_val(v.mirror_mode), text_val(v.mirror_branch_filter), bool_val(v.disable_github_actions),
-            text_val(v.merge_strategy), int_val(v.updated_at), text_val(v.id),
+            text_val(v.merge_strategy), int_val(v.updated_at), text_val(v.fork_of_id), text_val(v.fork_of_id), bool_val(v.ci_enabled),
+            text_val(v.fork_of_id), text_val(v.pool_id), text_val(v.home_node_id), text_val(v.sync_mode), int_val(v.ref_epoch), text_val(v.id),
         ],
     )?
 }
@@ -347,17 +381,17 @@ pub fn ForgeStore.delete_repo(mut s: ForgeStore, id: str) needs { std.sys.Fs } f
 }
 
 pub fn ForgeStore.get_repo(mut s: ForgeStore, owner: str, name: str) -> Option<Repo> needs { std.sys.Fs } fails { Error } {
-    let rows = query_rows(mut s, "SELECT id, owner, name, description, visibility, default_branch, mirror_url, mirror_mode, mirror_branch_filter, disable_github_actions, merge_strategy, disk_path, created_at, updated_at FROM forge_repos WHERE owner=? AND name=?", [text_val(owner), text_val(name)])?
+    let rows = query_rows(mut s, "SELECT $REPO_COLUMNS FROM forge_repos WHERE owner=? AND name=?", [text_val(owner), text_val(name)])?
     if rows.len() == 0 { .None } else { .Some(read_repo(rows, 0)) }
 }
 
 pub fn ForgeStore.get_repo_by_id(mut s: ForgeStore, id: str) -> Option<Repo> needs { std.sys.Fs } fails { Error } {
-    let rows = query_rows(mut s, "SELECT id, owner, name, description, visibility, default_branch, mirror_url, mirror_mode, mirror_branch_filter, disable_github_actions, merge_strategy, disk_path, created_at, updated_at FROM forge_repos WHERE id=?", [text_val(id)])?
+    let rows = query_rows(mut s, "SELECT $REPO_COLUMNS FROM forge_repos WHERE id=?", [text_val(id)])?
     if rows.len() == 0 { .None } else { .Some(read_repo(rows, 0)) }
 }
 
 pub fn ForgeStore.list_repos(mut s: ForgeStore) -> Vec<Repo> needs { std.sys.Fs } fails { Error } {
-    let rows = query_rows(mut s, "SELECT id, owner, name, description, visibility, default_branch, mirror_url, mirror_mode, mirror_branch_filter, disable_github_actions, merge_strategy, disk_path, created_at, updated_at FROM forge_repos ORDER BY owner, name", [])?
+    let rows = query_rows(mut s, "SELECT $REPO_COLUMNS FROM forge_repos ORDER BY owner, name", [])?
     let out: Vec<Repo> = Vec.with_capacity(rows.len())
     for i in 0..rows.len() { out.push(read_repo(rows, i)) }
     out

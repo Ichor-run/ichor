@@ -1,0 +1,997 @@
+namespace portal
+
+const ROUTE_ONBOARDING: u32 = 111
+const ROUTE_OB_MACHINE: u32 = 112
+const ROUTE_OB_CREATE: u32 = 113
+const ROUTE_OB_IMPORT: u32 = 114
+const ROUTE_OB_CHECK: u32 = 115
+const ROUTE_OB_PAIR: u32 = 116
+const ROUTE_OB_PUBLISH: u32 = 117
+const ROUTE_OB_CONNECT: u32 = 118
+const ROUTE_OB_TOKEN: u32 = 119
+const ROUTE_OB_ADD: u32 = 120
+const ROUTE_OB_CODE: u32 = 121
+const ROUTE_OB_AZURE_START: u32 = 122
+const ROUTE_OB_AZURE_CHECK: u32 = 123
+const ROUTE_OB_AZURE_CLI: u32 = 124
+const ROUTE_OB_PROFILE: u32 = 125
+const ROUTE_OB_OUTPUTS: u32 = 126
+const ROUTE_OB_CAP: u32 = 127
+const ROUTE_SHELL_STATE: u32 = 128
+const ROUTE_LIVE_STRIP: u32 = 129
+const ROUTE_PAIR_SCRIPT: u32 = 130
+const ROUTE_AGENT_PAIR: u32 = 131
+const ROUTE_AGENT_NEXT: u32 = 132
+const ROUTE_AGENT_COMPLETE: u32 = 133
+const ROUTE_SYNC_PUBLISH: u32 = 134
+const ROUTE_SYNC_PULL: u32 = 135
+const ROUTE_SYNC_STATUS: u32 = 136
+
+priv fn register_onboarding_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/onboarding", ROUTE_ONBOARDING)?
+    b.add(.Post, "/onboarding/machine", ROUTE_OB_MACHINE)?
+    b.add(.Post, "/onboarding/repo/create", ROUTE_OB_CREATE)?
+    b.add(.Post, "/onboarding/repo/import", ROUTE_OB_IMPORT)?
+    b.add(.Post, "/onboarding/repo/check", ROUTE_OB_CHECK)?
+    b.add(.Post, "/onboarding/hub/pair", ROUTE_OB_PAIR)?
+    b.add(.Post, "/onboarding/hub/publish", ROUTE_OB_PUBLISH)?
+    b.add(.Post, "/onboarding/agents/connect", ROUTE_OB_CONNECT)?
+    b.add(.Post, "/onboarding/agents/token", ROUTE_OB_TOKEN)?
+    b.add(.Post, "/onboarding/machines/add", ROUTE_OB_ADD)?
+    b.add(.Post, "/onboarding/machines/code", ROUTE_OB_CODE)?
+    b.add(.Post, "/onboarding/azure/start", ROUTE_OB_AZURE_START)?
+    b.add(.Post, "/onboarding/azure/check", ROUTE_OB_AZURE_CHECK)?
+    b.add(.Post, "/onboarding/azure/cli", ROUTE_OB_AZURE_CLI)?
+    b.add(.Post, "/onboarding/aws/profile", ROUTE_OB_PROFILE)?
+    b.add(.Post, "/onboarding/aws/outputs", ROUTE_OB_OUTPUTS)?
+    b.add(.Post, "/onboarding/cap", ROUTE_OB_CAP)?
+    b.add(.Get, "/shell/state", ROUTE_SHELL_STATE)?
+    b.add(.Get, "/live/strip", ROUTE_LIVE_STRIP)?
+    b.add(.Get, "/pair.sh", ROUTE_PAIR_SCRIPT)?
+    b.add(.Post, "/api/agent/pair", ROUTE_AGENT_PAIR)?
+    b.add(.Get, "/api/agent/next-job", ROUTE_AGENT_NEXT)?
+    b.add(.Post, "/api/agent/complete", ROUTE_AGENT_COMPLETE)?
+    b.add(.Post, "/api/sync/publish", ROUTE_SYNC_PUBLISH)?
+    b.add(.Post, "/api/sync/pull", ROUTE_SYNC_PULL)?
+    b.add(.Get, "/api/sync/status", ROUTE_SYNC_STATUS)?
+}
+
+priv fn sync_status(cfg: PortalConfig, slug: str) -> http.Response needs { std.sys.Fs } {
+    let db = bsqlite.Database.open_rw(cfg.db_path) ?? return http.Response.status(500)
+    defer db.close()
+    let counts = db.query_params("""
+SELECT count(*),count(o.id) FROM sync_repository r
+LEFT JOIN sync_outbox o ON o.repo_id=r.repo_id
+LEFT JOIN forge_repos f ON f.disk_path=r.bare_repo_path
+WHERE ?='' OR f.owner||'/'||f.name=?
+""", [sync_text(slug), sync_text(slug)]) ?? return http.Response.status(500)
+    let .Some(.Int(repos)) = counts.cell(0, 0) else { return http.Response.status(500) }
+    let .Some(.Int(pending)) = counts.cell(0, 1) else { return http.Response.status(500) }
+    http.Response.text(200, "{\"sync_repository\":$repos,\"sync_outbox\":$pending}").with_content_type("application/json")
+}
+
+priv fn pair_script(cfg: PortalConfig, req: http.Request) -> http.Response {
+    let code = form_get(parse_form(std.text.from_utf8_slice(req.query()) ?? ""), "code", "")
+    if invalid_reviewer_field(code) { return http.Response.status(400) }
+    let script = onboarding.render_pair_install_script(cfg.public_url, code)
+    if code.is_empty() {
+        script = script.replace("PAIR_CODE=''", "PAIR_CODE=''\nif [ \"$$#\" = 2 ] && [ \"$$1\" = --code ]; then PAIR_CODE=$$2; fi")
+    }
+    http.Response.text(200, move script).with_content_type("text/plain; charset=utf-8").with_header("Cache-Control", "no-store")
+}
+
+priv fn paired_hub(cfg: PortalConfig) -> bool {
+    !cfg.ichor_hub_url.is_empty() && !cfg.ichor_hub_node_token.is_empty()
+}
+
+priv fn shell_state(cfg: PortalConfig, snap: core.DashboardSnapshot, badges: RailBadges, repos: Vec<forge.Repo>, now: i64)
+    -> http.Response needs { std.sys.Fs } {
+    let state = ShellStateView {
+        mode: cfg.machine_mode.clone(), setup_done: !repos.is_empty(), decisions: badges.ci_pending_count,
+        hub_state: if paired_hub(cfg) { "paired" } else { "off" },
+    }
+    for node in snap.nodes {
+        if node.online {
+            state.slots_total += node.max_slots.to_i64()
+            state.slots_busy += std.num.min(node.max_slots, node.active_slots).to_i64()
+        }
+    }
+    for job in snap.jobs { if job_phase(job.status) == 0 { state.jobs_waiting += 1 } }
+    if snap.costs.budget_exceeded { state.alert = "Cloud budget reached"; state.alert_url = "/policy" }
+    state.hub_synced_ago = last_sync(cfg, now)
+    http.Response.text(200, render_shell_state_json(state)).with_content_type("application/json").with_header("Cache-Control", "no-store")
+}
+
+priv fn last_sync(cfg: PortalConfig, now: i64) -> str needs { std.sys.Fs } {
+    if !paired_hub(cfg) { return "" }
+    age_text(now, std.num.parse_i64(std.sys.Fs.read_text(ci_file(cfg, "last-sync")) ?? "") ?? 0)
+}
+
+priv fn command_text(program: str, args: Vec<str>, seconds: u64 = 5) -> Option<str> needs { std.sys.Process } {
+    let out = std.sys.Process.run(std.sys.Command {
+        args: args.clone(), timeout_ns: seconds * 1_000_000_000, ..std.sys.command(program)
+    }) ?? return .None
+    .Some(out.stdout.trim())
+}
+
+priv fn local_hosts(cfg: PortalConfig, snap: core.DashboardSnapshot) -> Vec<DetectedSshHost> needs { std.sys.Fs, std.sys.Process } {
+    let hosts: Vec<DetectedSshHost> = []
+    if cfg.home_dir.is_empty() { return hosts }
+    for h in onboarding.parse_ssh_config(std.sys.Fs.read_text("${cfg.home_dir}/.ssh/config") ?? "") {
+        hosts.push(DetectedSshHost { alias: h.alias.clone(), hostname: h.hostname.clone(), user: h.user.clone() })
+    }
+    if command_text("tailscale", ["status", "--json"], 2) is .Some(raw) {
+        for p in onboarding.parse_tailscale_status_json(raw) {
+            hosts.push(DetectedSshHost {
+                alias: p.hostname.clone(), hostname: if p.dns_name.is_empty() { p.ipv4.clone() } else { p.dns_name.clone() },
+                os: p.os.clone(), via: "tailscale", online: p.online,
+            })
+        }
+    }
+    for host in mut hosts {
+        for node in snap.nodes { if node.name == host.alias { host.added = true } }
+    }
+    hosts
+}
+
+priv fn aws_profiles(cfg: PortalConfig) -> Vec<onboarding.AwsProfileEntry> needs { std.sys.Fs } {
+    if cfg.home_dir.is_empty() { return [] }
+    let dir = "${cfg.home_dir}/.aws"
+    onboarding.parse_aws_profiles(std.sys.Fs.read_text("$dir/config") ?? "", std.sys.Fs.read_text("$dir/credentials") ?? "")
+}
+
+priv fn add_agents(mut ob: OnboardingStateView, cfg: PortalConfig, tool: str) needs { std.sys.Fs } {
+    for (kind, name, file) in [("claude", "Claude Code", ".claude.json"), ("codex", "Codex", ".codex/config.toml"), ("t3", "T3 Code", ".t3/settings.json")] {
+        let config = "${cfg.home_dir}/$file"
+        let detected = !cfg.home_dir.is_empty() && (std.sys.Fs.exists(config) ?? false)
+        let text = if detected { std.sys.Fs.read_text(config) ?? "" } else { "" }
+        let token = if !ob.agent_token.is_empty() && (tool == kind || tool.is_empty()) { ob.agent_token.clone() } else { "YOUR_AGENT_TOKEN" }
+        ob.agents.push(DetectedAgentTool {
+            kind: kind.clone(), name: name.clone(), detected, config_path: "~/$file",
+            connected: text.contains("${ob.portal_url}/mcp") && text.contains("ich_agt_"),
+            snippet: onboarding.render_mcp_client_snippet(kind, ob.portal_url, token),
+        })
+    }
+}
+
+priv fn local_sandbox() -> bool needs { std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .MacOs {
+        return command_text("/usr/bin/sandbox-exec", ["-p", "(version 1)(allow default)(deny network*)", "/usr/bin/true"]).is_some()
+    }
+    if std.os.target() is .Linux {
+        if std.sys.Fs.exists("/usr/bin/bwrap") ?? false {
+            return command_text("/usr/bin/bwrap", ["--unshare-all", "--ro-bind", "/", "/", "/bin/true"]).is_some()
+        }
+        return command_text("unshare", ["--user", "--map-root-user", "--mount", "--net", "/bin/true"]).is_some()
+    }
+    false
+}
+
+priv fn onboarding_view(mut fs: forge.ForgeStore, cfg: PortalConfig, snap: core.DashboardSnapshot, repos: Vec<forge.Repo>,
+    badges: RailBadges, now: i64, token: str, tool: str, code: str, tab: str)
+    -> OnboardingStateView needs { std.sys.Fs, std.sys.Process, netffi.RawNet } {
+    let mac = std.os.target() is .MacOs
+    let ob = OnboardingStateView {
+        is_mac: mac, slots: if mac { snap.policy.mac_max_concurrent.to_i64() } else { snap.policy.local_max_concurrent.to_i64() },
+        mode: cfg.machine_mode.clone(), cap_usd: (snap.policy.monthly_budget_cents / 100).to_i64(),
+        hub_state: if paired_hub(cfg) { "paired" } else { "off" }, hub_synced_ago: last_sync(cfg, now),
+        hub_account: cfg.default_owner.clone(), portal_url: cfg.public_url.strip_suffix("/") ?? cfg.public_url.clone(),
+        agent_token: token.clone(), pairing_code: code.clone(), cloud_tab: tab.clone(),
+    }
+    let repos = repos.clone()
+    repos.sort_by(|a: forge.Repo, b: forge.Repo| -> Ordering { b.updated_at.cmp(a.updated_at) })
+    if !repos.is_empty() {
+        let repo = repos[0]
+        ob.repo_slug = "${repo.owner}/${repo.name}"
+        ob.published = repo.visibility == "public" && repo.sync_mode == "public_mirror"
+        let tip = default_tip(repo)
+        for run in fs.list_check_runs(repo.id, tip) ?? [] {
+            ob.job_name = run.context.clone()
+            ob.job_secs = run.duration_ms / 1000
+            ob.job_state = match run.state { "success" => "green", "queued" | "running" | "pending" => "running", _ => "failed" }
+            ob.job_url = "/repos/${ob.repo_slug}"
+            if run.context == "Repository integrity" { break }
+        }
+    }
+    if !badges.viewer.is_admin { return ob }
+    ob.sandbox_on = local_sandbox()
+    ob.chip = command_text("uname", ["-m"]) ?? ""
+    if mac {
+        ob.chip = command_text("sysctl", ["-n", "machdep.cpu.brand_string"]) ?? ob.chip.clone()
+        ob.ram_gb = (std.num.parse_i64(command_text("sysctl", ["-n", "hw.memsize"]) ?? "") ?? 0) / 1073741824
+    } else {
+        for line in (std.sys.Fs.read_text("/proc/meminfo") ?? "").lines() {
+            if line.starts_with("MemTotal:") { ob.ram_gb = (std.num.parse_i64(line.replace("MemTotal:", "").replace("kB", "").trim()) ?? 0) / 1048576 }
+        }
+    }
+    add_agents(mut ob, cfg, tool)
+    ob.hosts = local_hosts(cfg, snap)
+    ob.aws.connected = badges.viewer.aws_connected
+    ob.aws.aws_region = cfg.cloud_creds.aws_region.clone()
+    for entry in aws_profiles(cfg) { ob.aws.profiles.push(entry.name.clone()) }
+    ob.aws.quick_create_url = onboarding.build_aws_quick_create_url(ob.aws.aws_region, "${cfg.ichor_hub_url}/aws/ichor-runners.yaml", "ichor-runners")
+    ob.azure = azure_view(cfg, snap.policy.azure_region, now, badges.viewer.azure_connected)
+    ob
+}
+
+priv fn default_tip(repo: forge.Repo) -> str needs { netffi.RawNet } {
+    for branch in forge.list_branches(repo.disk_path) ?? [] {
+        if branch.name == repo.default_branch { return branch.sha.clone() }
+    }
+    ""
+}
+
+priv fn onboard_error(cfg: PortalConfig, message: str) -> http.Response {
+    banner(cfg, "/onboarding", "err", message)
+}
+
+priv fn onboard_ok(cfg: PortalConfig, message: str) -> http.Response {
+    banner(cfg, "/onboarding", "ok", message)
+}
+
+priv fn check_repo(mut fs: forge.ForgeStore, cfg: PortalConfig, repo: forge.Repo, now: i64)
+    -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    let start = std.sys.Clock.wall().ns
+    let tip = default_tip(repo)
+    let out = netffi.exec_pipe(["git", "fsck", "--strict", "--no-dangling"], ["GIT_CONFIG_NOSYSTEM=1", "HOME=/nonexistent"],
+        repo.disk_path, []) ?? return onboard_error(cfg, "Cannot run the repository check.")
+    let ok = out.exit_code == 0
+    fs.upsert_check_run(forge.CheckRun {
+        repo_id: repo.id.clone(), commit_sha: tip, context: "Repository integrity", state: if ok { "success" } else { "failure" },
+        exit_code: out.exit_code.to_i64(), duration_ms: (std.sys.Clock.wall().ns - start) / 1_000_000,
+        created_at: now, updated_at: now, summary: if ok { "Git integrity check passed." } else { "Git integrity check failed." },
+    }) ?? return http.Response.status(500)
+    if ok { onboard_ok(cfg, "Git integrity check passed.") } else { onboard_error(cfg, "Git integrity check failed.") }
+}
+
+priv fn new_pair_code(mut store: core.Store, label: str, now: i64) -> Option<str> needs { std.sys.Fs, netffi.RawNet } {
+    let (code, digest) = onboarding.generate_pairing_code() ?? return .None
+    store.create_pairing_code(core.PairingCode { code_hash: digest, label: label.clone(), created_at_s: now, expires_at_s: now + 600 }) ?? return .None
+    .Some(code)
+}
+
+priv fn add_machine(mut store: core.Store, cfg: PortalConfig, snap: core.DashboardSnapshot, form: Map<str, str>, now: i64)
+    -> http.Response needs { std.sys.Fs, std.sys.Process, netffi.RawNet } {
+    let alias = form_get(form, "alias", "")
+    let via = form_get(form, "via", "")
+    for h in local_hosts(cfg, snap) {
+        if h.alias != alias || h.via != via || !h.online || h.added { continue }
+        let target = if via == "ssh" { alias.clone() } else { h.hostname.clone() }
+        if !forge.valid_slug(target) { return onboard_error(cfg, "Choose a valid host.") }
+        let code = new_pair_code(mut store, alias, now) ?? return http.Response.status(500)
+        let script = onboarding.render_pair_install_script(cfg.public_url, code)
+            .replace("exec ichor-agent pair", "ichor-agent pair")
+        let input = "$script\nnohup ichor-agent </dev/null >/dev/null 2>&1 &\n"
+        let run = netffi.exec_pipe(["ssh", "-oBatchMode=yes", "-oConnectTimeout=10", "--", target, "sh", "-s"],
+            ["HOME=${cfg.home_dir}", "PATH=/usr/local/bin:/usr/bin:/bin"], "", std.bytes.of_str(input))
+            ?? return onboard_error(cfg, "Could not start SSH.")
+        if run.exit_code != 0 { return onboard_error(cfg, "Installation failed. Check SSH access or use a pairing command.") }
+        return onboard_ok(cfg, "Agent installed on $alias.")
+    }
+    onboard_error(cfg, "Select an available machine.")
+}
+
+@derive(std.Json)
+priv struct AzureSession {
+    pending: Option<onboarding.AzureDeviceCode> = .None
+    expires: i64 = 0
+    next_poll: i64 = 0
+    state: str = ""
+    subscription: str = ""
+    limit: i64 = -1
+    used: i64 = 0
+}
+
+priv fn azure_view(cfg: PortalConfig, location: str, now: i64, connected: bool)
+    -> AzureDeviceCodeView needs { std.sys.Fs, std.sys.Process } {
+    let cloud = cfg.cloud_creds
+    let info = AzureDeviceCodeView {
+        cli_command: onboarding.build_azure_cli_bootstrap_cmd(cloud.azure_resource_group, location, cloud.azure_subscription_id),
+        cli_ready: !cfg.home_dir.is_empty() && (std.sys.Fs.exists("${cfg.home_dir}/.azure/azureProfile.json") ?? false),
+    }
+    let state = settings_file(ci_file(cfg, "azure-device.json"), AzureSession {}) ?? AzureSession {}
+    info.state = state.state.clone()
+    info.spot_vcpu_limit = state.limit
+    info.spot_vcpu_used = state.used
+    if state.pending is .Some(device) {
+        info.state = if state.expires > now { "waiting" } else { "expired" }
+        info.verification_uri = device.verification_uri.clone()
+        info.user_code = device.user_code.clone()
+        info.expires_min = (std.num.max(0, state.expires - now) + 59) / 60
+    } else if connected {
+        info.state = "connected"
+        info.subscription = cloud.azure_subscription_id.clone()
+    } else if !state.subscription.is_empty() {
+        info.message = "Sign-in verified for ${state.subscription}. Complete runner setup with the Azure CLI or Settings."
+    }
+    info
+}
+
+priv fn azure_action(cfg: PortalConfig, user: SessionUser, rid: u32, location: str, now: i64)
+    -> http.Response needs { std.sys.Fs, std.sys.Process, netffi.Transport } {
+    let cloud = cfg.cloud_creds
+    let client = cloud.azure_client_id
+    let file = ci_file(cfg, "azure-device.json")
+    let state = AzureSession {}
+    let msg = ""
+    if rid == ROUTE_OB_AZURE_CLI {
+        let sub = cloud.azure_subscription_id.clone()
+        if sub.is_empty() { sub = command_text("az", ["account", "show", "--query", "id", "-o", "tsv"]) ?? "" }
+        let rg = cloud.azure_resource_group
+        if !forge.valid_slug(sub) || !forge.valid_slug(rg) { return onboard_error(cfg, "Check the Azure subscription and resource group.") }
+        let _ = command_text("az", ["group", "create", "-n", rg.clone(), "-l", location.clone(), "--subscription", sub.clone()], 90)
+            ?? return onboard_error(cfg, "Azure CLI could not create the resource group.")
+        let result = command_text("az", ["ad", "sp", "create-for-rbac", "--name", "ichor-runner", "--role", "Contributor",
+            "--scopes", "/subscriptions/$sub/resourceGroups/$rg", "--subscription", sub.clone(), "-o", "json"], 90)
+            ?? return onboard_error(cfg, "Azure CLI could not create the runner identity.")
+        let data = std.bytes.of_str(result)
+        let root = std.json.Cursor.new(data.view_of())
+        let form: Map<str, str> = Map.new()
+        for (source, key) in [("appId", "azure_client_id"), ("password", "azure_client_secret"), ("tenant", "azure_tenant_id")] {
+            let value = root.str_or(source, "") ?? ""
+            if value.is_empty() || invalid_reviewer_field(value) { return onboard_error(cfg, "Incomplete Azure CLI response.") }
+            form.insert(key.clone(), value)
+        }
+        form.insert("azure_subscription_id", sub)
+        let keys = saved_secrets(cfg) ?? return http.Response.status(503)
+        return save_section(cfg, cfg, user, ROUTE_CONNECTIONS_AZURE, form, mut keys, "/onboarding?tab=azure")
+    }
+    if rid == ROUTE_OB_AZURE_START {
+        if client.is_empty() { return onboard_error(cfg, "Set the Azure public client ID in Settings or use the Azure CLI.") }
+        match onboarding.start_azure_device_code(client) {
+            .Err(_) => return onboard_error(cfg, "Azure sign-in could not start. Check the client ID or use the Azure CLI.")
+            .Ok(device) => {
+                state.expires = now + device.expires_in
+                state.next_poll = now + device.interval
+                state.pending = .Some(device.clone())
+                msg = "Approve the code at Microsoft."
+            }
+        }
+    } else {
+        state = settings_file(file, AzureSession {}) ?? return http.Response.status(503)
+        let .Some(device) = state.pending else { return onboard_error(cfg, "Start Azure sign-in first.") }
+        if now < state.next_poll { return banner(cfg, "/onboarding?tab=azure", "info", "Wait a few seconds before checking again.") }
+        if now >= state.expires {
+            state = AzureSession { state: "expired" }
+            msg = "Start Azure sign-in again."
+        } else {
+            let poll = onboarding.poll_azure_device_token(client, device.device_code)
+            match poll.state {
+                "pending" | "slow_down" => {
+                    state.next_poll = now + device.interval + (if poll.state == "slow_down" { 5 } else { 0 })
+                    msg = "Waiting for Microsoft approval."
+                }
+                "conditional_access_blocked" => {
+                    state = AzureSession { state: "blocked" }
+                    msg = "Use the Azure CLI to finish setup."
+                }
+                "success" => {
+                    let auth = "Authorization: Bearer ${poll.access_token}"
+                    let base = "https://management.azure.com/subscriptions"
+                    let reply = netffi.Transport.request("GET", "$base?api-version=2022-12-01", auth, "", 15000)
+                        ?? return onboard_error(cfg, "Could not read Azure subscriptions.")
+                    let choices = onboarding.parse_azure_subscriptions_json(reply.body)
+                    let sub = ""
+                    for entry in choices {
+                        if entry.state == "Enabled" && (cloud.azure_subscription_id.is_empty() || entry.subscription_id == cloud.azure_subscription_id) {
+                            sub = entry.subscription_id.clone()
+                            break
+                        }
+                    }
+                    state = AzureSession { subscription: sub.clone() }
+                    msg = "Azure sign-in verified. Finish setup with the CLI or Settings."
+                    if sub.is_empty() {
+                        msg = "No enabled Azure subscription was found."
+                    } else {
+                        let url = "$base/${providers.url_encode(sub)}/providers/Microsoft.Compute/locations/${providers.url_encode(location)}/usages?api-version=2024-11-01"
+                        if (try netffi.Transport.request("GET", url, auth, "", 15000)) is .Ok(usage) && usage.status == 200 {
+                            let quota = onboarding.parse_azure_spot_quota_json(usage.body, "lowPriorityCores")
+                            state.limit = quota.limit
+                            state.used = quota.current_value
+                        }
+                    }
+                }
+                _ => {
+                    state = AzureSession { state: "expired" }
+                    msg = "Azure sign-in failed. Request a fresh code."
+                }
+            }
+        }
+    }
+    write_reviewer_key(file, std.json.encode(state)) ?? return http.Response.status(500)
+    banner(cfg, "/onboarding?tab=azure", "info", msg)
+}
+
+priv fn aws_stack(cfg: PortalConfig, profile: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, netffi.RawNet } {
+    let location = cfg.cloud_creds.aws_region
+    let args: Vec<str> = ["--profile", profile.clone(), "--region", location.clone(), "--no-cli-pager"]
+    let lookup = args.clone()
+    lookup.append_cloned(["ec2", "describe-subnets", "--filters", "Name=default-for-az,Values=true", "Name=state,Values=available",
+        "--query", "Subnets[0].[VpcId,SubnetId]", "--output", "json"])
+    let ids = std.json.decode<Vec<str>>(command_text("aws", lookup, 30) ?? return .None) ?? return .None
+    if ids.len() != 2 || !ids[0].starts_with("vpc-") || !ids[1].starts_with("subnet-") { return .None }
+    let nonce = netffi.random_hex(12) ?? return .None
+    let file = ci_file(cfg, "aws-$nonce.yaml")
+    std.sys.Fs.write_atomic(file, onboarding.render_aws_cloudformation_template(location)) ?? return .None
+    defer { let _ = try std.sys.Fs.remove(file) }
+    let deploy = args.clone()
+    deploy.append_cloned(["cloudformation", "deploy", "--stack-name", "ichor-runners", "--template-file", file.clone(),
+        "--capabilities", "CAPABILITY_IAM", "--no-fail-on-empty-changeset", "--parameter-overrides", "VpcId=${ids[0]}", "SubnetId=${ids[1]}"])
+    let _ = command_text("aws", deploy, 600) ?? return .None
+    args.append_cloned(["cloudformation", "describe-stacks", "--stack-name", "ichor-runners", "--query", "Stacks[0].Outputs", "--output", "json"])
+    command_text("aws", args, 30)
+}
+
+priv fn aws_action(mut store: core.Store, cfg: PortalConfig, user: SessionUser, rid: u32, input: Map<str, str>)
+    -> http.Response needs { std.sys.Fs, std.sys.Process, netffi.RawNet } {
+    let raw = form_get(input, "outputs_json", "")
+    if rid == ROUTE_OB_PROFILE {
+        let profile = form_get(input, "profile", "")
+        let found = false
+        for p in aws_profiles(cfg) { if p.name == profile { found = true } }
+        if !found || profile.starts_with("-") || invalid_reviewer_field(profile) { return onboard_error(cfg, "Select an AWS profile.") }
+        raw = aws_stack(cfg, profile) ?? return onboard_error(cfg, "Check your AWS CLI, default subnet and stack permissions, or paste the stack outputs.")
+    }
+    let values = onboarding.parse_aws_stack_outputs_json(raw)
+    if !values.ok { return onboard_error(cfg, values.error) }
+    let form: Map<str, str> = Map.new()
+    form.insert("aws_access_key_id", values.access_key_id.clone())
+    form.insert("aws_secret_access_key", values.secret_access_key.clone())
+    form.insert("aws_subnet_id", values.subnet_id.clone())
+    form.insert("aws_security_group_id", values.security_group_id.clone())
+    form.insert("aws_ami_id", values.ami_id.clone())
+    if !values.r#region.is_empty() { form.insert("aws_region", values.r#region.clone()) }
+    for k in form.keys_view() {
+        if invalid_reviewer_field(form_get(form, k, "")) { return onboard_error(cfg, "Invalid AWS output.") }
+    }
+    let keys = saved_secrets(cfg) ?? return http.Response.status(503)
+    let result = save_section(cfg, cfg, user, ROUTE_CONNECTIONS_AWS, form, mut keys, "/onboarding?tab=aws")
+    let live = effective_portal_config(cfg)
+    if !values.r#region.is_empty() && live.cloud_creds.aws_region == values.r#region {
+        let policy = store.load_policy() ?? return http.Response.status(500)
+        policy.aws_region = values.r#region.clone()
+        store.save_policy(policy) ?? return http.Response.status(500)
+        store.update_provider_region(.Aws, values.r#region) ?? return http.Response.status(500)
+    }
+    result
+}
+
+priv fn onboard_repo(mut fs: forge.ForgeStore, cfg: PortalConfig, user: SessionUser, rid: u32, form: Map<str, str>)
+    -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, netffi.RawNet, netffi.Transport } {
+    let args: Map<str, str> = Map.new()
+    let action = if rid == ROUTE_OB_CREATE { ROUTE_REPO_CREATE } else { ROUTE_REPO_IMPORT }
+    if action == ROUTE_REPO_CREATE {
+        args.insert("name", form_get(form, "name", ""))
+    } else {
+        let source = form_get(form, "source", "").trim()
+        let slug = source.strip_prefix("https://github.com/") ?? source.clone()
+        let parts = slug.split("/")
+        if parts.len() != 2 || !forge.valid_slug(parts[0]) || !forge.valid_slug(parts[1].strip_suffix(".git") ?? parts[1].clone()) {
+            return onboard_error(cfg, "Enter a GitHub repository URL or owner/repo.")
+        }
+        args.insert("source_url", "https://github.com/$slug")
+    }
+    let response = edit_repository(mut fs, cfg, user.username, action, cfg.default_owner, "", args) ?? return onboard_error(cfg, "Could not create the repository.")
+    response.with_header("Location", "/onboarding")
+}
+
+priv fn connect_agent(cfg: PortalConfig, kind: str, token: str) -> bool needs { std.sys.Fs } {
+    if cfg.home_dir.is_empty() { return false }
+    let snippet = onboarding.render_mcp_client_snippet(kind, cfg.public_url, token)
+    if kind == "codex" {
+        let file = "${cfg.home_dir}/.codex/config.toml"
+        let old = std.sys.Fs.read_text(file) ?? return false
+        if old.contains("mcp_servers.ichor") { return false }
+        return (try write_reviewer_key(file, "$old\n$snippet\n")).is_ok()
+    }
+    if kind == "claude" {
+        let file = "${cfg.home_dir}/.claude.json"
+        let old = std.json.decode<Map<str, std.json.Value>>(std.sys.Fs.read_text(file) ?? return false) ?? return false
+        let servers: Map<str, std.json.Value> = Map.new()
+        if (try old.get("mcpServers")) is .Ok(existing) {
+            servers = std.json.decode<Map<str, std.json.Value>>(std.json.encode(existing)) ?? return false
+        }
+        if servers.contains("ichor") { return false }
+        let value = std.json.Value.parse(snippet) ?? return false
+        servers.insert("ichor", (value.get("mcpServers") ?? return false).get("ichor") ?? return false)
+        old.insert("mcpServers", std.json.Value.parse(std.json.encode(servers)) ?? return false)
+        return (try write_reviewer_key(file, std.json.encode(old))).is_ok()
+    }
+    false
+}
+
+priv fn onboarding_route(mut store: core.Store, mut fs: forge.ForgeStore, cfg: PortalConfig, user: SessionUser,
+    badges: RailBadges, snap: core.DashboardSnapshot, repos: Vec<forge.Repo>, req: http.Request, body: str, now: i64, kind: str, flash: str)
+    -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, netffi.RawNet, netffi.Transport } {
+    let rid = req.route_id()
+    let form = parse_form(body)
+    let code = ""
+    let token = ""
+    let tool = ""
+    let message = flash.clone()
+    let tab = form_get(parse_form(std.text.from_utf8_slice(req.query()) ?? ""), "tab", "machines")
+    match rid {
+        ROUTE_ONBOARDING => {}
+        ROUTE_OB_MACHINE => {
+            let mode = form_get(form, "mode", "")
+            let slots = form_u64(form, "slots", 0)
+            if (mode != "developer" && mode != "mini-server") || slots == 0 || slots > 1024 {
+                return onboard_error(cfg, "Select a machine mode and a valid slot count.")
+            }
+            let file = ci_file(cfg, "settings.json")
+            let settings = settings_file(file, PortalSettings {}) ?? return http.Response.status(503)
+            settings.machine_mode = mode
+            let policy = snap.policy.clone()
+            policy.local_max_concurrent = slots
+            policy.mac_max_concurrent = slots
+            store.save_policy(policy) ?? return http.Response.status(500)
+            std.sys.Fs.write_durable(file, std.json.encode(settings), .Stable) ?? return http.Response.status(500)
+            return onboard_ok(cfg, "Machine settings saved.")
+        }
+        ROUTE_OB_CAP => {
+            let cents = money(form, "cap_usd", "", 2, 0) ?? return onboard_error(cfg, INVALID_MONEY)
+            if cents == 0 { return onboard_error(cfg, "Choose a positive monthly cap.") }
+            let policy = snap.policy.clone()
+            policy.monthly_budget_cents = cents
+            store.save_policy(policy) ?? return http.Response.status(500)
+            return onboard_ok(cfg, "Monthly cloud cap saved.")
+        }
+        ROUTE_OB_CREATE | ROUTE_OB_IMPORT => return onboard_repo(mut fs, cfg, user, rid, form)
+        ROUTE_OB_CHECK | ROUTE_OB_PUBLISH => {
+            let repo = ci_repo(repos, form_get(form, "repo", "")) ?? return onboard_error(cfg, "Choose an existing repository.")
+            if rid == ROUTE_OB_CHECK { return check_repo(mut fs, cfg, repo, now) }
+            return publish_toggle(mut fs, cfg, repo, form_get(form, "publish", ""), now)
+        }
+        ROUTE_OB_PAIR => return pair_hub(cfg, body)
+        ROUTE_OB_CONNECT | ROUTE_OB_TOKEN => {
+            if rid == ROUTE_OB_CONNECT {
+                tool = form_get(form, "kind", "")
+                if tool != "codex" && tool != "claude" && tool != "t3" { return onboard_error(cfg, "Select a supported agent.") }
+            }
+            let prefix = if tool.is_empty() { "agent" } else { tool.clone() }
+            let ids: Vec<str> = []
+            for repo in repos { ids.push(repo.id.clone()) }
+            if ids.is_empty() { return onboard_error(cfg, "Create or import a repository before minting an agent token.") }
+            let (_, key) = forge.mint_token(mut fs, forge.TokenSpec {
+                name: "Ichor $prefix", kind: "agent", repos_json: std.json.encode(ids), branch_prefix: "$prefix/*",
+                scopes_json: r#"["git:read","git:write","repo:read","cr:read","cr:write","cr:review","check:read"]"#,
+            }) ?? return onboard_error(cfg, "Could not mint an agent token.")
+            token = key
+            if !tool.is_empty() {
+                message = if connect_agent(cfg, tool, token) { "Agent configured. Restart the client to load Ichor." }
+                    else { "Token created. Copy the configuration below into your MCP client." }
+            }
+        }
+        ROUTE_OB_ADD => return add_machine(mut store, cfg, snap, form, now)
+        ROUTE_OB_CODE => {
+            code = new_pair_code(mut store, "", now) ?? return onboard_error(cfg, "Cannot generate a pairing code.")
+            message = "This single-use pairing code expires in 10 minutes."
+        }
+        ROUTE_OB_AZURE_START | ROUTE_OB_AZURE_CHECK | ROUTE_OB_AZURE_CLI =>
+            return azure_action(cfg, user, rid, snap.policy.azure_region, now)
+        ROUTE_OB_PROFILE | ROUTE_OB_OUTPUTS => return aws_action(mut store, cfg, user, rid, form)
+        _ => return http.Response.status(404)
+    }
+    let ob = onboarding_view(mut fs, cfg, snap, repos, badges, now, token, tool, code, tab)
+    html_response(render_onboarding_page(badges, ob, kind, message)).with_header("Cache-Control", "no-store")
+}
+
+priv fn pair_hub(cfg: PortalConfig, body: str) -> http.Response needs { std.sys.Fs, netffi.Transport } {
+    let cli = body.trim().starts_with("{")
+    let input = if cli { std.json.decode<Map<str, str>>(body) ?? return http.Response.status(400) } else { parse_form(body) }
+    let url = form_get(input, "hub_url", cfg.ichor_hub_url)
+    let base = url.strip_suffix("/") ?? url.clone()
+    let token = form_get(input, "token", "")
+    if base.is_empty() || !valid_issuer(base) || invalid_reviewer_field(token) || (cli && token.is_empty()) { return http.Response.status(400) }
+    let headers = if token.is_empty() { "Content-Type: application/json" } else { "Content-Type: application/json\nAuthorization: Bearer $token" }
+    let payload = "{\"owner\":${std.json.encode(cfg.default_owner)},\"machine_class\":${std.json.encode(cfg.machine_mode)}}"
+    let reply = netffi.Transport.request("POST", "$base/v1/hub/nodes/register", headers, payload, 15000)
+        ?? return if cli { http.Response.status(502) } else { onboard_error(cfg, "Could not reach the hub.") }
+    if reply.status != 200 && reply.status != 201 {
+        if cli { return http.Response.status(409) }
+        return onboard_error(cfg, "Registration failed. Check the owner or pair using an existing hub token.")
+    }
+    let node = std.json.decode<NodeCredentials>(reply.body) ?? return http.Response.status(502)
+    if node.node_id.is_empty() || node.node_token.is_empty() || invalid_reviewer_field(node.node_token) { return http.Response.status(502) }
+    let file = ci_file(cfg, "settings.json")
+    let settings = settings_file(file, PortalSettings {}) ?? return http.Response.status(503)
+    let keys = saved_secrets(cfg) ?? return http.Response.status(503)
+    settings.ichor_hub_url = base
+    settings.ichor_hub_node_id = node.node_id.clone()
+    keys.insert("ichor_hub_node_token", node.node_token.clone())
+    write_reviewer_key(ci_file(cfg, "settings.secrets.json"), std.json.encode(keys)) ?? return http.Response.status(500)
+    std.sys.Fs.write_durable(file, std.json.encode(settings), .Stable) ?? return http.Response.status(500)
+    if cli { return http.Response.text(200, "{\"ok\":true}").with_content_type("application/json") }
+    onboard_ok(cfg, "Paired with the hub.")
+}
+
+priv fn publish_toggle(mut fs: forge.ForgeStore, cfg: PortalConfig, repo: forge.Repo, publish: str, now: i64)
+    -> http.Response needs { std.sys.Fs, netffi.RawNet, netffi.Transport, std.sys.Process } {
+    if publish != "0" && publish != "1" { return http.Response.status(400) }
+    if publish == "1" {
+        if paired_hub(cfg) && default_tip(repo).is_empty() {
+            return onboard_error(cfg, "Push the default branch before publishing to the hub.")
+        }
+        let hits = scan_repository(repo) ?? return onboard_error(cfg, "Secret scan failed. Nothing was published.")
+        if !hits.is_empty() { return onboard_error(cfg, "Not published. Possible secrets found in ${std.text.join(hits, ", ")}.") }
+        if paired_hub(cfg) {
+            let result = publish_snapshot(mut fs, cfg, repo, now)
+            if result.status != 200 { return onboard_error(cfg, "Hub publication failed. Review sync status and retry.") }
+        }
+    }
+    if publish == "0" {
+        let db = bsqlite.Database.open_rw(cfg.db_path) ?? return http.Response.status(500)
+        defer db.close()
+        let _ = db.exec_params("UPDATE forge_repos SET visibility='private',sync_mode='local_only',updated_at=? WHERE id=?",
+            [.Int(now), sync_text(repo.id)]) ?? return http.Response.status(500)
+        return onboard_ok(cfg, "Local repository is private. Existing hub snapshots are unchanged.")
+    }
+    fs.update_visibility(repo.id, "public", now) ?? return http.Response.status(500)
+    onboard_ok(cfg, if paired_hub(cfg) { "Published to the hub." } else { "Secret scan passed. Public locally. Pair with the hub to upload." })
+}
+
+priv fn scan_repository(repo: forge.Repo) -> Option<Vec<str>> needs { netffi.RawNet } {
+    let findings: Vec<str> = []
+    let refs = snapshot_refs(repo) ?? return .None
+    for ref in refs {
+        let hits = ichor_sync.scan_pre_publish_secrets(repo.disk_path, ref.name) ?? return .None
+        for hit in hits {
+            if findings.len() < 5 { findings.push("${ref.name}: $hit") }
+        }
+    }
+    .Some(findings)
+}
+
+priv fn snapshot_refs(repo: forge.Repo) -> Option<Vec<sync_protocol.RefEntry>> needs { netffi.RawNet } {
+    let out = netffi.exec_pipe(["git", "for-each-ref", "--format=%(refname)%09%(objectname)", "refs/heads/", "refs/tags/"],
+        ["GIT_CONFIG_NOSYSTEM=1", "HOME=/nonexistent"], repo.disk_path, []) ?? return .None
+    if out.exit_code != 0 { return .None }
+    let refs: Vec<sync_protocol.RefEntry> = []
+    for line in (std.text.from_utf8(out.stdout) ?? return .None).lines() {
+        let parts = line.split("\t")
+        if parts.len() != 2 { return .None }
+        refs.push(sync_protocol.RefEntry { name: parts[0].clone(), oid: parts[1].clone() })
+    }
+    .Some(refs)
+}
+
+priv fn sync_route(cfg: PortalConfig, req: http.Request, now: i64)
+    -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, netffi.RawNet, netffi.Transport } {
+    let db = ichor_sync.SyncLocalStore.open_and_migrate(cfg.db_path) ?? return http.Response.status(500)
+    defer db.close()
+    if req.route_id() == ROUTE_SYNC_STATUS {
+        let query = parse_form(std.text.from_utf8_slice(req.query()) ?? "")
+        return sync_status(cfg, form_get(query, "repo", ""))
+    }
+    let input = req.json<Map<str, str>>() ?? return http.Response.status(400)
+    let owner = form_get(input, "owner", "")
+    let repo = form_get(input, "repo", form_get(input, "name", ""))
+    if (try repo.split_once("/")) is .Ok(parts) {
+        if !owner.is_empty() && owner != parts.before { return http.Response.status(400) }
+        owner = parts.before
+        repo = parts.after
+    }
+    if !forge.valid_slug(owner) || !forge.valid_slug(repo) { return http.Response.status(400) }
+    let fs = forge.ForgeStore.open(cfg.db_path) ?? return http.Response.status(500)
+    defer fs.close()
+    let local = fs.get_repo(owner, repo) ?? return http.Response.status(500)
+    if req.route_id() == ROUTE_SYNC_PULL { return pull_snapshot(mut fs, cfg, owner, repo, local, now) }
+    let .Some(found) = local else { return http.Response.status(404) }
+    if found.visibility != "public" { return http.Response.error_json(403, "private", "Publish this repository in onboarding first.") }
+    if !paired_hub(cfg) { return http.Response.error_json(409, "unpaired", "Pair this node first.") }
+    return publish_snapshot(mut fs, cfg, found, now)
+}
+
+@derive(std.Json)
+priv struct RemoteSnapshot {
+    manifest: sync_protocol.SnapshotManifest
+    journal_head: sync_protocol.PublishReceipt
+    consistency_proof: Vec<str> = []
+}
+
+priv fn hub_url(cfg: PortalConfig) -> str {
+    cfg.ichor_hub_url.strip_suffix("/") ?? cfg.ichor_hub_url.clone()
+}
+
+priv fn hub_headers(cfg: PortalConfig, binary: bool) -> str {
+    let token = cfg.ichor_hub_node_token
+    if token.is_empty() || invalid_reviewer_field(token) { return if binary { "{}" } else { "" } }
+    if binary { return "{\"Authorization\":${std.json.encode("Bearer $token")}}" }
+    "Authorization: Bearer $token\nContent-Type: application/json"
+}
+
+priv fn sync_error(message: str) -> http.Response {
+    http.Response.error_json(502, "sync_failed", message)
+}
+
+priv fn remote_snapshot(cfg: PortalConfig, owner: str, name: str, from_seq: i64)
+    -> Result<Option<RemoteSnapshot>, str> needs { netffi.Transport } {
+    let url = "${hub_url(cfg)}/v1/sync/repos/$owner/$name/manifest?from_seq=$from_seq"
+    let response = netffi.Transport.request("GET", url, hub_headers(cfg, false), "", 30000) ?? return .Err("Hub unavailable.")
+    if response.status == 404 { return .Ok(.None) }
+    if response.status != 200 { return .Err("Hub manifest request failed.") }
+    let result = std.json.decode<RemoteSnapshot>(response.body) ?? return .Err("Malformed hub manifest.")
+    let m = result.manifest
+    let head = result.journal_head
+    if !head.ok || m.owner != owner || m.name != name || m.seq < 1 || m.seq == std.i64.MAX || m.epoch < 1 ||
+        m.seq != head.seq || m.epoch != head.epoch || m.journal_root != head.journal_root ||
+        !forge.valid_oid(m.journal_root) || m.repo_id.is_empty() || m.bundles.is_empty() ||
+        (m.visibility != "public" && m.visibility != "private") {
+        return .Err("Hub journal identity mismatch.")
+    }
+    if m.seq == 1 && sync_protocol.merkle_leaf_hash(sync_protocol.canonical_record(m)) != m.journal_root {
+        return .Err("Invalid first snapshot.")
+    }
+    .Ok(.Some(result))
+}
+
+priv fn sync_text(value: str) -> bsqlite.OwnedVal { .Text(std.bytes.of_str(value)) }
+
+priv fn record_snapshot(cfg: PortalConfig, repo: forge.Repo, m: sync_protocol.SnapshotManifest, pending: str, now: i64)
+    -> bool needs { std.sys.Fs } {
+    let db = bsqlite.Database.open_rw(cfg.db_path) ?? return false
+    defer db.close()
+    let _ = db.exec("BEGIN IMMEDIATE") ?? return false
+    if !pending.is_empty() {
+        let changed = db.exec_params("DELETE FROM sync_outbox WHERE repo_id=? AND id=?", [sync_text(m.repo_id), sync_text(pending)]) ?? return false
+        if changed != 1 { return false }
+    }
+    let changed = db.exec_params("""
+INSERT INTO sync_repository(repo_id,bare_repo_path,epoch,published_seq,published_root) VALUES(?,?,?,?,?)
+ON CONFLICT(repo_id) DO UPDATE SET epoch=excluded.epoch,published_seq=excluded.published_seq,published_root=excluded.published_root
+WHERE bare_repo_path=excluded.bare_repo_path AND epoch<=excluded.epoch AND
+(published_seq<excluded.published_seq OR (published_seq=excluded.published_seq AND published_root=excluded.published_root))
+""", [sync_text(m.repo_id), sync_text(repo.disk_path), .Int(m.epoch), .Int(m.seq), sync_text(m.journal_root)]) ?? return false
+    if changed != 1 { return false }
+    let mode = if m.visibility == "public" { "public_mirror" } else { "private_mirror" }
+    let updated = db.exec_params("UPDATE forge_repos SET home_node_id=?,sync_mode=?,ref_epoch=? WHERE id=? AND disk_path=?",
+        [sync_text(m.home_node_id), sync_text(mode), .Int(m.epoch), sync_text(repo.id), sync_text(repo.disk_path)]) ?? return false
+    if updated != 1 { return false }
+    let _ = db.exec("COMMIT") ?? return false
+    let _ = try std.sys.Fs.write_atomic(ci_file(cfg, "last-sync"), "$now")
+    true
+}
+
+priv fn prepare_refs(mut refs: Vec<sync_protocol.RefEntry>, prior: Vec<sync_protocol.RefEntry>) -> bool {
+    for previous in prior {
+        if previous.generation < 1 || previous.generation == std.i64.MAX { return false }
+        let found = false
+        for ref in mut refs {
+            if ref.name == previous.name {
+                ref.generation = previous.generation + (if previous.tombstone || ref.oid != previous.oid { 1 } else { 0 })
+                found = true
+                break
+            }
+        }
+        if !found {
+            refs.push(sync_protocol.RefEntry {
+                name: previous.name.clone(), oid: "", tombstone: true,
+                generation: previous.generation + (if previous.tombstone { 0 } else { 1 }),
+            })
+        }
+    }
+    true
+}
+
+priv fn upload_object(cfg: PortalConfig, id: str, kind: str, digest: str, file: str, length: i64) -> bool needs { netffi.RawNet } {
+    if length < 0 || !forge.valid_oid(digest) || (netffi.sha256_file(file) ?? "") != digest { return false }
+    let url = "${hub_url(cfg)}/v1/sync/objects/$digest?repo_id=${providers.url_encode(id)}&kind=$kind"
+    let sent = netffi.http_put_file(url, hub_headers(cfg, true), file, 120000) ?? return false
+    sent.status >= 200 && sent.status < 300 && sent.bytes_transferred == length.to_u64()
+}
+
+priv fn confirm_publish(cfg: PortalConfig, repo: forge.Repo, pending: str, proposed: sync_protocol.SnapshotManifest,
+    receipt: sync_protocol.PublishReceipt, now: i64) -> http.Response needs { std.sys.Fs, netffi.Transport } {
+    if !receipt.ok || receipt.seq != proposed.seq || receipt.epoch != proposed.epoch || receipt.tree_head_sig.is_empty() {
+        return sync_error("Hub did not accept this snapshot.")
+    }
+    let remote = match remote_snapshot(cfg, repo.owner, repo.name, proposed.seq - 1) {
+        .Ok(.Some(result)) => result
+        _ => return sync_error("Cannot confirm the published journal.")
+    }
+    let m = remote.manifest
+    if receipt.journal_root != m.journal_root || receipt.tree_head_sig != remote.journal_head.tree_head_sig ||
+        sync_protocol.canonical_record(m) != sync_protocol.canonical_record(proposed) {
+        return sync_error("Published snapshot does not match the proposal.")
+    }
+    if m.seq > 1 {
+        let old = (m.seq - 1).to_u64()
+        let index = if (old & (old - 1)) == 0 { 0u64 } else { 1u64 }
+        let proof = remote.consistency_proof
+        if proof.len() <= index || proof[index] != sync_protocol.merkle_leaf_hash(sync_protocol.canonical_record(m)) ||
+            !sync_protocol.verify_consistency_proof(old, old + 1, m.base_root, m.journal_root, proof) {
+            return sync_error("Hub journal failed the consistency check.")
+        }
+    }
+    if !record_snapshot(cfg, repo, m, pending, now) { return sync_error("Could not store the publication receipt.") }
+    http.Response.json(200, receipt.clone())
+}
+
+priv fn publish_snapshot(mut fs: forge.ForgeStore, cfg: PortalConfig, repo: forge.Repo, now: i64)
+    -> http.Response needs { std.sys.Fs, netffi.RawNet, netffi.Transport, std.sys.Process } {
+    let local = ichor_sync.SyncLocalStore.open_and_migrate(cfg.db_path) ?? return http.Response.status(500)
+    defer local.close()
+    let refs = snapshot_refs(repo) ?? return sync_error("Cannot read Git refs.")
+    let names: Vec<str> = []
+    for ref in refs { names.push(ref.name.clone()) }
+    let dir = ci_file(cfg, "sync-objects")
+    let bundle = ichor_sync.export_snapshot_bundle(repo.disk_path, names, [], dir)
+        ?? return http.Response.error_json(422, "export_failed", "No exportable refs, a secret was found, or a ref changed.")
+    let projection = ichor_sync.generate_browser_projection(repo.disk_path, repo.default_branch)
+        ?? return sync_error("Cannot project the default branch.")
+    let projected = false
+    for ref in refs {
+        if ref.name == "refs/heads/${repo.default_branch}" && ref.oid == projection.head_oid { projected = true }
+    }
+    if !projected || std.json.encode(snapshot_refs(repo) ?? return sync_error("Cannot read refs.")) != std.json.encode(refs) {
+        return http.Response.error_json(409, "changed", "Refs changed during export. Retry.")
+    }
+    let lfs: Vec<sync_protocol.LfsObjectRef> = []
+    let pointers = forge_ci.try_scan_lfs_pointers(repo.disk_path) ?? return sync_error("Cannot read LFS pointers.")
+    for (oid, size) in pointers {
+        let source = forge.lfs_get_object_path(mut fs, cfg.forge_storage, repo.id, oid) ?? return sync_error("Cannot locate LFS object.")
+        let .Some(file) = source else { return sync_error("Missing LFS object.") }
+        if !(std.sys.Fs.exists("$dir/$oid") ?? false) {
+            let _ = std.sys.Fs.copy_file(file, "$dir/$oid") ?? return sync_error("Cannot stage LFS object.")
+        }
+        lfs.push(sync_protocol.LfsObjectRef { oid: oid.clone(), size_bytes: size })
+    }
+    let previous = sync_base(cfg, .Some(repo.clone())) ?? return http.Response.status(500)
+    let remote = match remote_snapshot(cfg, repo.owner, repo.name, previous.seq) {
+        .Ok(result) => result
+        .Err(msg) => return sync_error(msg)
+    }
+    if remote is .Some(snapshot) {
+        let m = snapshot.manifest
+        if previous.id != m.repo_id || previous.epoch > m.epoch ||
+            (previous.seq == m.seq && previous.root != m.journal_root) || previous.seq > m.seq {
+            return http.Response.error_json(409, "base_changed", "Pull the hub snapshot before publishing.")
+        }
+        if m.seq > previous.seq {
+            let pending = local.pending_publication(m.repo_id) ?? return http.Response.status(500)
+            let .Some(old) = pending else { return http.Response.error_json(409, "behind", "Pull the latest snapshot first.") }
+            let old_id = sync_protocol.merkle_leaf_hash(std.json.encode(old))
+            return confirm_publish(cfg, repo, old_id, old.manifest, snapshot.journal_head, now)
+        }
+    } else if previous.seq > 0 {
+        return sync_error("The hub is missing the local journal base.")
+    }
+    let url = "${hub_url(cfg)}/v1/sync"
+    let headers = hub_headers(cfg, false)
+    let request = "{\"owner\":${std.json.encode(repo.owner)},\"name\":${std.json.encode(repo.name)},\"visibility\":\"public\"}"
+    let response = netffi.Transport.request("POST", "$url/lease", headers, request, 15000) ?? return sync_error("Hub lease unavailable.")
+    if response.status != 200 { return sync_error("Hub refused the lease.") }
+    let lease = std.json.decode<sync_protocol.SyncLease>(response.body) ?? return sync_error("Invalid lease.")
+    if lease.node_id != cfg.ichor_hub_node_id || lease.repo_id.is_empty() || lease.expires_at <= now || lease.epoch <= 0 {
+        return sync_error("Lease does not belong to this node.")
+    }
+    let seq = 1i64
+    let base = ""
+    let prior: Vec<sync_protocol.RefEntry> = []
+    if remote is .Some(old) {
+        if old.manifest.repo_id != lease.repo_id || old.manifest.epoch > lease.epoch { return sync_error("Hub repository identity changed.") }
+        prior = old.manifest.refs.clone()
+        seq = old.manifest.seq + 1
+        base = old.manifest.journal_root.clone()
+    }
+    if !prepare_refs(mut refs, prior) { return sync_error("Invalid ref generations.") }
+    let proposal = sync_protocol.PublishProposal {
+        lease: lease.clone(), expected_refs: prior,
+        manifest: sync_protocol.SnapshotManifest {
+            repo_id: lease.repo_id.clone(), owner: repo.owner.clone(), name: repo.name.clone(), visibility: "public",
+            home_node_id: lease.node_id.clone(), epoch: lease.epoch, seq, base_root: base, refs, bundles: [bundle], projection,
+            lfs_objects: lfs, published_at: now,
+        },
+    }
+    let pending = local.pending_publication(lease.repo_id) ?? return http.Response.status(500)
+    if pending is .Some(old) {
+        let old_id = sync_protocol.merkle_leaf_hash(std.json.encode(old))
+        if old.manifest.seq != seq || old.manifest.base_root != proposal.manifest.base_root { return sync_error("Pull the latest snapshot first.") }
+        let db = bsqlite.Database.open_rw(cfg.db_path) ?? return http.Response.status(500)
+        defer db.close()
+        if (db.exec_params("DELETE FROM sync_outbox WHERE id=?", [sync_text(old_id)]) ?? 0) != 1 { return http.Response.status(409) }
+    }
+    let id = local.queue_publication(repo.disk_path, dir, proposal) ?? return sync_error("Cannot queue publication. Check the local snapshot base.")
+    for chunk in proposal.manifest.bundles[0].chunks {
+        if !upload_object(cfg, lease.repo_id, "git", chunk.sha256, "$dir/${chunk.sha256}", chunk.length) { return sync_error("Git chunk upload failed.") }
+    }
+    for obj in proposal.manifest.lfs_objects {
+        if !upload_object(cfg, lease.repo_id, "lfs", obj.oid, "$dir/${obj.oid}", obj.size_bytes) { return sync_error("LFS upload failed.") }
+    }
+    let commit = netffi.Transport.request("POST", "$url/commit", headers, std.json.encode(proposal), 120000) ?? return sync_error("Commit request failed.")
+    let receipt = std.json.decode<sync_protocol.PublishReceipt>(commit.body) ?? return sync_error("Invalid commit receipt.")
+    if commit.status != 200 || !receipt.ok { return http.Response.json(409, receipt) }
+    confirm_publish(cfg, repo, id, proposal.manifest, receipt, now)
+}
+
+priv fn download_object(cfg: PortalConfig, digest: str, size: i64, file: str) -> bool needs { netffi.RawNet } {
+    if size < 0 || !forge.valid_oid(digest) { return false }
+    let res = netffi.http_get_file("${hub_url(cfg)}/v1/sync/objects/$digest", hub_headers(cfg, true), file, 120000) ?? return false
+    res.status == 200 && res.bytes_transferred == size.to_u64() && (netffi.sha256_file(file) ?? "") == digest
+}
+
+priv fn download_bundle(cfg: PortalConfig, bundle: sync_protocol.BundleManifest, file: str)
+    -> bool needs { std.sys.Fs, netffi.RawNet } {
+    if bundle.total_bytes <= 0 || bundle.chunks.is_empty() { return false }
+    let out = std.sys.Fs.open(file, .CreateNew) ?? return false
+    defer { let _ = try std.sys.Fs.close(move out) }
+    let offset = 0i64
+    for chunk in bundle.chunks {
+        if chunk.offset != offset || chunk.length <= 0 || chunk.length > 104857600 || chunk.length > bundle.total_bytes - offset { return false }
+        if !download_object(cfg, chunk.sha256, chunk.length, "$file.chunk") { return false }
+        let bytes = std.sys.Fs.read("$file.chunk") ?? return false
+        std.sys.Fs.write_all(out, bytes) ?? return false
+        offset += chunk.length
+    }
+    offset == bundle.total_bytes && (netffi.sha256_file(file) ?? "") == bundle.bundle_sha256
+}
+
+priv struct SnapshotBase {
+    id: str = ""
+    epoch: i64 = 0
+    seq: i64 = 0
+    root: str = ""
+}
+
+priv fn sync_base(cfg: PortalConfig, local: Option<forge.Repo>) -> Option<SnapshotBase> needs { std.sys.Fs } {
+    let .Some(repo) = local else { return .Some(SnapshotBase {}) }
+    let db = bsqlite.Database.open_rw(cfg.db_path) ?? return .None
+    defer db.close()
+    let row = db.query_params("SELECT repo_id,epoch,published_seq,published_root FROM sync_repository WHERE bare_repo_path=?",
+        [sync_text(repo.disk_path)]) ?? return .None
+    if row.is_empty() { return .Some(SnapshotBase {}) }
+    let .Some(.Text(id)) = row.cell(0, 0) else { return .None }
+    let .Some(.Int(epoch)) = row.cell(0, 1) else { return .None }
+    let .Some(.Int(seq)) = row.cell(0, 2) else { return .None }
+    let .Some(.Text(root)) = row.cell(0, 3) else { return .None }
+    .Some(SnapshotBase { id: std.text.from_utf8(id) ?? return .None, epoch, seq, root: std.text.from_utf8(root) ?? return .None })
+}
+
+priv fn pull_snapshot(mut fs: forge.ForgeStore, cfg: PortalConfig, owner: str, name: str, local: Option<forge.Repo>, now: i64)
+    -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet, netffi.Transport } {
+    let previous = sync_base(cfg, local) ?? return http.Response.status(500)
+    let remote = match remote_snapshot(cfg, owner, name, previous.seq) {
+        .Ok(.Some(result)) => result
+        .Ok(.None) => return http.Response.status(404)
+        .Err(msg) => return sync_error(msg)
+    }
+    let m = remote.manifest
+    if previous.seq > 0 && (m.repo_id != previous.id || m.epoch < previous.epoch || m.seq < previous.seq ||
+        !sync_protocol.verify_consistency_proof(previous.seq.to_u64(), m.seq.to_u64(), previous.root, m.journal_root, remote.consistency_proof)) {
+        return sync_error("Hub journal does not extend the last local snapshot.")
+    }
+    let nonce = netffi.random_hex(16) ?? return http.Response.status(500)
+    let dir = ci_file(cfg, "pull-$nonce")
+    std.sys.Fs.create_dir(dir) ?? return http.Response.status(500)
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let bundles: Vec<str> = []
+    for b in m.bundles {
+        let file = "$dir/${bundles.len()}.bundle"
+        if !download_bundle(cfg, b, file) { return sync_error("Missing or corrupt Git bundle.") }
+        bundles.push(file)
+    }
+    for obj in m.lfs_objects {
+        if !download_object(cfg, obj.oid, obj.size_bytes, "$dir/${obj.oid}") { return sync_error("Invalid LFS download.") }
+    }
+    let repo = match local {
+        .Some(r) => r.clone()
+        .None => {
+            let r = forge.create_bare_repo(mut fs, cfg.forge_storage, owner, name, "", "private", m.projection.default_branch)
+                ?? return sync_error("Cannot create the local repository.")
+            if !forge_http.install_proc_receive_hook(cfg.forge_storage.hooks_dir, r.disk_path) {
+                let _ = try delete_repository(mut fs, cfg.forge_storage, r)
+                return sync_error("Cannot install the local push gate.")
+            }
+            r
+        }
+    }
+    for obj in m.lfs_objects {
+        let bytes = std.sys.Fs.read("$dir/${obj.oid}") ?? return http.Response.status(500)
+        forge.lfs_put_object(mut fs, cfg.forge_storage, repo.id, obj.oid, obj.size_bytes, bytes) ?? return sync_error("Cannot store LFS object.")
+    }
+    let reconciled = ichor_sync.reconcile_hub_snapshot(repo.disk_path, bundles, m.refs)
+        ?? return sync_error("Cannot reconcile the downloaded refs.")
+    if reconciled.conflicts == 0 && !record_snapshot(cfg, repo, m, "", now) { return sync_error("Cannot store the local sync state.") }
+    let body = "{\"ok\":${reconciled.conflicts == 0},\"advanced\":${reconciled.advanced},\"conflicts\":${reconciled.conflicts},\"seq\":${m.seq}}"
+    http.Response.text(if reconciled.conflicts == 0 { 200 } else { 409 }, move body).with_content_type("application/json")
+}

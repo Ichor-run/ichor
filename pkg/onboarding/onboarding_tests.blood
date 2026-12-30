@@ -1,0 +1,330 @@
+namespace onboarding
+
+layer FakeAzureTransport: netffi.Transport {
+    fn request(
+        method: str,
+        url: str,
+        headers_nl: str,
+        body: str,
+        timeout_ms: u64,
+    ) -> netffi.HttpReply fails { netffi.Error } {
+        let _ = (method.len(), headers_nl.len(), timeout_ms)
+        if url.contains("/devicecode") {
+            if body.contains("bad-client") {
+                return netffi.HttpReply { status: 400, body: "{\"error\":\"unauthorized_client\"}", headers: "" }
+            }
+            return netffi.HttpReply {
+                status: 200,
+                body: "{\"device_code\":\"dc_123\",\"user_code\":\"ABCD-EFGH\",\"verification_uri\":\"https://microsoft.com/devicelogin\",\"expires_in\":900,\"interval\":5,\"message\":\"Enter code ABCD-EFGH\"}",
+                headers: "",
+            }
+        }
+        if url.contains("/token") {
+            if body.contains("dc_pending") {
+                return netffi.HttpReply { status: 400, body: "{\"error\":\"authorization_pending\",\"error_description\":\"Waiting for user\"}", headers: "" }
+            }
+            if body.contains("dc_slow") {
+                return netffi.HttpReply { status: 400, body: "{\"error\":\"slow_down\",\"error_description\":\"Poll less frequently\"}", headers: "" }
+            }
+            if body.contains("dc_ca_block") {
+                return netffi.HttpReply {
+                    status: 400,
+                    body: "{\"error\":\"interaction_required\",\"error_codes\":[53003],\"error_description\":\"AADSTS53003: Access has been blocked by Conditional Access policies.\"}",
+                    headers: "",
+                }
+            }
+            if body.contains("dc_ok") {
+                return netffi.HttpReply {
+                    status: 200,
+                    body: "{\"access_token\":\"az_access_tok\",\"refresh_token\":\"az_refresh_tok\",\"expires_in\":3599}",
+                    headers: "",
+                }
+            }
+            return netffi.HttpReply { status: 400, body: "{\"error\":\"expired_token\",\"error_description\":\"Code expired\"}", headers: "" }
+        }
+        netffi.HttpReply { status: 404, body: "", headers: "" }
+    }
+}
+
+test "parse_ssh_config skips wildcards, comments, and Match blocks while parsing hosts" {
+    let cfg = """
+# Global defaults
+Host *
+    ServerAliveInterval 60
+
+Host build-1 build-2
+    HostName 10.0.0.15
+    User runner
+    Port 2222
+    IdentityFile "~/.ssh/id_ed25519"
+
+Match host *.internal
+    User ignored
+
+Host mac-mini
+    HostName=100.64.0.9
+    User builder
+"""
+    let hosts = parse_ssh_config(cfg)
+    assert hosts.len() == 3
+    assert hosts[0].alias == "build-1"
+    assert hosts[0].hostname == "10.0.0.15"
+    assert hosts[0].user == "runner"
+    assert hosts[0].port == 2222
+    assert hosts[0].identity_file == "~/.ssh/id_ed25519"
+    assert hosts[1].alias == "build-2"
+    assert hosts[1].port == 2222
+    assert hosts[2].alias == "mac-mini"
+    assert hosts[2].hostname == "100.64.0.9"
+    assert hosts[2].user == "builder"
+    assert hosts[2].port == 22
+}
+
+test "parse_tailscale_status_json returns only online linux and macos peers with ipv4" {
+    let raw = """
+{
+  "Peer": {
+    "nodekey:1": {
+      "HostName": "ci-linux",
+      "DNSName": "ci-linux.example.ts.net.",
+      "OS": "linux",
+      "Online": true,
+      "TailscaleIPs": ["fd7a:115c:a1e0::1", "100.64.1.10"]
+    },
+    "nodekey:2": {
+      "HostName": "studio-mac",
+      "DNSName": "studio-mac.example.ts.net.",
+      "OS": "macOS",
+      "Online": true,
+      "TailscaleIPs": ["100.64.1.20"]
+    },
+    "nodekey:3": {
+      "HostName": "offline-box",
+      "DNSName": "offline-box.example.ts.net.",
+      "OS": "linux",
+      "Online": false,
+      "TailscaleIPs": ["100.64.1.30"]
+    },
+    "nodekey:4": {
+      "HostName": "win-laptop",
+      "DNSName": "win-laptop.example.ts.net.",
+      "OS": "windows",
+      "Online": true,
+      "TailscaleIPs": ["100.64.1.40"]
+    }
+  }
+}
+"""
+    let peers = parse_tailscale_status_json(raw)
+    assert peers.len() == 2
+    assert peers[0].hostname == "ci-linux"
+    assert peers[0].dns_name == "ci-linux.example.ts.net"
+    assert peers[0].ipv4 == "100.64.1.10"
+    assert peers[0].os == "linux"
+    assert peers[0].online
+    assert peers[1].hostname == "studio-mac"
+    assert peers[1].os == "macos"
+    assert peers[1].ipv4 == "100.64.1.20"
+}
+
+test "generate_pairing_code produces XXXX-XXXX and matching sha256 hex" {
+    provide { netffi.RawNet } {
+        let (code, digest) = generate_pairing_code()?
+        assert code.len() == 9
+        assert code.byte(4) == '-'
+        assert digest.len() == 64
+        let expected = netffi.sha256_hex(std.bytes.of_str(code).view_of())?
+        assert digest == expected
+    }
+}
+
+test "render_pair_install_script emits posix sh script with quoted portal and code" {
+    let script = render_pair_install_script("https://portal.example.org/", "ABCD-2345")
+    assert script.starts_with("#!/bin/sh")
+    assert script.contains("PORTAL_URL='https://portal.example.org'")
+    assert script.contains("PAIR_CODE='ABCD-2345'")
+    assert script.contains("exec ichor-agent pair --portal \"$$PORTAL_URL\" --code \"$$PAIR_CODE\"")
+    assert !script.contains("$$$$")
+}
+
+test "azure device code start and poll cover pending, slow_down, AADSTS53003, and success" {
+    provide { FakeAzureTransport } {
+        let started = start_azure_device_code("client-abc")
+        assert started.is_ok()
+        let dc = started.ok()
+        assert dc.is_some()
+        if dc is .Some(v) {
+            assert v.user_code == "ABCD-EFGH"
+            assert v.device_code == "dc_123"
+            assert v.verification_uri == "https://microsoft.com/devicelogin"
+        }
+
+        let bad = start_azure_device_code("bad-client")
+        assert bad.is_err()
+
+        let pending = poll_azure_device_token("client-abc", "dc_pending")
+        assert pending.state == "pending"
+
+        let slow = poll_azure_device_token("client-abc", "dc_slow")
+        assert slow.state == "slow_down"
+
+        let ca = poll_azure_device_token("client-abc", "dc_ca_block")
+        assert ca.state == "conditional_access_blocked"
+        assert ca.error_code == "AADSTS53003"
+        assert ca.fallback_hint.contains("az CLI")
+
+        let ok = poll_azure_device_token("client-abc", "dc_ok")
+        assert ok.state == "success"
+        assert ok.access_token == "az_access_tok"
+        assert ok.refresh_token == "az_refresh_tok"
+        assert ok.expires_in == 3599
+    }
+}
+
+test "azure subscriptions, spot quota 0 warning, cli cmd, and deploy url" {
+    let subs_json = """
+{"value":[
+  {"subscriptionId":"sub-1","displayName":"Primary","state":"Enabled","tenantId":"ten-1"},
+  {"subscriptionId":"sub-2","displayName":"Sandbox","state":"Enabled","tenantId":"ten-1"}
+]}
+"""
+    let subs = parse_azure_subscriptions_json(subs_json)
+    assert subs.len() == 2
+    assert subs[0].subscription_id == "sub-1"
+    assert subs[1].display_name == "Sandbox"
+
+    let zero_quota_json = """
+{"value":[
+  {"name":{"value":"lowPriorityCores","localizedValue":"Total Regional Low-priority vCPUs"},"currentValue":0,"limit":0}
+]}
+"""
+    let q0 = parse_azure_spot_quota_json(zero_quota_json, "lowPriorityCores")
+    assert !q0.has_quota
+    assert q0.limit == 0
+    assert q0.warning == "Azure is connected, but your Spot vCPU limit is 0"
+
+    let ok_quota_json = """
+{"value":[
+  {"name":{"value":"standardDSv3Family","localizedValue":"Standard DSv3 Family vCPUs"},"currentValue":4,"limit":20}
+]}
+"""
+    let q1 = parse_azure_spot_quota_json(ok_quota_json, "standardDSv3Family")
+    assert q1.has_quota
+    assert q1.current_value == 4
+    assert q1.limit == 20
+    assert q1.warning.is_empty()
+
+    let cli = build_azure_cli_bootstrap_cmd("ichor-rg", "eastus2", "sub-1")
+    assert cli.contains("az group create")
+    assert cli.contains("ichor-rg")
+    assert cli.contains("sub-1")
+
+    let deploy_url = build_deploy_to_azure_url("https://example.org/azure.json")
+    assert deploy_url == "https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fexample.org%2Fazure.json"
+}
+
+test "aws profiles, cloudformation template, quick-create url, and outputs parsing" {
+    let cfg = """
+[default]
+region = us-east-1
+
+[profile ci-prod]
+region = us-west-2
+"""
+    let creds = """
+[default]
+aws_access_key_id = AKIATESTDEFAULT
+aws_secret_access_key = should-not-appear
+
+[ci-prod]
+aws_access_key_id = AKIATESTPROD
+aws_secret_access_key = hidden-secret
+"""
+    let profiles = parse_aws_profiles(cfg, creds)
+    assert profiles.len() == 2
+    assert profiles[0].name == "default"
+    assert profiles[0].is_default
+    assert profiles[0].r#region == "us-east-1"
+    assert profiles[0].has_credentials
+    assert profiles[1].name == "ci-prod"
+    assert !profiles[1].is_default
+    assert profiles[1].r#region == "us-west-2"
+    assert profiles[1].has_credentials
+    let enc = std.json.encode(profiles)
+    assert enc.contains("\"region\":\"us-east-1\"")
+    assert !enc.contains("should-not-appear")
+    assert !enc.contains("hidden-secret")
+
+    let tpl = render_aws_cloudformation_template("us-west-2")
+    assert tpl.contains("/aws/service/canonical/ubuntu/server/noble/stable/current/amd64/hvm/ebs-gp3/ami-id")
+    assert tpl.contains("SecurityGroupIngress: []")
+    assert tpl.contains("ec2:TerminateInstances")
+    assert tpl.contains("ec2:ResourceTag/ichor: \"true\"")
+
+    let qc = build_aws_quick_create_url("us-west-2", "https://example.org/tpl.yaml", "ichor-stack")
+    assert qc == "https://us-west-2.console.aws.amazon.com/cloudformation/home?region=us-west-2#/stacks/create/review?templateURL=https%3A%2F%2Fexample.org%2Ftpl.yaml&stackName=ichor-stack"
+
+    let arr_json = """
+[
+  {"OutputKey":"AccessKeyId","OutputValue":"AKIAEXAMPLE1"},
+  {"OutputKey":"SecretAccessKey","OutputValue":"SECRET1"},
+  {"OutputKey":"SubnetId","OutputValue":"subnet-123456"},
+  {"OutputKey":"SecurityGroupId","OutputValue":"sg-abcdef"},
+  {"OutputKey":"AmiId","OutputValue":"ami-0123456789"},
+  {"OutputKey":"Region","OutputValue":"us-east-2"}
+]
+"""
+    let r1 = parse_aws_stack_outputs_json(arr_json)
+    assert r1.ok
+    assert r1.access_key_id == "AKIAEXAMPLE1"
+    assert r1.subnet_id == "subnet-123456"
+    assert r1.security_group_id == "sg-abcdef"
+    assert r1.ami_id == "ami-0123456789"
+    assert r1.r#region == "us-east-2"
+
+    let stacks_json = """
+{"Stacks":[{"Outputs":[
+  {"OutputKey":"AccessKeyId","OutputValue":"AKIAWRAP"},
+  {"OutputKey":"SecretAccessKey","OutputValue":"SECRETWRAP"},
+  {"OutputKey":"SecurityGroupId","OutputValue":"sg-wrap"}
+]}]}
+"""
+    let r2 = parse_aws_stack_outputs_json(stacks_json)
+    assert r2.ok
+    assert r2.access_key_id == "AKIAWRAP"
+    assert r2.security_group_id == "sg-wrap"
+
+    let flat_json = """
+{"AccessKeyId":"AKIAFLAT","SecretAccessKey":"SECRETFLAT","SubnetId":"subnet-flat","SecurityGroupId":"sg-flat","AmiId":"ami-flat","Region":"eu-west-1"}
+"""
+    let r3 = parse_aws_stack_outputs_json(flat_json)
+    assert r3.ok
+    assert r3.access_key_id == "AKIAFLAT"
+    assert r3.r#region == "eu-west-1"
+
+    let bad_sg = parse_aws_stack_outputs_json("{\"AccessKeyId\":\"A\",\"SecretAccessKey\":\"S\",\"SecurityGroupId\":\"bad\"}")
+    assert !bad_sg.ok
+    assert bad_sg.error.contains("SecurityGroupId")
+}
+
+test "render_mcp_client_snippet and git insteadof commands" {
+    let claude = render_mcp_client_snippet("claude", "https://portal.example.org/", "tok_123")
+    assert claude.contains("\"url\": \"https://portal.example.org/mcp\"")
+    assert claude.contains("\"Authorization\": \"Bearer tok_123\"")
+
+    let codex = render_mcp_client_snippet("codex", "https://portal.example.org", "tok_456")
+    assert codex.contains("[mcp_servers.ichor]")
+    assert codex.contains("url = \"https://portal.example.org/mcp\"")
+    assert codex.contains("Bearer tok_456")
+
+    let t3 = render_mcp_client_snippet("t3", "https://portal.example.org", "tok_789")
+    assert t3.contains("\"transport\": \"http\"")
+    assert t3.contains("https://portal.example.org/mcp")
+    assert t3.contains("Bearer tok_789")
+
+    let unknown = render_mcp_client_snippet("other", "https://portal.example.org", "tok")
+    assert unknown.is_empty()
+
+    let git_cmd = render_git_insteadof_commands("http://127.0.0.1:8080/")
+    assert git_cmd == "git config --global url.\"http://127.0.0.1:8080/\".insteadOf \"https://ichor.run/\""
+}

@@ -65,6 +65,8 @@ pub fn parse_job_requirements(labels: Vec<str>, job_name: str) -> JobRequirement
             is_heavy = true
         } else if low == "azure" {
             force_provider = .Some(.Azure)
+        } else if low == "managed" {
+            force_provider = .Some(.Managed)
         } else if low == "aws" {
             force_provider = .Some(.Aws)
         } else if low == "local" {
@@ -137,7 +139,7 @@ pub fn choose_pool(
 
     let try_local_first = match req.force_provider {
         .Some(.Local) => true
-        .Some(.Azure) | .Some(.Aws) => false
+        .Some(.Azure) | .Some(.Aws) | .Some(.Managed) => false
         .None => !(policy.mode is .Performance && req.is_heavy)
     }
 
@@ -237,7 +239,7 @@ pub fn choose_pool(
         }
     }
 
-    if req.force_provider is .Some(.Azure) | .Some(.Aws) {
+    if req.force_provider is .Some(.Azure) | .Some(.Aws) | .Some(.Managed) {
         return .Rejected { reason: "forced cloud provider has no eligible capacity" }
     }
 

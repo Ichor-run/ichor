@@ -1,0 +1,46 @@
+namespace providers
+
+@derive(std.Json)
+pub struct ManagedQuote {
+    pub hourly_usd_micros: u64
+    pub available: bool
+    pub provider: str = ""
+    pub cloud_region: str = ""
+}
+
+priv fn managed_request(creds: CloudCredentials, method: str, route: str, body: str) -> netffi.HttpReply needs { netffi.Transport } fails { Error } {
+    let base = creds.ichor_cloud_url.strip_suffix("/") ?? creds.ichor_cloud_url.clone()
+    let key = creds.ichor_cloud_api_key
+    if base.is_empty() || key.is_empty() || key.contains("\n") || key.contains("\r") || key.contains("\x00") {
+        fail Error.Config { detail: "missing managed compute URL or invalid key" }
+    }
+    let headers = "Authorization: Bearer $key\nContent-Type: application/json"
+    netffi.Transport.request(method, "$base/v1/$route", headers, body, 20_000) catch {
+        _ => fail Error.Http { status: 0, detail: "managed compute request failed" }
+    }
+}
+
+pub fn launch_managed_runner(creds: CloudCredentials, spec: LaunchSpec) -> LaunchResult needs { netffi.Transport } fails { Error } {
+    let reply = managed_request(creds, "POST", "runners", std.json.encode(spec))?
+    if reply.status < 200 || reply.status >= 300 { fail Error.Http { status: reply.status, detail: reply.body } }
+    let result = std.json.decode<LaunchResult>(reply.body) catch { _ => fail Error.Parse { detail: "invalid managed runner" } }
+    if result.external_id.is_empty() { fail Error.Parse { detail: "missing managed runner id" } }
+    result
+}
+
+pub fn terminate_managed_runner(creds: CloudCredentials, external_id: str) -> bool needs { netffi.Transport } fails { Error } {
+    if external_id.is_empty() { fail Error.Config { detail: "missing managed runner id" } }
+    let reply = managed_request(creds, "DELETE", "runners/${url_encode(external_id)}", "")?
+    match reply.status {
+        200 | 204 | 404 => true
+        202 => false
+        _ => fail Error.Http { status: reply.status, detail: reply.body }
+    }
+}
+
+pub fn fetch_managed_quote(creds: CloudCredentials, pool: core.RunnerPool) -> ManagedQuote needs { netffi.Transport } fails { Error } {
+    let route = "quote?region=${url_encode(pool.cloud_region)}&instance_type=${url_encode(pool.instance_type)}&os=${url_encode(pool.os)}&arch=${url_encode(pool.arch)}&vcpu=${pool.vcpu}&ram_gb=${pool.ram_gb}&spot=${pool.spot}"
+    let reply = managed_request(creds, "GET", route, "")?
+    if reply.status != 200 { fail Error.Http { status: reply.status, detail: reply.body } }
+    std.json.decode<ManagedQuote>(reply.body) catch { _ => fail Error.Parse { detail: "invalid managed quote" } }
+}

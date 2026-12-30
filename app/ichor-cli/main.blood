@@ -1,0 +1,15 @@
+namespace ichor_cli
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
+        let args = std.os.args()
+        let out = run_cli(args)
+        if !out.stdout.is_empty() {
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(out.stdout).view_of())
+        }
+        if !out.stderr.is_empty() {
+            let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(out.stderr).view_of())
+        }
+        out.exit_code
+    }
+}

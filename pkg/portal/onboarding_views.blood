@@ -1,0 +1,464 @@
+namespace portal
+
+/// A machine that could join: from `~/.ssh/config` (`via` is `ssh`) or the tailnet (`tailscale`).
+pub struct DetectedSshHost {
+    pub alias: str
+    pub user: str = ""
+    pub hostname: str = ""
+    pub os: str = ""
+    pub via: str = "ssh"
+    pub online: bool = true
+    pub added: bool = false
+}
+
+/// A coding agent found on this machine. `kind` is the word the connect form posts. `snippet` is
+/// the config for people who would rather paste it.
+pub struct DetectedAgentTool {
+    pub kind: str
+    pub name: str
+    pub detected: bool = false
+    pub connected: bool = false
+    pub config_path: str = ""
+    pub snippet: str = ""
+}
+
+/// Azure sign-in. `state` is empty before it starts, then `waiting`, `connected`, `expired` or
+/// `blocked` (the tenant refuses device codes). `spot_vcpu_limit` is -1 until it has been read.
+pub struct AzureDeviceCodeView {
+    pub state: str = ""
+    pub verification_uri: str = ""
+    pub user_code: str = ""
+    pub expires_min: i64 = 15
+    pub subscription: str = ""
+    pub spot_vcpu_limit: i64 = -1
+    pub spot_vcpu_used: i64 = 0
+    pub quota_url: str = "https://portal.azure.com/#view/Microsoft_Azure_Capacity/QuotaMenuBlade/~/myQuotas"
+    pub cli_ready: bool = false
+    pub cli_command: str = ""
+    pub message: str = ""
+}
+
+/// AWS setup. `profiles` are the names found in `~/.aws`.
+pub struct AwsQuickCreateView {
+    pub connected: bool = false
+    pub account: str = ""
+    pub aws_region: str = "us-east-1"
+    pub profiles: Vec<str> = []
+    pub quick_create_url: str = ""
+    pub message: str = ""
+}
+
+/// Everything the first-run page shows. `mode` is `developer` or `mini-server`. `job_state` is
+/// empty, `running`, `green` or `failed`. `hub_state` is `off`, `waiting` or `paired`.
+/// `secret_findings` is -1 until a scan has run. `cloud_tab` is `machines`, `azure` or `aws`.
+/// `agent_token` is a token minted for this response only and is shown once.
+pub struct OnboardingStateView {
+    pub is_mac: bool = true
+    pub chip: str = ""
+    pub ram_gb: i64 = 0
+    pub slots: i64 = 0
+    pub mode: str = "developer"
+    pub sandbox_on: bool = false
+    pub repo_slug: str = ""
+    pub job_state: str = ""
+    pub job_name: str = ""
+    pub job_secs: i64 = 0
+    pub job_url: str = ""
+    pub hub_state: str = "off"
+    pub hub_account: str = ""
+    pub hub_pair_url: str = ""
+    pub hub_synced_ago: str = ""
+    pub published: bool = false
+    pub secret_findings: i64 = -1
+    pub agents: Vec<DetectedAgentTool> = []
+    pub agent_token: str = ""
+    pub hosts: Vec<DetectedSshHost> = []
+    pub portal_url: str = ""
+    pub pairing_code: str = ""
+    pub cloud_tab: str = "machines"
+    pub cap_usd: i64 = 15
+    pub azure: AzureDeviceCodeView = AzureDeviceCodeView {}
+    pub aws: AwsQuickCreateView = AwsQuickCreateView {}
+}
+
+/// Route `GET /onboarding`: five steps from a fresh install to agents pushing code. The first
+/// free check comes before any account, and cloud machines come last because they are optional.
+/// Each step folds once it is done; the next one is open. Forms post under `/onboarding/`.
+pub fn render_onboarding_page(badges: RailBadges, ob: OnboardingStateView, flash_kind: str, flash_msg: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(98_304)
+    let admin = badges.viewer.is_admin
+    open_page(mut b, badges, "Get started", "/onboarding")
+    let agent_on = false
+    for a in ob.agents {
+        if a.connected { agent_on = true }
+    }
+    let more = (ob.azure.state == "connected" && ob.azure.spot_vcpu_limit != 0) || ob.aws.connected
+    for h in ob.hosts {
+        if h.added { more = true }
+    }
+    let steps: Vec<bool> = [ob.slots > 0 && ob.sandbox_on, ob.job_state == "green", ob.hub_state == "paired", agent_on, more]
+    let done: u64 = 0
+    let next: u64 = 4
+    for i in 0..steps.len() {
+        if steps[i] { done += 1 } else if i < next { next = i }
+    }
+    let ready = next == 4
+    b.push_str("<a class=\"btn push${if ready { " main" } else { "" }}\" href=\"/\">${if ready { "Go to Overview" } else { "Finish later" }}</a>")
+    open_main(mut b, flash_kind, flash_msg)
+    b.push_str("<div class=\"wiz\"><div class=\"far\"><p><b>$done of 5</b> done</p><div class=\"dots\" aria-hidden=\"true\">")
+    for s in steps { b.push_str(if s { "<i class=\"on\"></i>" } else { "<i></i>" }) }
+    b.push_str("</div><p class=\"dim\">${if done == 5 { "You are all set." } else { "About 5 minutes. You can leave and come back." }}</p></div>")
+    if !admin { read_only_note(mut b) }
+
+    let what = if ob.is_mac { "This Mac" } else { "This machine" }
+    open_step(mut b, 1, steps[0], next == 0, if steps[0] { "$what is ready" } else { "Get ${if ob.is_mac { "this Mac" } else { "this machine" }} ready" }, "${ob.chip}, ${count_text(nat(ob.slots), "slot", "slots")}")
+    machine_step(mut b, ob, admin)
+    close_step(mut b)
+
+    open_step(mut b, 2, steps[1], next == 1, "Bring a repo", if ob.job_state == "green" { "${ob.repo_slug} is green. Cost: free" } else if ob.repo_slug.is_empty() { "Import one or start fresh, then run a free check" } else { ob.repo_slug })
+    repo_step(mut b, ob, admin)
+    close_step(mut b)
+
+    open_step(mut b, 3, steps[2], next == 2, "Pair with ichor.run", if steps[2] { if ob.hub_account.is_empty() { "Paired" } else { "Paired as ${ob.hub_account}" } } else { "Keeps your public repos online while this machine sleeps" })
+    hub_step(mut b, ob, admin)
+    close_step(mut b)
+
+    open_step(mut b, 4, steps[3], next == 3, "Connect your agents", if steps[3] { "Connected" } else { "Claude Code, Codex and T3 Code can push through Ichor" })
+    agents_step(mut b, ob, admin)
+    close_step(mut b)
+
+    open_step(mut b, 5, steps[4], next == 4, "Add more power", "Optional. Jobs use your own machines first")
+    power_step(mut b, ob, admin)
+    close_step(mut b)
+    b.push_str("</div>")
+    close_main(mut b)
+    close_page(mut b)
+}
+
+priv fn open_step(mut b: std.bytes.Bytes, n: u64, done: bool, open: bool, title: str, note: str) {
+    b.push_str("<details class=\"panel step${if done { " did" } else { "" }}\" id=\"step-$n\"${if open { " open" } else { "" }}><summary><span class=\"no\">")
+    b.push_str(if done { "${icon("ok")}<span class=\"vh\">Done</span>" } else { "$n" })
+    b.push_str("</span><h2>")
+    escape_into(mut b, title)
+    b.push_str("</h2><span class=\"dim\">")
+    escape_into(mut b, note)
+    b.push_str("</span></summary><div class=\"in\">")
+}
+
+priv fn close_step(mut b: std.bytes.Bytes) {
+    b.push_str("</div></details>")
+}
+
+/// A form with one button and one hidden value.
+priv fn one_click(mut b: std.bytes.Bytes, action: str, name: str, value: str, class: str, label: str) {
+    b.push_str("<form method=\"post\" action=\"$action\">")
+    if !name.is_empty() { hidden(mut b, name, value) }
+    b.push_str("<button class=\"$class\">$label</button></form>")
+}
+
+/// A command to copy. A click selects all of it.
+priv fn copy_box(mut b: std.bytes.Bytes, label: str, text: str) {
+    b.push_str("<code class=\"clone\" tabindex=\"0\" aria-label=\"$label\">")
+    escape_into(mut b, text)
+    b.push_str("</code>")
+}
+
+priv fn machine_step(mut b: std.bytes.Bytes, ob: OnboardingStateView, admin: bool) {
+    b.push_str("<dl class=\"spec\"><div><dt>Chip</dt><dd>")
+    escape_into(mut b, if ob.chip.is_empty() { "Unknown" } else { ob.chip })
+    b.push_str("</dd></div><div><dt>Memory</dt><dd>${nat(ob.ram_gb)} GB</dd></div><div><dt>Job slots</dt><dd>${nat(ob.slots)}</dd></div><div><dt>Job isolation</dt><dd>")
+    status(mut b, if ob.sandbox_on { "ok" } else { "bad" }, if ob.sandbox_on { "Sandbox on" } else { "Sandbox off" })
+    b.push_str("</dd></div></dl>")
+    b.push_str(if ob.sandbox_on { "<p class=\"dim\">Each job runs in its own sandbox and cannot read your files.</p>" } else { "<p>Jobs can reach your files until the sandbox is on. Restart Ichor to turn it on.</p>" })
+    if !admin { return }
+    b.push_str("<form method=\"post\" action=\"/onboarding/machine\" class=\"stack2\"><fieldset class=\"pick pairs2\"><legend class=\"vh\">How this machine is used</legend>")
+    let server = ob.mode == "mini-server"
+    b.push_str("<label><input type=\"radio\" name=\"mode\" value=\"developer\"${if server { "" } else { " checked" }}><span><b>${if ob.is_mac { "Developer Mac" } else { "Developer machine" }}</b><small>You work on it. It stays awake only while a job runs.</small></span></label>")
+    b.push_str("<label><input type=\"radio\" name=\"mode\" value=\"mini-server\"${if server { " checked" } else { "" }}><span><b>Mini-server</b><small>It sits on a shelf. Ichor starts at login and keeps it awake.</small></span></label></fieldset><div class=\"inline\">")
+    number_field(mut b, "", "slots", "Jobs at once", std.num.max(nat(ob.slots), 1), 1, "slots", "")
+    b.push_str("<button class=\"btn main\">Use these</button></div></form>")
+}
+
+priv fn repo_step(mut b: std.bytes.Bytes, ob: OnboardingStateView, admin: bool) {
+    if ob.repo_slug.is_empty() {
+        if !admin {
+            b.push_str("<p class=\"dim\">No repo yet.</p>")
+            return
+        }
+        b.push_str("<div class=\"half\"><form method=\"post\" action=\"/onboarding/repo/import\"><h3>Import from GitHub</h3>")
+        text_field(mut b, "", "source", "Address", "", "https://github.com/owner/repo", true, "Copies the history and branches. GitHub is left as it is.")
+        b.push_str("<button class=\"btn main\">Import</button></form><form method=\"post\" action=\"/onboarding/repo/create\"><h3>Start a new one</h3><label class=\"f\"><span>Name</span><input name=\"name\" required maxlength=\"100\" pattern=\"[A-Za-z0-9._\\-]+\" title=\"Letters, numbers, dots, dashes and underscores\" autocomplete=\"off\" spellcheck=\"false\" placeholder=\"flame\"><small>Private until you publish it.</small></label><button class=\"btn\">Create</button></form></div>")
+        return
+    }
+    let secs = format_duration(nat(ob.job_secs))
+    match ob.job_state {
+        "green" => {
+            b.push_str("<div class=\"slip\"><div><span class=\"st ok\">")
+            escape_into(mut b, if ob.job_name.is_empty() { "First check" } else { ob.job_name })
+            b.push_str("</span><p class=\"fig\">Green in $secs</p></div><p class=\"nocost\">Cost: free</p></div><p class=\"dim\">It ran on ${if ob.is_mac { "this Mac" } else { "this machine" }}. Every push to <b class=\"mono\">")
+            escape_into(mut b, ob.repo_slug)
+            b.push_str("</b> is checked the same way.</p>")
+        }
+        "running" => {
+            b.push_str("<div class=\"slip\"><div><span class=\"st busy\">Running the first check</span><p class=\"fig\">$secs so far</p></div><p class=\"nocost\">Cost: free</p></div><a class=\"btn\" href=\"/onboarding\">Refresh</a>")
+        }
+        "failed" => {
+            b.push_str("<div class=\"note\"><p><span class=\"st bad\">The first check failed after $secs.</span> Your setup works; the check found a problem in the code.</p>")
+            if !ob.job_url.is_empty() {
+                b.push_str("<a class=\"btn s\" href=\"")
+                escape_into(mut b, ob.job_url)
+                b.push_str("\">See the log</a>")
+            }
+            b.push_str("</div>")
+            if admin { one_click(mut b, "/onboarding/repo/check", "repo", ob.repo_slug, "btn", "Run it again") }
+        }
+        _ => {
+            b.push_str("<p><b class=\"mono\">")
+            escape_into(mut b, ob.repo_slug)
+            b.push_str("</b> is here. Run its first check on ${if ob.is_mac { "this Mac" } else { "this machine" }}. No cloud account needed. Cost: free.</p>")
+            if admin { one_click(mut b, "/onboarding/repo/check", "repo", ob.repo_slug, "btn main", "Run the first check") }
+        }
+    }
+}
+
+priv fn hub_step(mut b: std.bytes.Bytes, ob: OnboardingStateView, admin: bool) {
+    if ob.hub_state != "paired" {
+        b.push_str("<p>Pairing links this machine to your ichor.run account. Nothing is public until you publish it.</p>")
+        if !admin { return }
+        if ob.hub_state == "waiting" && ob.hub_pair_url.starts_with("https://") {
+            b.push_str("<div class=\"inline\"><a class=\"btn main\" target=\"_blank\" rel=\"noopener noreferrer\" href=\"")
+            escape_into(mut b, ob.hub_pair_url)
+            b.push_str("\">Approve on ichor.run</a><a class=\"btn\" href=\"/onboarding\">I approved it</a></div>")
+        } else {
+            one_click(mut b, "/onboarding/hub/pair", "", "", "btn main", "Pair with ichor.run")
+        }
+        return
+    }
+    status(mut b, "ok", if ob.hub_synced_ago.is_empty() { "Paired, nothing to sync yet" } else { "In sync, last ${ob.hub_synced_ago}" })
+    if ob.repo_slug.is_empty() {
+        b.push_str("<p class=\"dim\">Bring a repo first, then choose here whether to publish it.</p>")
+        return
+    }
+    b.push_str("<div class=\"offer\"><div><h3>Publish <span class=\"mono\">")
+    escape_into(mut b, ob.repo_slug)
+    b.push_str("</span></h3><p class=\"dim\">${if ob.published { "Public. Anyone can read and fork it on ichor.run." } else { "Private. Only this machine has it." }}</p></div>")
+    if !admin {
+        status(mut b, if ob.published { "ok" } else { "off" }, if ob.published { "On" } else { "Off" })
+    } else if ob.published {
+        b.push_str("<form method=\"post\" action=\"/onboarding/hub/publish\">")
+        hidden(mut b, "repo", ob.repo_slug)
+        hidden(mut b, "publish", "0")
+        b.push_str("<button class=\"sw\" role=\"switch\" aria-checked=\"true\" aria-label=\"Publish on ichor.run\"></button></form>")
+    } else {
+        open_ask(mut b, "publish", "btn", "Publish", "", "Publish ${ob.repo_slug}?", "Anyone on the internet will be able to read, clone and fork it, with its full history. Ichor scans for secrets first and stops if it finds one.", "/onboarding/hub/publish")
+        hidden(mut b, "repo", ob.repo_slug)
+        hidden(mut b, "publish", "1")
+        close_ask(mut b, "publish", "<button class=\"btn main\">Scan and publish</button>")
+    }
+    b.push_str("</div>")
+    if ob.secret_findings > 0 {
+        b.push_str("<div class=\"note\"><p><span class=\"st bad\">Not published. ${count_text(nat(ob.secret_findings), "possible secret", "possible secrets")} found.</span> Remove them from the history and replace the keys, then publish again.</p></div>")
+    } else {
+        b.push_str("<p class=\"ro\">${icon("shield")}${if ob.secret_findings == 0 { "Secret scan passed. It runs again on every sync." } else { "The secret scan reads the full history before anything leaves this machine." }}</p>")
+    }
+}
+
+priv fn agents_step(mut b: std.bytes.Bytes, ob: OnboardingStateView, admin: bool) {
+    b.push_str("<p>Each agent gets its own <span class=\"mono\">ich_agt_</span> token. It can push only to its own branches, never to a default branch.</p>")
+    if !ob.agent_token.is_empty() {
+        b.push_str("<div class=\"reveal\" role=\"status\"><h3>Copy this token now</h3><p>It is shown once.</p>")
+        copy_box(mut b, "Agent token", ob.agent_token)
+        b.push_str("</div>")
+    }
+    b.push_str("<ul class=\"rows\">")
+    for a in ob.agents {
+        b.push_str("<li><div><h3>")
+        escape_into(mut b, a.name)
+        b.push_str("</h3>")
+        status(mut b, if a.connected { "ok" } else if a.detected { "busy" } else { "off" }, if a.connected { "Connected" } else if a.detected { "Found on this machine" } else { "Not found" })
+        b.push_str("</div>")
+        if admin && a.detected && !a.connected { one_click(mut b, "/onboarding/agents/connect", "kind", a.kind, "btn main", "Connect") }
+        if admin && !a.snippet.is_empty() {
+            b.push_str("<details><summary>Set it up by hand</summary>")
+            if !a.config_path.is_empty() {
+                b.push_str("<p class=\"dim sm\">Add this to <span class=\"mono\">")
+                escape_into(mut b, a.config_path)
+                b.push_str("</span></p>")
+            }
+            b.push_str("<pre class=\"grab\" tabindex=\"0\">")
+            escape_into(mut b, a.snippet)
+            b.push_str("</pre></details>")
+        }
+        b.push_str("</li>")
+    }
+    b.push_str("</ul>")
+    if admin { one_click(mut b, "/onboarding/agents/token", "", "", "btn", "Mint a token for another agent") }
+}
+
+priv fn power_step(mut b: std.bytes.Bytes, ob: OnboardingStateView, admin: bool) {
+    let tab = if ob.cloud_tab == "azure" || ob.cloud_tab == "aws" { ob.cloud_tab.clone() } else { "machines" }
+    b.push_str("<div class=\"kinds\"><div class=\"seg\" role=\"radiogroup\" aria-label=\"What to add\">")
+    for t in [("machines", "Linux or Mac"), ("azure", "Azure Spot"), ("aws", "AWS Spot")] {
+        b.push_str("<label><input type=\"radio\" name=\"kind-tab\" id=\"k-${t.0}\"${if t.0 == tab { " checked" } else { "" }}>${t.1}</label>")
+    }
+    b.push_str("</div><div class=\"k-machines\">")
+    machines_tab(mut b, ob, admin)
+    b.push_str("</div><div class=\"k-azure\">")
+    azure_tab(mut b, ob.azure, admin)
+    b.push_str("</div><div class=\"k-aws\">")
+    aws_tab(mut b, ob.aws, admin)
+    b.push_str("</div>")
+    b.push_str("<div class=\"offer capped\"><div><h3>Monthly cloud cap</h3><p class=\"dim\">Azure and AWS together. At the cap, jobs wait for your own machines.</p></div>")
+    if admin {
+        b.push_str("<form method=\"post\" action=\"/onboarding/cap\"><div class=\"seg\" role=\"group\" aria-label=\"Monthly cloud cap\">")
+        for usd in [5i64, 15, 50] {
+            b.push_str("<button name=\"cap_usd\" value=\"$usd\" aria-pressed=\"${usd == ob.cap_usd}\">$$$usd</button>")
+        }
+        b.push_str("</div></form>")
+    } else {
+        b.push_str("<b>$$${nat(ob.cap_usd)}</b>")
+    }
+    b.push_str("</div></div>")
+}
+
+priv fn machines_tab(mut b: std.bytes.Bytes, ob: OnboardingStateView, admin: bool) {
+    host_list(mut b, ob.hosts, "ssh", "From your SSH config", admin)
+    host_list(mut b, ob.hosts, "tailscale", "On your tailnet", admin)
+    if !admin { return }
+    b.push_str("<h3 class=\"gap-s\">Any other machine</h3>")
+    if ob.pairing_code.is_empty() || ob.portal_url.is_empty() {
+        b.push_str("<p class=\"dim\">Get one line to paste into its terminal. It dials out to this Ichor, so no port has to be open.</p>")
+        one_click(mut b, "/onboarding/machines/code", "", "", "btn", "Get a pairing command")
+    } else {
+        b.push_str("<p class=\"dim\">Paste this into its terminal. The code works once.</p>")
+        copy_box(mut b, "Pairing command", "curl -fsSL ${ob.portal_url}/pair.sh | sh -s -- --code ${ob.pairing_code}")
+    }
+}
+
+priv fn host_list(mut b: std.bytes.Bytes, hosts: Vec<DetectedSshHost>, via: str, title: str, admin: bool) {
+    let any = false
+    for i in 0..hosts.len() {
+        let h = hosts[i]
+        if h.via != via { continue }
+        if !any { b.push_str("<h3 class=\"gap-s\">$title</h3><ul class=\"rows\">") }
+        any = true
+        let login = if h.user.is_empty() { h.hostname.clone() } else { "${h.user}@${h.hostname}" }
+        b.push_str("<li><div><h3>")
+        escape_into(mut b, h.alias)
+        b.push_str("</h3><span class=\"dim sm\">")
+        escape_into(mut b, if h.os.is_empty() { login } else { "$login, ${os_name(h.os)}" })
+        b.push_str("</span></div>")
+        if h.added {
+            status(mut b, "ok", "Added")
+        } else if !h.online {
+            status(mut b, "off", "Offline")
+        } else if admin {
+            open_ask(mut b, "host-$i", "btn", "Add", "Add ${h.alias}", "Add ${h.alias}?", "Ichor signs in as $login over SSH, installs ichor-agent and starts it. The agent dials back here with a key of its own.", "/onboarding/machines/add")
+            hidden(mut b, "alias", h.alias)
+            hidden(mut b, "via", h.via)
+            close_ask(mut b, "host-$i", "<button class=\"btn main\">Install and add</button>")
+        }
+        b.push_str("</li>")
+    }
+    if any { b.push_str("</ul>") }
+}
+
+priv fn azure_tab(mut b: std.bytes.Bytes, a: AzureDeviceCodeView, admin: bool) {
+    if !a.message.is_empty() {
+        b.push_str("<div class=\"note\"><p>")
+        escape_into(mut b, a.message)
+        b.push_str("</p></div>")
+    }
+    if a.state == "connected" {
+        status(mut b, "ok", if a.subscription.is_empty() { "Connected" } else { "Connected to ${a.subscription}" })
+        azure_quota(mut b, a)
+        return
+    }
+    if !admin {
+        status(mut b, "off", "Not connected")
+        return
+    }
+    if a.state == "waiting" && a.verification_uri.starts_with("https://") {
+        b.push_str("<ol class=\"code2\"><li><p>Copy this code</p><code class=\"ucode\" tabindex=\"0\" aria-label=\"Azure sign-in code\">")
+        escape_into(mut b, a.user_code)
+        b.push_str("</code></li><li><p>Enter it at Microsoft and approve</p><a class=\"btn main\" target=\"_blank\" rel=\"noopener noreferrer\" href=\"")
+        escape_into(mut b, a.verification_uri)
+        b.push_str("\">Open Microsoft sign-in</a></li><li><p>Come back here</p>")
+        one_click(mut b, "/onboarding/azure/check", "", "", "btn", "I approved it")
+        b.push_str("</li></ol><p class=\"dim sm\">The code expires in ${count_text(nat(a.expires_min), "minute", "minutes")}. Ichor uses the sign-in once to create its own limited key, then forgets it.</p>")
+    } else {
+        b.push_str(match a.state {
+            "expired" => "<p>That code expired before it was approved. Get a new one.</p>"
+            "blocked" => "<p>Your organization does not allow sign-in codes. Use the Azure CLI below.</p>"
+            _ => "<p>Sign in with Microsoft once. Ichor creates the resource group, network and key for you, so there are no IDs to copy.</p>"
+        })
+        if a.state != "blocked" { one_click(mut b, "/onboarding/azure/start", "", "", "btn main", if a.state == "expired" { "Get a new code" } else { "Connect Azure" }) }
+    }
+    if a.cli_ready || !a.cli_command.is_empty() {
+        b.push_str("<details class=\"alt\"${if a.state == "blocked" { " open" } else { "" }}><summary>Use the Azure CLI instead</summary>")
+        if a.cli_ready {
+            b.push_str("<p class=\"dim\">You are already signed in with az on this machine.</p>")
+            one_click(mut b, "/onboarding/azure/cli", "", "", "btn", "Set up with az")
+        }
+        if !a.cli_command.is_empty() {
+            b.push_str("<p class=\"dim\">Run this where az is signed in, then add the values it prints in <a href=\"/settings#azure\">Settings</a>.</p>")
+            copy_box(mut b, "Azure CLI command", a.cli_command)
+        }
+        b.push_str("</details>")
+    }
+}
+
+/// New subscriptions often start with no Spot quota, and then nothing would ever launch.
+priv fn azure_quota(mut b: std.bytes.Bytes, a: AzureDeviceCodeView) {
+    if a.spot_vcpu_limit < 0 {
+        b.push_str("<p class=\"dim\">Spot quota has not been read yet.</p>")
+    } else if a.spot_vcpu_limit == 0 {
+        b.push_str("<div class=\"note hold\">${icon("err")}<p><b>Your Spot vCPU quota is 0, so Azure cannot start a machine yet.</b> Ask for at least 16 vCPUs. Azure often answers within minutes.</p><a class=\"btn s\" target=\"_blank\" rel=\"noopener noreferrer\" href=\"")
+        escape_into(mut b, a.quota_url)
+        b.push_str("\">Request quota</a></div>")
+    } else {
+        b.push_str("<p class=\"dim\">${grouped(nat(a.spot_vcpu_used))} of ${grouped(nat(a.spot_vcpu_limit))} Spot vCPUs in use.</p>")
+    }
+}
+
+priv fn aws_tab(mut b: std.bytes.Bytes, a: AwsQuickCreateView, admin: bool) {
+    if !a.message.is_empty() {
+        b.push_str("<div class=\"note\"><p>")
+        escape_into(mut b, a.message)
+        b.push_str("</p></div>")
+    }
+    if a.connected {
+        status(mut b, "ok", if a.account.is_empty() { "Connected" } else { "Connected to ${a.account}" })
+        b.push_str("<p class=\"dim\">New machines start in ")
+        escape_into(mut b, a.aws_region)
+        b.push_str(".</p>")
+        return
+    }
+    if !admin {
+        status(mut b, "off", "Not connected")
+        return
+    }
+    if !a.profiles.is_empty() {
+        b.push_str("<h3 class=\"gap-s\">Profiles on this machine</h3><ul class=\"rows\">")
+        for i in 0..a.profiles.len() {
+            let p = a.profiles[i]
+            b.push_str("<li><div><h3 class=\"mono\">")
+            escape_into(mut b, p)
+            b.push_str("</h3></div>")
+            open_ask(mut b, "aws-$i", "btn", "Use", "Use profile $p", "Set up AWS with $p?", "Ichor uses this profile once, in ${a.aws_region}, to create a network and a key that can only manage its own machines.", "/onboarding/aws/profile")
+            hidden(mut b, "profile", p)
+            close_ask(mut b, "aws-$i", "<button class=\"btn main\">Set up AWS</button>")
+            b.push_str("</li>")
+        }
+        b.push_str("</ul>")
+    }
+    b.push_str("<h3 class=\"gap-s\">${if a.profiles.is_empty() { "Set up in your browser" } else { "Or set up in your browser" }}</h3><ol class=\"code2 pair\"><li><p>Create the stack. AWS opens with everything filled in.</p>")
+    if a.quick_create_url.starts_with("https://") {
+        b.push_str("<a class=\"btn main\" target=\"_blank\" rel=\"noopener noreferrer\" href=\"")
+        escape_into(mut b, a.quick_create_url)
+        b.push_str("\">Open AWS</a>")
+    } else {
+        b.push_str("<span class=\"dim\">The link is not ready yet.</span>")
+    }
+    b.push_str("</li><li><form method=\"post\" action=\"/onboarding/aws/outputs\"><label class=\"f\"><span>Paste the JSON from its Outputs tab</span><textarea class=\"mono\" name=\"outputs_json\" rows=\"4\" required autocomplete=\"off\" spellcheck=\"false\" placeholder=\"{ &quot;SubnetId&quot;: &quot;subnet-...&quot; }\"></textarea></label><button class=\"btn\">Connect AWS</button></form></li></ol>")
+}

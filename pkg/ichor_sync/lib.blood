@@ -1,0 +1,102 @@
+namespace ichor_sync
+
+priv fn invalid(detail: str) -> forge.Error {
+    .Invalid { detail: detail.clone() }
+}
+
+priv fn db_open(file: str, schema: str) -> bsqlite.Database needs { std.sys.Fs } fails { forge.Error } {
+    let db = bsqlite.Database.open_rw(file) catch { e => fail forge.Error.Db { detail: "open: $e" } }
+    errdefer db.close()
+    script(mut db, "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;")?
+    script(mut db, schema)?
+    db
+}
+
+priv fn script(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { forge.Error } {
+    let _ = db.exec(sql) catch { e => fail forge.Error.Db { detail: "exec: $e" } }
+}
+
+priv fn write(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { forge.Error } {
+    db.exec_params(sql, params) catch { e => fail forge.Error.Db { detail: "write: $e" } }
+}
+
+priv fn query(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { forge.Error } {
+    db.query_params(sql, params) catch { e => fail forge.Error.Db { detail: "query: $e" } }
+}
+
+priv fn txt(v: str) -> bsqlite.OwnedVal { .Text(std.bytes.of_str(v)) }
+priv fn num(v: i64) -> bsqlite.OwnedVal { .Int(v) }
+
+priv fn field(rows: bsqlite.RowSet, col: u64, row: u64 = 0) -> str {
+    let .Some(.Text(bytes)) = rows.cell(row, col) else { return "" }
+    std.text.from_utf8(bytes) ?? ""
+}
+
+priv fn number(rows: bsqlite.RowSet, col: u64, row: u64 = 0) -> i64 {
+    let .Some(.Int(n)) = rows.cell(row, col) else { return 0 }
+    n
+}
+
+priv fn random_id() -> str needs { netffi.RawNet } fails { forge.Error } {
+    netffi.random_hex(16) catch { _ => fail forge.Error.Io { detail: "cannot generate id" } }
+}
+
+priv fn file_hash(file: str) -> str needs { netffi.RawNet } fails { forge.Error } {
+    netffi.sha256_file(file) catch { _ => fail forge.Error.Io { detail: "cannot hash object" } }
+}
+
+priv fn run_git(dir: str, args: [str], input: str = "") -> netffi.ExecResult needs { netffi.RawNet } fails { forge.Error } {
+    let argv: Vec<str> = ["git", "--no-replace-objects", "-c", "core.hooksPath=/dev/null"]
+    for arg in args { argv.push(arg.clone()) }
+    netffi.exec_pipe(argv, ["GIT_CONFIG_NOSYSTEM=1", "HOME=/nonexistent", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"], dir, std.bytes.of_str(input)) catch {
+        _ => fail forge.Error.Git { detail: "cannot run git" }
+    }
+}
+
+priv fn git(dir: str, args: [str], input: str = "") -> str needs { netffi.RawNet } fails { forge.Error } {
+    let r = run_git(dir, args, input)?
+    if r.exit_code != 0 { fail forge.Error.Git { detail: "git ${args[0]} failed" } }
+    std.text.from_utf8(r.stdout) catch { _ => fail forge.Error.Git { detail: "invalid git output" } }
+}
+
+priv fn valid_git_oid(oid: str) -> bool {
+    if oid.len() != 40 && oid.len() != 64 { return false }
+    for i in 0..oid.len() {
+        let b = oid.byte(i)
+        if !(b >= 'a' && b <= 'f') && !(b >= '0' && b <= '9') { return false }
+    }
+    true
+}
+
+priv fn exported_name(name: str) -> bool {
+    let suffix = name.strip_prefix("refs/heads/") ?? name.strip_prefix("refs/tags/") ?? return false
+    for part in suffix.split("/") {
+        if part.is_empty() || part == "ichor" || part == "parked" || part == "merge-queue" ||
+            part == "merge_queue" || part == "gh-readonly-queue" || part == "queue" { return false }
+    }
+    true
+}
+
+priv fn checked_tip(repo: str, name: str) -> str needs { netffi.RawNet } fails { forge.Error } {
+    if !exported_name(name) { fail invalid("ref is not exportable") }
+    let _ = git(repo, ["check-ref-format", name.clone()])?
+    git(repo, ["show-ref", "--verify", "--hash", name.clone()])?.trim()
+}
+
+priv fn advertised_refs(output: str) -> Map<str, str> fails { forge.Error } {
+    let refs: Map<str, str> = Map.new()
+    for line in output.lines() {
+        let pair = line.split(" ")
+        if pair.len() != 2 || !valid_git_oid(pair[0]) { fail invalid("invalid bundle ref") }
+        if pair[1] == "HEAD" { continue }
+        if !exported_name(pair[1]) || refs.contains(pair[1]) { fail invalid("unexpected bundle ref") }
+        refs.insert(pair[1].clone(), pair[0].clone())
+    }
+    refs
+}
+
+priv fn is_ancestor(repo: str, before: str, after: str) -> bool needs { netffi.RawNet } fails { forge.Error } {
+    let r = run_git(repo, ["merge-base", "--is-ancestor", before.clone(), after.clone()])?
+    if r.exit_code != 0 && r.exit_code != 1 { fail invalid("cannot verify ancestry") }
+    r.exit_code == 0
+}

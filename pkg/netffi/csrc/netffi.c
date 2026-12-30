@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
 #include <stdint.h>
@@ -74,6 +75,67 @@ static char *dup_cstr(const uint8_t *p, size_t n) {
     if (n > 0 && p) memcpy(s, p, n);
     s[n] = '\0';
     return s;
+}
+
+static size_t discard_response(char *data, size_t size, size_t count, void *ctx) {
+    (void)data;
+    (void)ctx;
+    return size * count;
+}
+
+static CURLcode stream_file(CURL *curl, int upload, const uint8_t *file, size_t len, uint64_t *bytes) {
+    if (!file || !len || memchr(file, 0, len)) return CURLE_BAD_FUNCTION_ARGUMENT;
+    char *path = dup_cstr(file, len);
+    if (!path) return CURLE_OUT_OF_MEMORY;
+    FILE *fp = NULL;
+    char *tmp = NULL;
+    CURLcode rc = CURLE_WRITE_ERROR;
+    if (upload) {
+        rc = CURLE_READ_ERROR;
+        fp = fopen(path, "rb");
+        struct stat st;
+        if (!fp || fstat(fileno(fp), &st) || !S_ISREG(st.st_mode)) goto cleanup;
+        curl_easy_setopt(curl, CURLOPT_UPLOAD, 1L);
+        curl_easy_setopt(curl, CURLOPT_READDATA, fp);
+        curl_easy_setopt(curl, CURLOPT_INFILESIZE_LARGE, (curl_off_t)st.st_size);
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, discard_response);
+    } else {
+        tmp = malloc(len + sizeof(".part.XXXXXX"));
+        if (!tmp) goto cleanup;
+        memcpy(tmp, path, len);
+        memcpy(tmp + len, ".part.XXXXXX", sizeof(".part.XXXXXX"));
+        int fd = mkstemp(tmp);
+        if (fd < 0) {
+            free(tmp);
+            tmp = NULL;
+            goto cleanup;
+        }
+        fp = fdopen(fd, "wb");
+        if (!fp) { close(fd); goto cleanup; }
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, NULL);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, fp);
+    }
+    curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, NULL);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
+    rc = curl_easy_perform(curl);
+    if (rc == CURLE_OK) {
+        curl_off_t count = 0;
+        long status = 0;
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+        curl_easy_getinfo(curl, upload ? CURLINFO_SIZE_UPLOAD_T : CURLINFO_SIZE_DOWNLOAD_T, &count);
+        if (bytes) *bytes = (uint64_t)count;
+        if (!upload) {
+            int failed = fclose(fp);
+            fp = NULL;
+            if (failed || (status >= 200 && status < 300 && rename(tmp, path))) rc = CURLE_WRITE_ERROR;
+        }
+    }
+cleanup:
+    if (fp) fclose(fp);
+    if (tmp) unlink(tmp);
+    free(tmp);
+    free(path);
+    return rc;
 }
 
 int32_t ichor_http_request(
@@ -146,7 +208,8 @@ int32_t ichor_http_request(
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdr_list);
     }
 
-    if (body_n > 0 && body_p) {
+    int file_mode = out_body_cap == 0 && (!strcmp(method, "FILE-PUT") || !strcmp(method, "FILE-GET"));
+    if (!file_mode && body_n > 0 && body_p) {
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, (const char *)body_p);
         curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body_n);
     } else if (strcmp(method, "POST") == 0 || strcmp(method, "PUT") == 0 || strcmp(method, "PATCH") == 0) {
@@ -154,12 +217,13 @@ int32_t ichor_http_request(
         curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, 0L);
     }
 
-    CURLcode res = curl_easy_perform(curl);
+    CURLcode res = file_mode ? stream_file(curl, !strcmp(method, "FILE-PUT"), body_p, body_n, out_body_len)
+                             : curl_easy_perform(curl);
     long status_code = 0;
     if (res == CURLE_OK) {
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status_code);
         if (out_status) *out_status = (uint32_t)status_code;
-        if (out_body_len) *out_body_len = (uint64_t)resp_body.len;
+        if (!file_mode && out_body_len) *out_body_len = (uint64_t)resp_body.len;
         if (out_hdr_len) *out_hdr_len = (uint64_t)resp_hdrs.len;
         if (out_body_p && out_body_cap > 0 && resp_body.len > 0) {
             size_t copy_n = resp_body.len < out_body_cap ? resp_body.len : out_body_cap;

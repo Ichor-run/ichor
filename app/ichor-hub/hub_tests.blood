@@ -1,0 +1,288 @@
+namespace ichor_hub
+
+priv fn paired(owner: str) -> Credentials needs { http.App } fails { std.Malformed, std.json.Bad } {
+    let res = http.call_req(http.TestReq.post("/v1/hub/nodes/register").json(Registration { owner: owner.clone() }))
+    assert res.status == 200
+    res.json<Credentials>()?
+}
+
+priv fn lease_for(node: Credentials, name: str, visibility: str) -> sync_protocol.SyncLease needs { http.App } fails { std.Malformed, std.json.Bad } {
+    let res = http.call_req(http.TestReq.post("/v1/sync/lease").bearer(node.node_token).json(LeaseRequest {
+        repo_id: "id-$name", name: name.clone(), visibility: visibility.clone(),
+    }))
+    assert res.status == 200
+    res.json<sync_protocol.SyncLease>()?
+}
+
+test "empty catalog, brand fallback, binary downloads and install" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = configure(d.path())?
+        cfg.brand = d.path()
+        cfg.downloads = d.path()
+        cfg.public_url = "https://example.org"
+        provide { HubApp(cfg.clone()) } {
+            assert http.call_req(http.TestReq.get("/healthz")).body_text()? == r#"{"ok":true,"service":"ichor-hub"}"#
+            assert http.call_req(http.TestReq.get("/")).body_text()?.contains("No public repos")
+            let icon = http.call_req(http.TestReq.get("/favicon.svg"))
+            assert icon.header("cache-control") == .Some("public, max-age=86400")
+            assert icon.body_text()?.contains("<svg")
+            assert http.call(.Get, "/og-image.jpg").status == 404
+            let raw: Vec<u8> = [255, 216, 0, 255, 217]
+            std.sys.Fs.write(d.join("og-image.jpg")?, raw)?
+            assert http.call_req(http.TestReq.get("/og-image.jpg")).body == raw
+            assert http.call(.Get, "/download/Ichor.dmg").status == 404
+            std.sys.Fs.write(d.join("Ichor.dmg")?, raw)?
+            assert http.call_req(http.TestReq.get("/download/Ichor.dmg")).body == raw
+            assert http.call_req(http.TestReq.get("/install")).body_text()?.contains("https://example.org")
+            assert http.call_req(http.TestReq.get("/robots.txt")).body_text()?.contains("Disallow: /v1/")
+        }
+    }
+}
+
+test "registration binds a hashed token to one owner and protects heartbeat, poll and leases" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = configure(d.path())?
+        provide { HubApp(cfg.clone()) } {
+            let node = paired("example")?
+            let db = bsqlite.Database.open_rw(cfg.db)?
+            defer db.close()
+            let row = db.query_params("SELECT token_hash FROM hub_nodes WHERE node_id=?", [txt(node.node_id)])?
+            assert field(row, 0) == netffi.sha256_hex(std.bytes.of_str(node.node_token))?
+            assert http.call(.Post, "/v1/hub/nodes/register", "", r#"{"owner":"example"}"#).status == 409
+            assert http.call(.Get, "/v1/hub/nodes/poll").status == 401
+            assert http.call(.Post, "/v1/hub/nodes/heartbeat").status == 401
+            let hb = http.TestReq.post("/v1/hub/nodes/heartbeat").bearer(node.node_token).body_json(r#"{"machine_class":"linux","uptime_started_at":100,"share_presence":true}"#)
+            assert http.call_req(hb).status == 200
+            let seen = db.query_params("SELECT last_seen_at,uptime_started_at,machine_class,share_presence FROM hub_nodes", [])?
+            assert number(seen, 0) > 0 && number(seen, 1) == 100 && field(seen, 2) == "linux" && number(seen, 3) == 1
+            let first = lease_for(node, "private", "private")?
+            assert first.epoch == 1
+            let renewed = lease_for(node, "private", "private")?
+            assert renewed.epoch == first.epoch && renewed.expires_at >= first.expires_at
+            let _ = db.exec("UPDATE hub_repos SET lease_until=1")?
+            assert lease_for(node, "private", "private")?.epoch == 2
+            let other = paired("other")?
+            assert http.call_req(http.TestReq.post("/v1/sync/lease").bearer(other.node_token).body_json(r#"{"repo_id":"id-private"}"#)).status == 403
+        }
+    }
+}
+
+test "registration rejects reserved hub owners" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = configure(d.path())?
+        provide { HubApp(cfg.clone()) } {
+            for owner in ["v1", "hub", "download", "install", "api", "healthz", "robots.txt", "favicon.svg",
+                          "og-image.jpg", "settings", "onboarding", "crs", "repos", "tokens", "ci", "Hub"] {
+                let req = http.TestReq.post("/v1/hub/nodes/register").json(Registration { owner: owner.clone() })
+                assert http.call_req(req).status == 400
+            }
+            let _ = paired("hub-team")?
+        }
+    }
+}
+
+test "leases require a safe repository id before registration or renewal" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = configure(d.path())?
+        provide { HubApp(cfg.clone()) } {
+            let node = paired("team")?
+            let req = http.TestReq.post("/v1/sync/lease").bearer(node.node_token)
+            for id in ["", "..", "a..b", "a/b", "a\\b", "a\x00b", "a\nb", "a\x1fb", "a\x7fb"] {
+                let input = LeaseRequest { repo_id: id.clone(), name: "open", visibility: "public" }
+                assert http.call_req(req.clone().json(input)).status == 400
+            }
+            let _ = lease_for(node, "open", "public")?
+            assert http.call_req(req.clone().body_json(r#"{"name":"open"}"#)).status == 400
+        }
+    }
+}
+
+test "staging validates ownership, sha256 and quotas and never exposes unpinned data" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = configure(d.path())?
+        provide { HubApp(cfg.clone()) } {
+            let node = paired("origin")?
+            let other = paired("another")?
+            let lease = lease_for(node, "assets", "public")?
+            let digest = netffi.sha256_hex(b"object")?
+            let url = "/v1/sync/objects/$digest?repo_id=${lease.repo_id}&kind=lfs"
+            assert http.call_req(http.TestReq.put(url).bearer(other.node_token).body_text("object")).status == 403
+            assert http.call_req(http.TestReq.put(url).bearer(node.node_token).body_text("wrong!")).status == 400
+            let db = bsqlite.Database.open_rw(cfg.db)?
+            defer db.close()
+            let _ = db.exec("UPDATE hub_account_quotas SET max_lfs_bytes=5")?
+            assert http.call_req(http.TestReq.put(url).bearer(node.node_token).body_text("object")).status == 413
+            let _ = db.exec("UPDATE hub_account_quotas SET max_lfs_bytes=6")?
+            for _ in 0..2 {
+                assert http.call_req(http.TestReq.put(url).bearer(node.node_token).body_text("object")).status == 201
+            }
+            let rows = db.query_params("SELECT state FROM hub_objects", [])?
+            assert rows.len() == 1 && field(rows, 0) == "staged"
+            assert http.call(.Get, url).status == 404
+            assert http.call_req(http.TestReq.get(url).bearer(node.node_token)).status == 404
+        }
+    }
+}
+
+priv fn publish_fixture(dir: str, node: Credentials, other: Credentials, visibility: str, name: str = "project") -> str
+    needs { http.App, std.sys.Fs, netffi.RawNet } fails { netffi.Error, std.Malformed, std.json.Bad, std.sys.IoError, forge.Error } {
+    let lease = lease_for(node, name, visibility)?
+    let bare = "$dir/src.git"
+    let chunks = "$dir/chunks"
+    let init = netffi.exec_pipe(["git", "init", "--bare", "-b", "main", bare.clone()], [], "", b"")?
+    assert init.exit_code == 0
+    let object = netffi.exec_pipe(["git", "hash-object", "-w", "--stdin"], [], bare, b"# Offline\n")?
+    let oid = std.text.from_utf8(object.stdout)?.trim()
+    let tree = netffi.exec_pipe(["git", "mktree"], [], bare, std.bytes.of_str("100644 blob $oid\tREADME.md\n"))?
+    let root = std.text.from_utf8(tree.stdout)?.trim()
+    let who = "fixture <test@example.invalid> 1700000000 +0000"
+    let commit = netffi.exec_pipe(["git", "hash-object", "-w", "-t", "commit", "--stdin"], [], bare,
+        std.bytes.of_str("tree $root\nauthor $who\ncommitter $who\n\nfirst\n"))?
+    let head = std.text.from_utf8(commit.stdout)?.trim()
+    let branch = "refs/heads/main"
+    assert netffi.exec_pipe(["git", "update-ref", branch.clone(), head.clone()], [], bare, b"")?.exit_code == 0
+    let bundle = ichor_sync.export_snapshot_bundle(bare, [branch.clone()], [], chunks, 128)?
+    let projection = ichor_sync.generate_browser_projection(bare, "main")?
+    for chunk in bundle.chunks {
+        let bytes = std.sys.Fs.read("$chunks/${chunk.sha256}")?
+        let url = "/v1/sync/objects/${chunk.sha256}?repo_id=${lease.repo_id}"
+        assert http.call_req(http.TestReq.put(url).bearer(node.node_token).body_bytes(bytes)).status == 201
+    }
+    let object_url = "/v1/sync/objects/${bundle.chunks[0].sha256}"
+    let proposal = sync_protocol.PublishProposal { lease: lease.clone(), manifest: sync_protocol.SnapshotManifest {
+        repo_id: lease.repo_id.clone(), home_node_id: node.node_id.clone(), epoch: lease.epoch, seq: 1,
+        owner: "team", name: name.clone(), visibility: visibility.clone(), refs: [sync_protocol.RefEntry { name: branch, oid: head }],
+        bundles: [bundle], projection, published_at: 1700000000,
+    }}
+    let submit = http.TestReq.post("/v1/sync/commit").bearer(node.node_token).json(proposal)
+    assert http.call_req(http.TestReq.post("/v1/sync/commit").bearer(other.node_token).json(proposal)).status == 403
+    assert http.call_req(submit).json<sync_protocol.PublishReceipt>()?.ok
+    assert http.call_req(submit).status == 409
+    std.sys.Fs.remove_tree(bare)?
+    object_url
+}
+
+test "a 5 MB fork upload only consumes the uploading account quota" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = configure(d.path())?
+        provide { HubApp(cfg.clone()) } {
+            let team = paired("team")?
+            let other = paired("other")?
+            let _ = publish_fixture(d.path(), team, other, "public", "open")?
+            let db = bsqlite.Database.open_rw(cfg.db)?
+            defer db.close()
+            let before = number(db.query_params("SELECT SUM(size_bytes) FROM hub_objects", [])?, 0)
+            assert before > 0
+            let _ = db.exec("UPDATE hub_account_quotas SET max_repo_bytes=5242880 WHERE owner='team'")?
+            assert http.call_req(http.TestReq.post("/hub/team/open/fork").bearer(other.node_token)).status == 202
+            let forked = http.call_req(http.TestReq.get("/v1/sync/repos/other/open/manifest")).json<ManifestResponse>()?
+            let req = http.TestReq.post("/v1/sync/lease").bearer(other.node_token).json(LeaseRequest { repo_id: forked.manifest.repo_id.clone() })
+            let lease = http.call_req(req).json<sync_protocol.SyncLease>()?
+            let bytes: Vec<u8> = Vec.filled(5 * 1024 * 1024, 97u8)
+            let digest = netffi.sha256_hex(bytes)?
+            let url = "/v1/sync/objects/$digest?kind=lfs&repo_id=${lease.repo_id}"
+            let upload = http.TestReq.put(url).bearer(other.node_token).body_bytes(bytes)
+            assert http.call_req(upload, http.Config { max_body: 104_857_600 }).status == 201
+            let usage = db.query_params("SELECT uploader_owner,SUM(size_bytes) FROM hub_objects GROUP BY uploader_owner ORDER BY uploader_owner", [])?
+            assert usage.len() == 2
+            assert field(usage, 0, 0) == "other" && number(usage, 1, 0) == 5242880
+            assert field(usage, 0, 1) == "team" && number(usage, 1, 1) == before
+            let next = netffi.sha256_hex(b"next")?
+            let put = http.TestReq.put("/v1/sync/objects/$next?repo_id=id-open").bearer(team.node_token).body_text("next")
+            assert http.call_req(put).status == 201
+        }
+    }
+}
+
+test "published private snapshots require owner access and reject every Git transport" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = configure(d.path())?
+        provide { HubApp(cfg.clone()) } {
+            let node = paired("team")?
+            let other = paired("another")?
+            let object_url = publish_fixture(d.path(), node, other, "private")?
+            for route in ["/team/project", "/team/project?ref=main&path=README.md", object_url, "/v1/sync/repos/team/project/manifest"] {
+                assert http.call(.Get, route).status == 404
+                assert http.call_req(http.TestReq.get(route).bearer(other.node_token)).status == 404
+                let ok = http.call_req(http.TestReq.get(route).bearer(node.node_token))
+                assert ok.status == 200 && ok.header("cache-control") == .Some("private, no-store")
+            }
+            assert http.call_req(http.TestReq.get("/")).body_text()?.contains("No public repos")
+            for repo in ["project", "missing"] {
+                let base = "/team/$repo.git"
+                let refs = http.TestReq.get("$base/info/refs?service=git-upload-pack")
+                let upload = http.TestReq.post("$base/git-upload-pack")
+                for req in [refs, upload] {
+                    assert http.call_req(req).status == 404
+                    assert http.call_req(req.clone().bearer(other.node_token)).status == 404
+                    assert http.call_req(req.clone().bearer(node.node_token)).status == 404
+                }
+                for req in [http.TestReq.get("$base/info/refs?service=git-receive-pack"), http.TestReq.post("$base/git-receive-pack")] {
+                    let denied = http.call_req(req)
+                    assert denied.status == 403 && denied.body_text()? == PUSH_DENIED
+                }
+            }
+        }
+    }
+}
+
+test "offline public snapshot serves pages, immutable bytes and Git, then forks once to the paired node" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = configure(d.path())?
+        provide { HubApp(cfg.clone()) } {
+            let node = paired("team")?
+            let target = paired("target")?
+            let url = publish_fixture(d.path(), node, target, "public")?
+            assert http.call_req(http.TestReq.get("/")).body_text()?.contains("href=\"/team/project\"")
+            let page = http.call_req(http.TestReq.get("/team/project?ref=main"))
+            assert page.header("cache-control") == .Some(PUBLIC_PAGE)
+            assert page.body_text()?.contains("README.md") && page.body_text()?.contains("Offline")
+            assert http.call(.Get, "/team/project?ref=other").status == 404
+            let obj = http.call_req(http.TestReq.get(url))
+            assert obj.header("cache-control") == .Some(PUBLIC_OBJECT)
+            let digest = netffi.sha256_hex(obj.body)?
+            assert url.ends_with(digest)
+            let snapshot = http.call_req(http.TestReq.get("/v1/sync/repos/team/project/manifest")).json<ManifestResponse>()?
+            let head = snapshot.journal_head
+            assert sync_protocol.verify_tree_head(cfg.key, snapshot.manifest.repo_id, head.seq, head.epoch, head.journal_root, head.tree_head_sig)
+            let refs = http.call_req(http.TestReq.get("/team/project.git/info/refs?service=git-upload-pack"))
+            assert refs.status == 200 && refs.body_text()?.contains(snapshot.manifest.projection.head_oid)
+            assert http.call(.Get, "/team/project.git/info/refs?service=git-receive-pack").status == 403
+            assert http.call(.Post, "/team/project.git/git-receive-pack").status == 403
+            let hub = ichor_sync.HubStore.open_and_migrate(cfg.db, cfg.key)?
+            defer hub.close()
+            let before = hub.stored_bytes()?
+            let request = http.TestReq.post("/hub/team/project/fork").bearer(target.node_token).body_json(r#"{"owner":"team","name":"project","repo":"team/project"}"#)
+            let queued = http.call_req(request)
+            assert queued.status == 202
+            let intent = queued.json<sync_protocol.ForkIntent>()?
+            assert intent.target_owner == "target" && intent.target_node_id == target.node_id
+            assert hub.stored_bytes()? == before
+            let poll = http.TestReq.get("/v1/hub/nodes/poll")
+            assert http.call_req(poll.clone().bearer(node.node_token)).body_text()? == "[]"
+            let events = http.call_req(poll.clone().bearer(target.node_token)).json<Vec<sync_protocol.OutboundEnvelope>>()?
+            assert events.len() == 1 && events[0].verb is .ForkRequested && events[0].id == intent.id
+            assert http.call_req(poll.clone().bearer(target.node_token)).body_text()? == "[]"
+            assert hub.pinned_path(events[0].repo_id, digest)? == hub.pinned_path(snapshot.manifest.repo_id, digest)?
+            assert http.call(.Get, "/target/project").status == 200
+            std.sys.Fs.write_atomic(hub.pinned_path(events[0].repo_id, digest)?, b"corrupt")?
+            assert http.call(.Get, url).status == 500
+        }
+    }
+}

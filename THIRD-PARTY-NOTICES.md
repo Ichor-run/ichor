@@ -38,3 +38,8 @@ See Blood's own `THIRD-PARTY-NOTICES.md` in [github.com/anomalyco/blood](https:/
 - `zlib` (zlib permissive license)
 - OpenSSL 3 on Linux (Apache License 2.0)
 - Apple `Security.framework` on macOS (system framework)
+
+## Embedded Fonts
+
+- `Instrument Serif` (SIL Open Font License 1.1, used in the `ichor.run` public landing page)
+- `IBM Plex Mono` / `IBM Plex Sans` (SIL Open Font License 1.1, if bundled in public pages)

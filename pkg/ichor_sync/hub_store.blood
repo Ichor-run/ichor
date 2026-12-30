@@ -1,0 +1,268 @@
+namespace ichor_sync
+
+pub struct HubStore {
+    priv db: bsqlite.Database
+    priv objects: str
+    priv signing_key: str
+}
+
+pub fn HubStore.open_and_migrate(file: str, signing_key: str) -> HubStore needs { std.sys.Fs } fails { forge.Error } {
+    if signing_key.is_empty() { fail invalid("missing tree signing key") }
+    let objects = "$file.objects"
+    std.sys.Fs.make_dir_all(objects) catch { _ => fail invalid("cannot initialize object directory") }
+    let absolute = std.sys.Fs.resolve(objects) ?? fail invalid("invalid object directory")
+    let db = db_open(file, """
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS hub_nodes (
+    node_id TEXT PRIMARY KEY, owner TEXT NOT NULL, display_name TEXT NOT NULL, machine_class TEXT NOT NULL,
+    token_hash TEXT NOT NULL, last_seen_at INTEGER NOT NULL DEFAULT 0, uptime_started_at INTEGER NOT NULL DEFAULT 0,
+    share_presence INTEGER NOT NULL DEFAULT 0, max_bw_kbps INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS hub_repos (
+    repo_id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+    visibility TEXT NOT NULL CHECK (visibility IN ('public','private')), home_node_id TEXT NOT NULL REFERENCES hub_nodes(node_id),
+    pool_id TEXT NOT NULL, fork_of_id TEXT, current_epoch INTEGER NOT NULL DEFAULT 1, lease_until INTEGER NOT NULL DEFAULT 0,
+    published_seq INTEGER NOT NULL DEFAULT 0, published_root TEXT NOT NULL DEFAULT '', manifest_json TEXT NOT NULL DEFAULT '',
+    projection_json TEXT NOT NULL DEFAULT '', git_bytes INTEGER NOT NULL DEFAULT 0, lfs_bytes INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0, UNIQUE(owner,name)
+);
+CREATE TABLE IF NOT EXISTS hub_objects (
+    digest TEXT NOT NULL, pool_id TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('git','lfs')),
+    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0), state TEXT NOT NULL CHECK (state IN ('staged','live','deleting')),
+    storage_gen TEXT NOT NULL, disk_path TEXT NOT NULL, created_at INTEGER NOT NULL,
+    uploader_owner TEXT NOT NULL DEFAULT '', PRIMARY KEY(pool_id,digest)
+);
+CREATE TABLE IF NOT EXISTS hub_object_pins (
+    repo_id TEXT NOT NULL REFERENCES hub_repos(repo_id), digest TEXT NOT NULL, PRIMARY KEY(repo_id,digest)
+);
+CREATE INDEX IF NOT EXISTS hub_pin_lookup ON hub_object_pins(digest);
+CREATE TABLE IF NOT EXISTS hub_journal (
+    repo_id TEXT NOT NULL REFERENCES hub_repos(repo_id), seq INTEGER NOT NULL, epoch INTEGER NOT NULL,
+    record_json TEXT NOT NULL, leaf_hash TEXT NOT NULL, journal_root TEXT NOT NULL, created_at INTEGER NOT NULL,
+    PRIMARY KEY(repo_id,seq)
+);
+CREATE TABLE IF NOT EXISTS hub_fork_intents (
+    id TEXT PRIMARY KEY, source_repo_id TEXT NOT NULL, source_owner TEXT NOT NULL, source_name TEXT NOT NULL,
+    target_owner TEXT NOT NULL, target_name TEXT NOT NULL, target_node_id TEXT NOT NULL, snapshot_seq INTEGER NOT NULL,
+    status TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS hub_outbound_queue (
+    id TEXT PRIMARY KEY, node_id TEXT NOT NULL, verb TEXT NOT NULL CHECK (verb IN
+      ('CHECKPOINT_CHANGED','FETCH_VIEW','FETCH_CHUNK','FORK_REQUESTED','COLLABORATION_EVENT')),
+    repo_id TEXT NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS hub_account_quotas (
+    owner TEXT PRIMARY KEY, max_file_bytes INTEGER NOT NULL DEFAULT 104857600, max_repo_bytes INTEGER NOT NULL DEFAULT 1000000000,
+    max_lfs_bytes INTEGER NOT NULL DEFAULT 2000000000, sync_per_minute INTEGER NOT NULL DEFAULT 60,
+    bucket INTEGER NOT NULL DEFAULT 0, sync_count INTEGER NOT NULL DEFAULT 0
+);
+""")?
+    errdefer db.close()
+    let info = query(mut db, "SELECT * FROM hub_objects LIMIT 0", [])?
+    let has_uploader = for column in info.columns {
+        if column.name == "uploader_owner" { break true }
+    } else { false }
+    if !has_uploader {
+        script(mut db, "ALTER TABLE hub_objects ADD COLUMN uploader_owner TEXT NOT NULL DEFAULT ''")?
+        let pools = query(mut db, "SELECT pool_id,MIN(owner) FROM hub_repos GROUP BY pool_id HAVING MIN(owner)=MAX(owner)", [])?
+        for i in 0..pools.len() {
+            let _ = write(mut db, "UPDATE hub_objects SET uploader_owner=? WHERE pool_id=?", [txt(field(pools, 1, i)), txt(field(pools, 0, i))])?
+        }
+    }
+    script(mut db, "CREATE INDEX IF NOT EXISTS hub_object_uploader ON hub_objects(uploader_owner); COMMIT;")?
+    HubStore { db, objects: absolute, signing_key: signing_key.clone() }
+}
+
+pub fn HubStore.close(move s: HubStore) needs { std.sys.Fs } { s.db.close() }
+
+pub fn HubStore.register_node(mut s: HubStore, node_id: str, owner: str, display_name: str, machine_class: str, token_hash: str) needs { std.sys.Fs } fails { forge.Error } {
+    if !forge.valid_slug(owner) || node_id.is_empty() || token_hash.is_empty() { fail invalid("invalid node") }
+    let _ = write(mut s.db, "INSERT INTO hub_nodes(node_id,owner,display_name,machine_class,token_hash) VALUES(?,?,?,?,?)",
+        [txt(node_id), txt(owner), txt(display_name), txt(machine_class), txt(token_hash)])?
+}
+
+priv fn insert_repo(mut s: HubStore, id: str, owner: str, name: str, visibility: str, node: str, pool: str, source: str) needs { std.sys.Fs } fails { forge.Error } {
+    if id.is_empty() || !forge.valid_slug(name) || !forge.valid_slug(owner) { fail invalid("invalid repository") }
+    let changed = write(mut s.db, """
+INSERT INTO hub_repos(repo_id,owner,name,visibility,home_node_id,pool_id,fork_of_id)
+SELECT ?,?,?,?,?,?,? FROM hub_nodes WHERE node_id=? AND owner=?
+""", [txt(id), txt(owner), txt(name), txt(visibility), txt(node), txt(pool), txt(source), txt(node), txt(owner)])?
+    if changed != 1 { fail invalid("node does not belong to owner") }
+    let _ = write(mut s.db, "INSERT OR IGNORE INTO hub_account_quotas(owner) VALUES(?)", [txt(owner)])?
+}
+
+pub fn HubStore.register_repository(mut s: HubStore, repo_id: str, owner: str, name: str, visibility: str, node_id: str) needs { std.sys.Fs } fails { forge.Error } {
+    script(mut s.db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try script(mut s.db, "ROLLBACK") }
+    insert_repo(mut s, repo_id, owner, name, visibility, node_id, repo_id, "")?
+    script(mut s.db, "COMMIT")?
+}
+
+pub fn HubStore.issue_lease(mut s: HubStore, repo_id: str, node_id: str, epoch: i64, expires_at: i64) -> sync_protocol.SyncLease needs { std.sys.Fs } fails { forge.Error } {
+    if expires_at <= 0 { fail invalid("invalid expiry") }
+    let changed = write(mut s.db, "UPDATE hub_repos SET lease_until=? WHERE repo_id=? AND home_node_id=? AND current_epoch=?",
+        [num(expires_at), txt(repo_id), txt(node_id), num(epoch)])?
+    if changed != 1 { fail invalid("invalid lease") }
+    sync_protocol.SyncLease { repo_id: repo_id.clone(), node_id: node_id.clone(), epoch, expires_at }
+}
+
+pub fn HubStore.rotate_epoch(mut s: HubStore, repo_id: str, epoch: i64, new_node_id: str) needs { std.sys.Fs } fails { forge.Error } {
+    let changed = write(mut s.db, """
+UPDATE hub_repos SET current_epoch=current_epoch+1,home_node_id=?,lease_until=0
+WHERE repo_id=? AND current_epoch=? AND owner IN (SELECT owner FROM hub_nodes WHERE node_id=?)
+""", [txt(new_node_id), txt(repo_id), num(epoch), txt(new_node_id)])?
+    if changed != 1 { fail invalid("rotation refused") }
+}
+
+priv fn pool_for(mut s: HubStore, id: str) -> str needs { std.sys.Fs } fails { forge.Error } {
+    let row = query(mut s.db, "SELECT pool_id FROM hub_repos WHERE repo_id=?", [txt(id)])?
+    if row.is_empty() { fail invalid("unknown repository") }
+    field(row, 0)
+}
+
+pub fn HubStore.stage_object(mut s: HubStore, repo_id: str, kind: str, digest: str, file: str, now_s: i64) needs { std.sys.Fs, netffi.RawNet } fails { forge.Error } {
+    if !forge.valid_oid(digest) || (kind != "git" && kind != "lfs") { fail invalid("invalid object") }
+    let pool = pool_for(mut s, repo_id)?
+    let gen = random_id()?
+    let dest = "${s.objects}/$gen"
+    let size = std.sys.Fs.copy_file(file, dest) ?? fail invalid("cannot stage object")
+    let keep = false
+    defer { if !keep { let _ = try std.sys.Fs.remove(dest) } }
+    if file_hash(dest)? != digest { fail invalid("digest mismatch") }
+    script(mut s.db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try script(mut s.db, "ROLLBACK") }
+    let row = query(mut s.db, "SELECT state,kind,size_bytes FROM hub_objects WHERE pool_id=? AND digest=?", [txt(pool), txt(digest)])?
+    if row.is_empty() {
+        let _ = write(mut s.db, """
+INSERT INTO hub_objects(digest,pool_id,kind,size_bytes,state,storage_gen,disk_path,created_at,uploader_owner)
+SELECT ?,pool_id,?,?,'staged',?,?,?,owner FROM hub_repos WHERE repo_id=?
+""", [txt(digest), txt(kind), num(size.to_i64()), txt(gen), txt(dest), num(now_s), txt(repo_id)])?
+    } else if field(row, 0) == "deleting" || field(row, 1) != kind || number(row, 2) != size.to_i64() {
+        fail invalid("unavailable object")
+    }
+    script(mut s.db, "COMMIT")?
+    keep = row.is_empty()
+}
+
+pub fn HubStore.mark_deleting(mut s: HubStore, repo_id: str, digest: str) -> bool needs { std.sys.Fs } fails { forge.Error } {
+    let pool = pool_for(mut s, repo_id)?
+    write(mut s.db, """
+UPDATE hub_objects SET state='deleting' WHERE pool_id=? AND digest=? AND state IN ('staged','live')
+AND NOT EXISTS (SELECT 1 FROM hub_object_pins p JOIN hub_repos r ON p.repo_id=r.repo_id WHERE r.pool_id=? AND p.digest=?)
+""", [txt(pool), txt(digest), txt(pool), txt(digest)])? == 1
+}
+
+pub fn HubStore.finish_delete(mut s: HubStore, repo_id: str, digest: str) needs { std.sys.Fs } fails { forge.Error } {
+    script(mut s.db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try script(mut s.db, "ROLLBACK") }
+    let pool = pool_for(mut s, repo_id)?
+    let row = query(mut s.db, "SELECT disk_path,storage_gen FROM hub_objects WHERE pool_id=? AND digest=? AND state='deleting'", [txt(pool), txt(digest)])?
+    if row.is_empty() { fail invalid("object not marked for deletion") }
+    let file = field(row, 0)
+    if std.sys.Fs.exists(file) ?? fail invalid("cannot stat object") {
+        std.sys.Fs.remove(file) catch { _ => fail invalid("cannot remove object") }
+    }
+    let _ = write(mut s.db, "DELETE FROM hub_objects WHERE pool_id=? AND digest=? AND storage_gen=? AND state='deleting'", [txt(pool), txt(digest), txt(field(row, 1))])?
+    script(mut s.db, "COMMIT")?
+}
+
+pub fn HubStore.pinned_path(mut s: HubStore, repo_id: str, digest: str) -> str needs { std.sys.Fs } fails { forge.Error } {
+    let row = query(mut s.db, """
+SELECT o.disk_path FROM hub_object_pins p JOIN hub_repos r ON r.repo_id=p.repo_id
+JOIN hub_objects o ON o.pool_id=r.pool_id AND o.digest=p.digest
+WHERE p.repo_id=? AND p.digest=? AND o.state='live'
+""", [txt(repo_id), txt(digest)])?
+    if row.is_empty() { fail invalid("missing pin") }
+    field(row, 0)
+}
+
+pub fn HubStore.stored_bytes(mut s: HubStore) -> i64 needs { std.sys.Fs } fails { forge.Error } {
+    number(query(mut s.db, "SELECT SUM(size_bytes) FROM hub_objects", [])?, 0)
+}
+
+pub fn HubStore.get_snapshot(mut s: HubStore, owner: str, name: str) -> Option<sync_protocol.SnapshotManifest> needs { std.sys.Fs } fails { forge.Error } {
+    let rows = query(mut s.db, "SELECT manifest_json FROM hub_repos WHERE owner=? AND name=? AND published_seq>0", [txt(owner), txt(name)])?
+    if rows.is_empty() { return .None }
+    .Some(std.json.decode<sync_protocol.SnapshotManifest>(field(rows, 0)) ?? fail invalid("invalid snapshot"))
+}
+
+pub fn HubStore.get_projection(mut s: HubStore, owner: str, name: str) -> Option<sync_protocol.BrowserProjection> needs { std.sys.Fs } fails { forge.Error } {
+    let rows = query(mut s.db, "SELECT projection_json FROM hub_repos WHERE owner=? AND name=? AND published_seq>0", [txt(owner), txt(name)])?
+    if rows.is_empty() { return .None }
+    .Some(std.json.decode<sync_protocol.BrowserProjection>(field(rows, 0)) ?? fail invalid("invalid projection"))
+}
+
+pub fn HubStore.outbound(mut s: HubStore, node_id: str) -> Vec<sync_protocol.OutboundEnvelope> needs { std.sys.Fs } fails { forge.Error } {
+    let rows = query(mut s.db, "SELECT id,verb,repo_id,payload_json,created_at FROM hub_outbound_queue WHERE node_id=? ORDER BY created_at,id", [txt(node_id)])?
+    let result: Vec<sync_protocol.OutboundEnvelope> = []
+    for i in 0..rows.len() {
+        let verb = std.json.decode<sync_protocol.OutboundVerb>(std.json.encode(field(rows, 1, i))) ?? fail invalid("invalid verb")
+        result.push(sync_protocol.OutboundEnvelope {
+            id: field(rows, 0, i), verb, repo_id: field(rows, 2, i), payload_json: field(rows, 3, i), created_at: number(rows, 4, i),
+        })
+    }
+    result
+}
+
+pub fn create_fork_intent(mut store: HubStore, source_owner: str, source_name: str, target_owner: str, target_name: str, target_node_id: str, now_s: i64) -> sync_protocol.ForkIntent needs { std.sys.Fs, netffi.RawNet } fails { forge.Error } {
+    script(mut store.db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try script(mut store.db, "ROLLBACK") }
+    let m = store.get_snapshot(source_owner, source_name)? ?? fail invalid("missing source snapshot")
+    if m.visibility != "public" { fail invalid("fork requires a public snapshot") }
+    let source = m.repo_id.clone()
+    let id = random_id()?
+    let intent = sync_protocol.ForkIntent {
+        id: random_id()?, source_repo_id: source.clone(), source_owner: source_owner.clone(), source_name: source_name.clone(),
+        target_owner: target_owner.clone(), target_name: target_name.clone(), target_node_id: target_node_id.clone(),
+        snapshot_seq: m.seq, status: "pending", created_at: now_s,
+    }
+    let row = query(mut store.db, "SELECT pool_id,git_bytes,lfs_bytes FROM hub_repos WHERE repo_id=?", [txt(source)])?
+    let pool = field(row, 0)
+    insert_repo(mut store, id, target_owner, target_name, m.visibility, target_node_id, pool, source)?
+    m.repo_id = id.clone()
+    m.owner = target_owner.clone()
+    m.name = target_name.clone()
+    m.home_node_id = target_node_id.clone()
+    m.seq = 1
+    m.epoch = 1
+    m.journal_root = ""
+    m.base_root = ""
+    m.published_at = now_s
+    let objects = CheckedObjects { git_bytes: number(row, 1), lfs_bytes: number(row, 2) }
+    check_quota(mut store, m, objects, now_s)?
+    let pins = write(mut store.db, """
+INSERT INTO hub_object_pins(repo_id,digest)
+SELECT ?,p.digest FROM hub_object_pins p JOIN hub_objects o ON o.pool_id=? AND o.digest=p.digest
+WHERE p.repo_id=? AND o.state='live'
+""", [txt(id), txt(pool), txt(source)])?
+    let count = query(mut store.db, "SELECT COUNT(*) FROM hub_object_pins WHERE repo_id=?", [txt(source)])?
+    if pins == 0 || pins != number(count, 0) { fail invalid("incomplete source snapshot") }
+    let _ = append_head(mut store, move m, objects, now_s)?
+    let _ = write(mut store.db, "INSERT INTO hub_fork_intents VALUES(?,?,?,?,?,?,?,?,?,?)",
+        [txt(intent.id), txt(source), txt(source_owner), txt(source_name), txt(target_owner), txt(target_name),
+         txt(target_node_id), num(intent.snapshot_seq), txt(intent.status), num(now_s)])?
+    let _ = write(mut store.db, "INSERT INTO hub_outbound_queue VALUES(?,?,'FORK_REQUESTED',?,?,?)",
+        [txt(intent.id), txt(target_node_id), txt(id), txt(std.json.encode(intent)), num(now_s)])?
+    script(mut store.db, "COMMIT")?
+    intent
+}
+
+pub fn export_readonly_public_pack(mut store: HubStore, owner: str, name: str, out_bundle_path: str) needs { std.sys.Fs, netffi.RawNet } fails { forge.Error } {
+    let m = store.get_snapshot(owner, name)? ?? fail invalid("missing snapshot")
+    if m.visibility != "public" { fail invalid("private snapshot") }
+    let repo = scratch(store)?
+    defer { let _ = try std.sys.Fs.remove_tree(repo) }
+    let objects = CheckedObjects {}
+    reconstruct(mut store, m, repo, mut objects)?
+    for digest in objects.paths.keys_view() {
+        if store.pinned_path(m.repo_id, digest)? != (objects.paths.get(digest) ?? "") { fail invalid("snapshot changed") }
+    }
+    let file = "$repo/public.bundle"
+    let args: Vec<str> = ["bundle", "create", "-q", file.clone(), "HEAD"]
+    for ref in m.refs { if !ref.tombstone { args.push(ref.name.clone()) } }
+    let _ = git(repo, args)?
+    let tmp = "$out_bundle_path.${random_id()?}"
+    defer { let _ = try std.sys.Fs.remove(tmp) }
+    let _ = std.sys.Fs.copy_file(file, tmp) ?? fail invalid("cannot copy public bundle")
+    std.sys.Fs.rename(tmp, out_bundle_path) catch { _ => fail invalid("cannot publish public bundle") }
+}

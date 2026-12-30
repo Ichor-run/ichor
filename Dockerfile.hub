@@ -1,0 +1,33 @@
+FROM ubuntu:24.04 AS builder
+
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    ca-certificates curl clang-18 lld-18 pkg-config libcurl4-openssl-dev libssl-dev zlib1g-dev git \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG BLOOD_VERSION=0.0.19
+RUN curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o /tmp/install.sh \
+    && sh /tmp/install.sh --version "${BLOOD_VERSION}" \
+    && rm /tmp/install.sh
+ENV PATH="/root/.blood/bin:${PATH}" BLOOD_CC=/usr/bin/clang-18
+
+WORKDIR /src
+COPY workspace.blood package.lock ./
+COPY pkg/ pkg/
+COPY app/ app/
+RUN blood pkg fetch && mkdir -p /out \
+    && BLOOD_CPU=generic blood build ichor_hub.main --release -o /out/ichor-hub
+
+FROM ubuntu:24.04
+
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    ca-certificates curl git libcurl4t64 libssl3t64 zlib1g \
+    && rm -rf /var/lib/apt/lists/* && mkdir -p /data
+
+WORKDIR /app
+COPY --from=builder /out/ichor-hub /app/ichor-hub
+COPY docs/brand/favicon.svg docs/brand/og-image.jpg LICENSE THIRD-PARTY-NOTICES.md /app/
+ENV ICHOR_HUB_DATA_DIR=/data ICHOR_HUB_BRAND_DIR=/app PORT=8080
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${PORT}/healthz" || exit 1
+ENTRYPOINT ["/app/ichor-hub"]

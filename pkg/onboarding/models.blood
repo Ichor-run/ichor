@@ -1,0 +1,115 @@
+namespace onboarding
+
+@derive(std.Json)
+pub struct SshHostEntry {
+    pub alias: str
+    pub hostname: str = ""
+    pub user: str = ""
+    pub port: i64 = 22
+    pub identity_file: str = ""
+}
+
+@derive(std.Json)
+pub struct TailscalePeer {
+    pub hostname: str
+    pub dns_name: str = ""
+    pub ipv4: str = ""
+    pub os: str = ""
+    pub online: bool = false
+}
+
+@derive(std.Json)
+pub struct PairingScriptBundle {
+    pub code: str
+    pub code_sha256: str
+    pub script: str
+    pub portal_url: str
+}
+
+@derive(std.Json)
+pub struct AzureDeviceCode {
+    pub device_code: str
+    pub user_code: str
+    pub verification_uri: str
+    pub expires_in: i64 = 900
+    pub interval: i64 = 5
+    pub message: str = ""
+}
+
+@derive(std.Json)
+pub struct AzureTokenPoll {
+    pub state: str
+    pub access_token: str = ""
+    pub refresh_token: str = ""
+    pub expires_in: i64 = 0
+    pub error_code: str = ""
+    pub error_description: str = ""
+    pub fallback_hint: str = ""
+}
+
+@derive(std.Json)
+pub struct AzureSubscription {
+    pub subscription_id: str
+    pub display_name: str = ""
+    pub state: str = ""
+    pub tenant_id: str = ""
+}
+
+@derive(std.Json)
+pub struct AzureSpotQuota {
+    pub family_name: str
+    pub localized_name: str = ""
+    pub current_value: i64 = 0
+    pub limit: i64 = 0
+    pub has_quota: bool = false
+    pub warning: str = ""
+}
+
+@derive(std.Json)
+pub struct AzureProvisionResult {
+    pub ok: bool
+    pub subscription_id: str = ""
+    pub resource_group: str = ""
+    pub r#region: str = ""
+    pub cli_command: str = ""
+    pub deploy_url: str = ""
+    pub message: str = ""
+}
+
+@derive(std.Json)
+pub struct AwsProfileEntry {
+    pub name: str
+    pub r#region: str = ""
+    pub has_credentials: bool = false
+    pub is_default: bool = false
+}
+
+@derive(std.Json)
+pub struct AwsQuickCreateLink {
+    pub r#region: str
+    pub stack_name: str
+    pub template_url: str
+    pub url: str
+}
+
+@derive(std.Json)
+pub struct AwsOutputsParseResult {
+    pub ok: bool
+    pub access_key_id: str = ""
+    pub secret_access_key: str = ""
+    pub subnet_id: str = ""
+    pub security_group_id: str = ""
+    pub ami_id: str = ""
+    pub r#region: str = ""
+    pub role_arn: str = ""
+    pub error: str = ""
+}
+
+@derive(std.Json)
+pub struct DetectedAgentClient {
+    pub kind: str
+    pub display_name: str
+    pub detected: bool = false
+    pub config_path: str = ""
+    pub snippet: str = ""
+}

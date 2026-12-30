@@ -13,12 +13,30 @@ struct AgentConfig {
     runner_dir: str
     work_dir: str
     dispatch_token: str
+    host_opt_in_repo: str = ""
+}
+
+@derive(std.Json)
+priv struct PairedNode {
+    portal_url: str = ""
+    node_id: str
+    node_token: str = ""
+    token: str = ""
+}
+
+@derive(Copy)
+pub enum SandboxPolicy {
+    Strict
+    HostOptIn
 }
 
 @derive(std.Json)
 priv struct ForgeDispatch {
     runner_id: str
     clone_url: str
+    trusted_local: bool = false
+    fork_of_id: str = ""
+    external: bool = false
     commit_sha: str
     commands: Vec<str> = []
     script: str = ""
@@ -45,37 +63,91 @@ const AGENT_DISPATCH: u32 = 2
 const AGENT_STOP: u32 = 3
 const AGENT_STATUS: u32 = 4
 
-/// Local agent for self-hosted nodes.
-/// Serves `/dispatch`, `/stop`, `/status`, and `/healthz`, spawns ephemeral GitHub JIT runners
-/// in detached subprocesses tracked via PID files, and posts real slot counts to the portal every 15s.
+priv fn pair_agent(file: str, portal: str, code: str, name: str) -> bool needs { std.sys.Fs, netffi.Transport } {
+    let base = portal.strip_suffix("/") ?? portal.clone()
+    if (!base.starts_with("https://") && !base.starts_with("http://")) || code.is_empty() { return false }
+    let body = "{\"code\":${std.json.encode(code)},\"name\":${std.json.encode(name)},\"os\":\"${default_os_name()}\",\"arch\":\"${default_arch_name()}\"}"
+    let reply = netffi.Transport.request("POST", "$base/api/agent/pair", "Content-Type: application/json", body, 15_000) ?? return false
+    if reply.status < 200 || reply.status >= 300 { return false }
+    let node = std.json.decode<PairedNode>(reply.body) ?? return false
+    let token = if node.node_token.is_empty() { node.token.clone() } else { node.node_token.clone() }
+    if node.node_id.is_empty() || token.is_empty() || token.contains("\n") || token.contains("\r") || token.contains("\x00") { return false }
+    let paired = PairedNode { portal_url: base, node_id: node.node_id.clone(), node_token: token }
+    let out = std.sys.AtomicFile.create(file, 384) ?? return false
+    if (try out.write_all(std.bytes.of_str(std.json.encode(paired)))).is_err() {
+        out.abort()
+        return false
+    }
+    (try out.commit()).is_ok()
+}
+
+priv fn node_headers(cfg: AgentConfig) -> str {
+    if cfg.dispatch_token.is_empty() { "Content-Type: application/json" } else {
+        "Content-Type: application/json\nAuthorization: Bearer ${cfg.dispatch_token}"
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
+        let state_dir = env_or("ICHOR_AGENT_STATE_DIR", "${env_or("HOME", ".")}/.config/ichor")
+        let file = std.path.join(state_dir, "agent.json")
+        let name = env_or("ICHOR_NODE_NAME", "Local Runner Host")
+        let mode = std.sys.Env.arg(0) ?? ""
+        if mode == "pair" {
+            let flags = std.sys.Env.arg(1) == .Some("--portal") && std.sys.Env.arg(3) == .Some("--code")
+            let portal = std.sys.Env.arg(if flags { 2 } else { 1 }) ?? ""
+            let code = std.sys.Env.arg(if flags { 4 } else { 2 }) ?? ""
+            if (try std.sys.Fs.make_dir_all(state_dir)).is_err() || !pair_agent(file, portal, code, name) {
+                std.sys.Stdio.eprintln("ichor-agent: pairing failed. Usage: ichor-agent pair <portal-url> <code>")
+                return 1
+            }
+            std.sys.Stdio.eprintln("ichor-agent: paired successfully")
+            return 0
+        }
+        let paired = std.sys.Fs.exists(file) ?? return 1
+        let identity = if paired {
+            let saved = std.sys.Fs.read_text(file) ?? return 1
+            let node = std.json.decode<PairedNode>(saved) ?? return 1
+            if node.node_token.is_empty() || node.node_id.is_empty() || node.portal_url.is_empty() { return 1 }
+            node
+        } else {
+            PairedNode {
+                portal_url: env_or("ICHOR_PORTAL_URL", "http://127.0.0.1:8080"),
+                node_id: env_or("ICHOR_NODE_ID", "node-local-1"),
+                node_token: env_or("ICHOR_AGENT_TOKEN", ""),
+            }
+        }
+        let outbound = paired || env_or("ICHOR_AGENT_OUTBOUND_ONLY", "0") == "1"
+        if outbound && identity.node_token.is_empty() {
+            std.sys.Stdio.eprintln("ichor-agent: outbound mode requires pairing or a node token")
+            return 1
+        }
         let listen_port = (std.num.parse_u64(env_or("ICHOR_AGENT_PORT", "9410")) ?? 9410).to_u16()
         let cfg = AgentConfig {
-            portal_url: env_or("ICHOR_PORTAL_URL", "http://127.0.0.1:8080"),
-            node_id: env_or("ICHOR_NODE_ID", "node-local-1"),
-            node_name: env_or("ICHOR_NODE_NAME", "Local Runner Host"),
+            portal_url: identity.portal_url.clone(),
+            node_id: identity.node_id.clone(),
+            node_name: name,
             node_os: env_or("ICHOR_NODE_OS", default_os_name()),
             node_arch: env_or("ICHOR_NODE_ARCH", default_arch_name()),
-            endpoint: env_or("ICHOR_AGENT_ENDPOINT", "http://127.0.0.1:$listen_port"),
+            endpoint: if outbound { "" } else { env_or("ICHOR_AGENT_ENDPOINT", "http://127.0.0.1:$listen_port") },
             listen_port,
             max_slots: std.num.parse_u64(env_or("ICHOR_MAX_SLOTS", "2")) ?? 2,
             mem_total_gb: std.num.parse_u64(env_or("ICHOR_MEM_GB", "16")) ?? 16,
             runner_dir: env_or("ICHOR_RUNNER_DIR", "/opt/actions-runner"),
             work_dir: env_or("ICHOR_AGENT_STATE_DIR", "/tmp/ichor-agent-slots"),
-            dispatch_token: env_or("ICHOR_AGENT_TOKEN", ""),
+            dispatch_token: identity.node_token.clone(),
+            host_opt_in_repo: env_or("ICHOR_HOST_OPT_IN_REPO", ""),
         }
-        if std.sys.Env.arg(0) == .Some("--forge-worker") {
-            return run_forge_worker(cfg)
-        }
+        if mode == "--forge-worker" { return run_forge_worker(cfg) }
+        if mode == "--local-worker" { return run_local_worker(cfg) }
         let once = env_or("ICHOR_AGENT_ONCE", "0") == "1"
-        let _ = try std.sys.Fs.make_dir_all(cfg.work_dir)
-
-        std.sys.Stdio.eprintln("ichor-agent (${cfg.node_id} / ${cfg.node_os}-${cfg.node_arch}) listening on :${cfg.listen_port}, reporting to ${cfg.portal_url}")
-        send_heartbeat(cfg)
-
-        if once {
-            return 0
+        std.sys.Fs.make_dir_all(cfg.work_dir) ?? return 1
+        std.sys.Stdio.eprintln("ichor-agent: reporting to ${cfg.portal_url}")
+        heartbeat_tick(cfg)
+        if once { return 0 }
+        while outbound {
+            std.sys.Clock.sleep(std.time.seconds(15))
+            heartbeat_tick(cfg)
         }
 
         let hb_cfg = cfg.clone()
@@ -86,7 +158,7 @@ pub fn main() -> u8 {
         provide { AgentApp(cfg) } {
             let ok: bool = try {
                 http.serve_with(listen_port, opts) { _tick =>
-                    send_heartbeat(hb_cfg)
+                    heartbeat_tick(hb_cfg)
                     http.TickAction.Continue
                 }?
                 true
@@ -122,15 +194,15 @@ layer AgentApp(cfg: AgentConfig): http.App needs { std.sys.Fs, std.sys.Clock, st
                 .with_content_type("application/json")
         }
 
+        if (!local_endpoint(cfg.endpoint) && cfg.dispatch_token.is_empty()) ||
+            (!cfg.dispatch_token.is_empty() && !std.crypto.ct_eq(req.header("authorization") ?? "", "Bearer ${cfg.dispatch_token}")) {
+            return http.Response.error_json(403, "forbidden", "agent authorization required")
+        }
         let body_str = std.text.from_utf8_slice(req.body_bytes()) catch { _ => "" }
 
         if rid == AGENT_DISPATCH {
             let payload = std.json.Value.parse(body_str) ?? return http.Response.error_json(400, "bad_json", "invalid dispatch")
             if payload.get_view("kind") is .Some(kind) && kind.as_str() == .Some("forge") {
-                if (!local_endpoint(cfg.endpoint) && cfg.dispatch_token.is_empty()) ||
-                    (!cfg.dispatch_token.is_empty() && !std.crypto.ct_eq(req.header("authorization") ?? "", "Bearer ${cfg.dispatch_token}")) {
-                    return http.Response.error_json(403, "forbidden", "agent authorization required")
-                }
                 let job = std.json.decode<ForgeDispatch>(body_str) ?? return http.Response.error_json(400, "bad_json", "invalid Forge job")
                 if !valid_forge_job(job) { return http.Response.error_json(400, "bad_job", "invalid Forge job fields") }
                 if count_live_slots(cfg.work_dir) >= cfg.max_slots {
@@ -194,15 +266,19 @@ priv fn valid_forge_job(job: ForgeDispatch) -> bool {
 }
 
 priv fn spawn_forge_worker(cfg: AgentConfig, job: ForgeDispatch) -> bool needs { std.sys.Fs, std.sys.Process } {
-    let pid_file = std.path.join(cfg.work_dir, "${job.runner_id}.pid")
+    spawn_worker(cfg, job.runner_id, "--forge-worker", std.json.encode(job))
+}
+
+priv fn spawn_worker(cfg: AgentConfig, runner_id: str, mode: str, payload: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let pid_file = std.path.join(cfg.work_dir, "${runner_id}.pid")
     if std.sys.Fs.exists(pid_file) ?? true { return false }
     let exe = std.sys.Process.self_path() ?? return false
-    let launch = "exec 3<&0; nohup \"$$1\" --forge-worker <&3 3<&- >/dev/null & echo $$! > \"$$2\""
+    let launch = "exec 3<&0; nohup \"$$1\" \"$$3\" <&3 3<&- >/dev/null & echo $$! > \"$$2\""
     let child = std.sys.spawn_stdin(std.sys.Command {
-        program: "/bin/sh", args: ["-c", launch, "forge", exe, pid_file.clone()], cwd: ".",
+        program: "/bin/sh", args: ["-c", launch, "forge", exe, pid_file.clone(), mode.clone()], cwd: ".",
         stdout: .Null, stderr: .Inherit, timeout_ns: 5_000_000_000,
     }) ?? return false
-    if (try child.write_all(std.bytes.of_str(std.json.encode(job)))).is_err() {
+    if (try child.write_all(std.bytes.of_str(payload))).is_err() {
         child.abort()
         let _ = try std.sys.Fs.remove(pid_file)
         return false
@@ -279,12 +355,111 @@ priv fn prepare_env(cfg: AgentConfig, job: ForgeDispatch, dir: str, tree: str, m
     plan
 }
 
+priv fn sandbox_policy(job: ForgeDispatch, host_opt_in_repo: str, authenticated: bool) -> SandboxPolicy {
+    if authenticated && job.trusted_local && job.fork_of_id.is_empty() && !job.external &&
+        !host_opt_in_repo.is_empty() && job.clone_url == host_opt_in_repo {
+        return .HostOptIn
+    }
+    .Strict
+}
+
+priv fn job_env(dir: str, runner_id: str) -> Vec<str> {
+    ["PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "HOME=$dir/home", "TMPDIR=$dir/tmp", "ICHOR_RUNNER_ID=$runner_id"]
+}
+
+priv fn sandbox_command(policy: SandboxPolicy, dir: str, cwd: str, env: Vec<str>, script: str, jit: str = "")
+    -> Option<std.sys.Command> needs { std.sys.Fs } {
+    let cmd = std.sys.Command {
+        program: "/bin/sh", cwd: cwd.clone(), env: .Some(env.clone()), stdout: .Capture, stderr: .MergeStdout,
+        args: [], timeout_ns: 5_400_000_000_000,
+    }
+    if policy is .Strict {
+        match std.os.target() {
+            .MacOs => {
+                let profile = "$dir/job.sb"
+                let access = if jit.is_empty() { "" } else { "(allow network-outbound) (allow mach-lookup)" }
+                let rules = """
+(version 1)
+(deny default)
+(allow process-fork process-exec sysctl-read)
+(allow file-read* (literal "/") (literal "/private/var/select/sh")
+    (subpath "/System/Library") (subpath "/usr/bin") (subpath "/usr/lib") (subpath "/usr/share")
+    (subpath "/bin") (subpath "/sbin") (subpath "/usr/sbin") (subpath "/Library/Developer")
+    (subpath "/Applications/Xcode.app") (subpath "/private/etc/ssl") (literal "/dev/random") (literal "/dev/urandom"))
+(allow file-read* file-write* (subpath ${std.json.encode(dir)}) (literal "/dev/null"))
+$access
+"""
+                if (try std.sys.write_text(profile, rules)).is_err() { return .None }
+                cmd.program = "/usr/bin/sandbox-exec"
+                cmd.args = ["-f", profile, "/bin/sh"]
+            }
+            .Linux => {
+                let bwrap = if std.sys.Fs.exists("/usr/bin/bwrap") ?? false { "/usr/bin/bwrap" } else { "/bin/bwrap" }
+                if std.sys.Fs.exists(bwrap) ?? false {
+                    cmd.program = bwrap
+                    cmd.args = ["--die-with-parent", "--new-session", "--unshare-all", "--cap-drop", "ALL",
+                        "--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin", "--ro-bind-try", "/lib", "/lib",
+                        "--ro-bind-try", "/lib64", "/lib64", "--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache",
+                        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+                        "--bind", dir.clone(), dir.clone(), "--chdir", cwd.clone()]
+                    if !jit.is_empty() {
+                        cmd.args.append_cloned(["--share-net", "--ro-bind-try", "/etc/ssl", "/etc/ssl",
+                            "--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf", "--ro-bind-try", "/etc/hosts", "/etc/hosts"])
+                    }
+                    cmd.args.push("/bin/sh")
+                } else {
+                    if !(std.sys.Fs.exists("/usr/bin/unshare") ?? false) { return .None }
+                    let setup = r#"trap 'echo "unshare: failed to prepare strict job root" >&2' EXIT
+job=$1
+cwd=$2
+shift 2
+root=$job/rootfs
+mkdir "$root"
+mount -t tmpfs -o nosuid,nodev tmpfs "$root"
+for src in /usr /bin /lib /lib64; do
+    [ -d "$src" ] || continue
+    mkdir "$root$src"
+    mount --bind "$src" "$root$src"
+    mount -o remount,bind,ro,nosuid,nodev "$root$src"
+done
+mkdir -p "$root/dev" "$root/tmp" "$root/proc" "$root$job"
+for device in null zero random urandom; do
+    touch "$root/dev/$device"
+    mount --bind "/dev/$device" "$root/dev/$device"
+done
+mount -t proc -o nosuid,nodev,noexec proc "$root/proc"
+mount --bind "$job" "$root$job"
+exec chroot "$root" /usr/bin/setpriv --bounding-set=-all --no-new-privs /bin/sh -ec 'cd "$1"; shift; exec /bin/sh "$@"' job "$cwd" "$@""#
+                    cmd.program = "/usr/bin/unshare"
+                    cmd.args = ["--user", "--map-root-user", "--mount", "--pid", "--fork"]
+                    if jit.is_empty() { cmd.args.push("--net") }
+                    cmd.args.append_cloned(["/bin/sh", "-ec", setup, "isolate", dir.clone(), cwd.clone()])
+                }
+            }
+            _ => return .None
+        }
+    }
+    cmd.args.append_cloned(["-ec", script.clone()])
+    if !jit.is_empty() { cmd.args.append_cloned(["runner", jit.clone()]) }
+    .Some(cmd)
+}
+
+priv fn job_directory(root: str) -> Option<str> needs { std.sys.Fs, netffi.RawNet } {
+    let suffix = netffi.random_hex(12) ?? return .None
+    let parent = std.sys.Fs.resolve(root) ?? return .None
+    let dir = std.path.join(parent, "job-$suffix")
+    std.sys.Fs.create_dir_mode(dir, 448) ?? return .None
+    if (try std.sys.Fs.create_dir_mode("$dir/home", 448)).is_err() || (try std.sys.Fs.create_dir_mode("$dir/tmp", 448)).is_err() {
+        let _ = try std.sys.Fs.remove_tree(dir)
+        return .None
+    }
+    .Some(dir)
+}
+
 priv fn execute_forge_job(cfg: AgentConfig, job: ForgeDispatch) -> ForgeReport
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, netffi.RawNet } {
+    needs { std.sys.Fs, std.sys.Process, netffi.RawNet } {
     let result = ForgeReport { context: job.context.clone(), log: "Cannot create job directory" }
-    let suffix = netffi.random_hex(12) ?? return result
-    let dir = std.path.join(cfg.work_dir, "job-$suffix")
-    std.sys.Fs.create_dir_mode(dir, 448) ?? return result
+    let dir = job_directory(cfg.work_dir) ?? return result
     let mounted: Vec<str> = []
     defer {
         let clean = true
@@ -295,11 +470,12 @@ priv fn execute_forge_job(cfg: AgentConfig, job: ForgeDispatch) -> ForgeReport
         if clean { let _ = try std.sys.Fs.remove_tree(dir) }
     }
     let sandbox = !job.env_hash.is_empty() || !job.overlay_files.is_empty() || !job.deleted_paths.is_empty()
-    let tree = if sandbox { "$dir/tree" } else { dir.clone() }
-    if sandbox { std.sys.Fs.create_dir_mode(tree, 448) ?? return result }
+    let tree = "$dir/tree"
+    std.sys.Fs.create_dir_mode(tree, 448) ?? return result
     let script = if job.commands.is_empty() { job.script.clone() } else { std.text.join(job.commands, "\n") }
-    let env: Vec<str> = ["PATH=${env_or("PATH", "/usr/bin:/bin")}", "HOME=$dir", "ICHOR_RUNNER_ID=${job.runner_id}", "GIT_TERMINAL_PROMPT=0"]
+    let env = job_env(dir, job.runner_id)
     let fetch_env = env.clone()
+    fetch_env.append_cloned(["GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_ALLOW_PROTOCOL=http:https:file"])
     if job.clone_url.starts_with("${cfg.portal_url}/") {
         fetch_env.append_cloned(["GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.extraHeader",
             "GIT_CONFIG_VALUE_0=Authorization: Bearer ${job.auth_token}"])
@@ -319,20 +495,29 @@ priv fn execute_forge_job(cfg: AgentConfig, job: ForgeDispatch) -> ForgeReport
             return result
         } }
         cwd = plan.merged_dir.clone()
-        env.append_cloned(plan.env_vars)
-    } else { env.append_cloned(job.extra_env_vars) }
-    let run = std.sys.Command {
-        program: "/bin/sh", cwd, env: .Some(env), stdout: .Capture, stderr: .MergeStdout,
-        args: ["-ec", script], timeout_ns: 5_400_000_000_000,
     }
-    if !run_job_step(run, mut result) { return result }
+    for entry in job.extra_env_vars {
+        if entry.starts_with("ICHOR_JOB_") { env.push(entry.clone()) }
+    }
+    let local = job.clone_url.starts_with("/") || job.clone_url.starts_with("${cfg.portal_url}/")
+    let policy = sandbox_policy(job, cfg.host_opt_in_repo, local && !cfg.dispatch_token.is_empty())
+    let .Some(run) = sandbox_command(policy, dir, cwd, env, script) else {
+        result.log.push("Strict isolation unavailable. No job commands executed.")
+        return result
+    }
+    if !run_job_step(run, mut result) {
+        if policy is .Strict && (result.log.contains("bwrap:") || result.log.contains("unshare:") || result.log.contains("sandbox-exec:") || result.log.contains("Failed to run job process")) {
+            result.log.push(" Strict isolation failed. Host execution refused.")
+        }
+        return result
+    }
     result.exit_code = 0
     result.state = "success"
     result
 }
 
 priv fn run_forge_worker(cfg: AgentConfig) -> u8
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, netffi.RawNet, netffi.Transport } {
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, netffi.RawNet, netffi.Transport } {
     let raw = std.sys.Stdio.read_all_bytes(16_777_216) ?? return 1
     let job = std.json.decode<ForgeDispatch>(raw.to_str() ?? return 1) ?? return 1
     if !valid_forge_job(job) { return 1 }
@@ -341,7 +526,7 @@ priv fn run_forge_worker(cfg: AgentConfig) -> u8
     let sent = try netffi.Transport.request("POST", job.report_url, headers, std.json.encode(report), 30_000)
     let _ = try std.sys.Fs.remove(std.path.join(cfg.work_dir, "${job.runner_id}.pid"))
     let finished = "${cfg.portal_url}/api/runners/${job.runner_id}/finished"
-    let done = try netffi.Transport.request("POST", finished, "", "", 10_000)
+    let done = try netffi.Transport.request("POST", finished, node_headers(cfg), "", 10_000)
     if !(done is .Ok(reply) && reply.status >= 200 && reply.status < 300) {
         std.sys.Stdio.eprintln("ichor-agent: runner completion failed for ${job.runner_id}")
         return 1
@@ -351,51 +536,54 @@ priv fn run_forge_worker(cfg: AgentConfig) -> u8
     1
 }
 
-/// Spawns an ephemeral local runner in a background shell tracked by `$work_dir/$runner_id.pid`.
-priv fn spawn_local_runner(
-    cfg: AgentConfig,
-    req: providers.LocalDispatchRequest,
-) -> bool needs { std.sys.Fs, std.sys.Process } {
-    let safe_id = sanitize_id(req.runner_id)
-    if safe_id.is_empty() { return false }
-    let pid_file = std.path.join(cfg.work_dir, "$safe_id.pid")
-    let script_file = std.path.join(cfg.work_dir, "$safe_id.sh")
-    let log_file = std.path.join(cfg.work_dir, "$safe_id.log")
-
-    let script = """
-#!/usr/bin/env bash
-set -euo pipefail
-echo $$$$ > "$pid_file"
-cleanup() {
-  rm -f "$pid_file" "$script_file"
-  curl -fsS -X POST "${cfg.portal_url}/api/runners/${req.runner_id}/finished" >/dev/null 2>&1 || true
-}
-trap cleanup EXIT
-export ACTIONS_CACHE_URL="${req.cache_url}"
-export ACTIONS_RESULTS_URL="${req.cache_url}"
-export ACTIONS_CACHE_SERVICE_V2="true"
-export ICHOR_RUNNER_ID="${req.runner_id}"
-if [ -x "${cfg.runner_dir}/run.sh" ] && [ -n "${req.jit_config}" ]; then
-  cd "${cfg.runner_dir}"
-  ./run.sh --jitconfig "${req.jit_config}"
-else
-  # Dry-run fallback when runner binary or JIT token is omitted (local smoke testing)
-  sleep 2
-fi
-"""
-    if (try std.sys.Fs.write(script_file, std.bytes.of_str(script))) is .Err(_) {
+priv fn spawn_local_runner(cfg: AgentConfig, req: providers.LocalDispatchRequest) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if req.runner_id.is_empty() || sanitize_id(req.runner_id) != req.runner_id || req.jit_config.contains("\x00") || req.cache_url.contains("\x00") {
         return false
     }
-    let cmd = std.sys.Command {
-        program: "/bin/sh",
-        args: ["-c", "nohup /usr/bin/env bash '$script_file' >'$log_file' 2>&1 </dev/null &"],
-        cwd: cfg.work_dir.clone(),
-        stdout: .Null,
-        stderr: .Null,
-        timeout_ns: 5_000_000_000,
+    spawn_worker(cfg, req.runner_id, "--local-worker", std.json.encode(req))
+}
+
+priv fn execute_local_job(cfg: AgentConfig, req: providers.LocalDispatchRequest) -> bool needs { std.sys.Fs, std.sys.Process, netffi.RawNet } {
+    let dir = job_directory(cfg.work_dir) ?? return false
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let cwd = "$dir/runner"
+    std.sys.Fs.create_dir_mode(cwd, 448) ?? return false
+    let env = job_env(dir, req.runner_id)
+    let script = "sleep 2"
+    if !req.jit_config.is_empty() {
+        for name in ["bin", "externals", "run.sh", "run-helper.sh.template", "env.sh"] {
+            let src = std.path.join(cfg.runner_dir, name)
+            if std.sys.Fs.exists(src) ?? false {
+                let copy = netffi.exec_pipe(["/bin/cp", "-RP", src, cwd.clone()], [], "", []) ?? return false
+                if copy.exit_code != 0 { return false }
+            }
+        }
+        env.push("ICHOR_JOB_CACHE_URL=${req.cache_url}")
+        script = r#"export ACTIONS_CACHE_URL="$ICHOR_JOB_CACHE_URL" ACTIONS_RESULTS_URL="$ICHOR_JOB_CACHE_URL" ACTIONS_CACHE_SERVICE_V2=true
+exec ./run.sh --jitconfig "$1""#
     }
-    let res = try std.sys.Process.run_status(cmd)
-    res is .Ok(_)
+    let cmd = sandbox_command(.Strict, dir, cwd, env, script, req.jit_config) ?? return false
+    let out = std.sys.Process.run_status(cmd) ?? return false
+    !out.timed_out && out.status is .Code(0)
+}
+
+priv fn run_local_worker(cfg: AgentConfig) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, netffi.RawNet, netffi.Transport } {
+    let raw = std.sys.Stdio.read_all_bytes(16_777_216) ?? return 1
+    let req = std.json.decode<providers.LocalDispatchRequest>(raw.to_str() ?? return 1) ?? return 1
+    if req.runner_id.is_empty() || sanitize_id(req.runner_id) != req.runner_id { return 1 }
+    let ok = execute_local_job(cfg, req)
+    let _ = try std.sys.Fs.remove(std.path.join(cfg.work_dir, "${req.runner_id}.pid"))
+    let url = "${cfg.portal_url}/api/runners/${req.runner_id}/finished"
+    let done = try netffi.Transport.request("POST", url, node_headers(cfg), "", 10_000)
+    if !(done is .Ok(reply) && reply.status >= 200 && reply.status < 300) {
+        std.sys.Stdio.eprintln("ichor-agent: local runner completion failed")
+        return 1
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("ichor-agent: strict local runner failed. Host execution refused.")
+        return 1
+    }
+    0
 }
 
 /// Sends SIGTERM to the tracked runner PID and cleans up its slot file.
@@ -433,6 +621,30 @@ priv fn count_live_slots(work_dir: str) -> u64 needs { std.sys.Fs, std.sys.Proce
     live
 }
 
+priv fn heartbeat_tick(cfg: AgentConfig) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, netffi.Transport, std.sys.Stdio } {
+    send_heartbeat(cfg)
+    if cfg.dispatch_token.is_empty() || count_live_slots(cfg.work_dir) >= cfg.max_slots { return }
+    let reply = netffi.Transport.request("GET", "${cfg.portal_url}/api/agent/next-job", node_headers(cfg), "", 10_000) ?? return
+    if reply.status != 200 || reply.body.trim().is_empty() { return }
+    if !dispatch_claim(cfg, reply.body) {
+        std.sys.Stdio.eprintln("ichor-agent: rejected or failed to start claimed job")
+    }
+}
+
+priv fn dispatch_claim(cfg: AgentConfig, body: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let raw = if (try std.json.decode<core.AgentJobDispatch>(body)) is .Ok(row) {
+        if row.node_id != cfg.node_id || row.status != "claimed" { return false }
+        row.payload_json.clone()
+    } else { body.clone() }
+    let payload = std.json.Value.parse(raw) ?? return false
+    if payload.get_view("kind") is .Some(kind) && kind.as_str() == .Some("forge") {
+        let job = std.json.decode<ForgeDispatch>(raw) ?? return false
+        return valid_forge_job(job) && spawn_forge_worker(cfg, job)
+    }
+    let local = std.json.decode<providers.LocalDispatchRequest>(raw) ?? return false
+    spawn_local_runner(cfg, local)
+}
+
 priv fn send_heartbeat(cfg: AgentConfig) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, netffi.Transport } {
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
     let active = count_live_slots(cfg.work_dir)
@@ -453,7 +665,7 @@ priv fn send_heartbeat(cfg: AgentConfig) needs { std.sys.Fs, std.sys.Clock, std.
     }
     let payload = std.json.encode(hb)
     let url = "${cfg.portal_url}/api/agent/heartbeat"
-    let _ = try netffi.Transport.request("POST", url, "Content-Type: application/json", payload, 5_000)
+    let _ = try netffi.Transport.request("POST", url, node_headers(cfg), payload, 5_000)
 }
 
 priv fn sanitize_id(s: str) -> str {
@@ -512,8 +724,19 @@ printf 'tree %s\nauthor User <user@example.test> 1700000000 +0000\ncommitter Use
         let payload = "{\"runner_id\":\"runner\",\"clone_url\":${std.json.encode(tree)},\"commit_sha\":\"$tip\",\"report_url\":\"http://127.0.0.1/report\",\"auth_token\":\"fixture\",\"context\":\"unit\",\"script\":\"test -f obsolete && test -f file\"}"
         let legacy = std.json.decode<ForgeDispatch>(payload)?
         assert valid_forge_job(legacy) && execute_forge_job(cfg, legacy).state == "success"
-        let job = std.json.decode<ForgeDispatch>(payload.replace("}", ",\"env_hash\":\"env\",\"platform\":\"portable_copy\",\"extra_env_vars\":[\"MODE=check\"],\"overlay_files\":[[\"file\",\"dirty\"],[\"dir/a b\",\"added\"]],\"deleted_paths\":[\"obsolete\"]}"))?
-        job.script = r#"test "$MODE" = check && test "$(cat file)" = dirty && test "$(cat 'dir/a b')" = added && test ! -e obsolete && printf verified"#
+        let sentinel = d.join(".ssh/ichor_sandbox_probe")?
+        std.sys.Fs.make_dir_all(d.join(".ssh")?)?
+        std.sys.write_text(sentinel, "secret")?
+        assert std.sys.Fs.read_text(sentinel)? == "secret"
+        let probe = legacy.clone()
+        probe.script = "test -f file && ! /bin/cat '$sentinel' 2>/dev/null && ! /usr/bin/touch '$sentinel.write' 2>/dev/null && test -z \"$$ICHOR_AGENT_TOKEN$$AWS_SECRET_ACCESS_KEY$$GIT_CONFIG_VALUE_0\" && test -d \"$$HOME\" && touch \"$$TMPDIR/ok\" && printf isolated"
+        probe.extra_env_vars = ["AWS_SECRET_ACCESS_KEY=untrusted", "ICHOR_AGENT_TOKEN=untrusted", "HOME=/", "PATH=/nonexistent"]
+        let isolated = execute_forge_job(cfg, probe)
+        assert isolated.state == "success" && isolated.log.contains("isolated") && !isolated.log.contains("secret")
+        assert !std.sys.Fs.exists("$sentinel.write")?
+        std.sys.Fs.remove_tree(d.join(".ssh")?)?
+        let job = std.json.decode<ForgeDispatch>(payload.replace("}", ",\"env_hash\":\"env\",\"platform\":\"portable_copy\",\"extra_env_vars\":[\"ICHOR_JOB_MODE=check\"],\"overlay_files\":[[\"file\",\"dirty\"],[\"dir/a b\",\"added\"]],\"deleted_paths\":[\"obsolete\"]}"))?
+        job.script = r#"test "$ICHOR_JOB_MODE" = check && test "$(cat file)" = dirty && test "$(cat 'dir/a b')" = added && test ! -e obsolete && printf verified"#
         assert valid_forge_job(job)
         let report = execute_forge_job(cfg, job)
         assert report.state == "success" && report.log.contains("verified")
@@ -527,5 +750,76 @@ printf 'tree %s\nauthor User <user@example.test> 1700000000 +0000\ncommitter Use
         assert execute_forge_job(cfg, job).state == "failure"
         assert std.sys.Fs.read_text("$tree/file")? == "clean"
         assert std.sys.Fs.list(d.path())?.len() == 1
+    }
+}
+
+layer PairingTransport: netffi.Transport {
+    fn request(method: str, url: str, headers_nl: str, body: str, timeout_ms: u64) -> netffi.HttpReply fails { netffi.Error } {
+        let _ = (headers_nl.len(), timeout_ms)
+        if method == "POST" && url == "https://portal.test/api/agent/pair" && body.contains("\"code\":\"one-time\"") {
+            return netffi.HttpReply { status: 201, body: r#"{"node_id":"paired-node","node_token":"private-token"}"#, headers: "" }
+        }
+        fail netffi.Error.Transport { code: 1, detail: "unexpected pairing request" }
+    }
+}
+
+test "pairing persists the node identity privately and failed pairing leaves it intact" {
+    provide { std.sys.Host, PairingTransport } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let file = d.join("agent.json")?
+        assert pair_agent(file, "https://portal.test/", "one-time", "node")
+        assert (std.sys.Fs.stat(file)?.mode & 511) == 384
+        assert !pair_agent(file, "https://portal.test", "wrong", "node")
+        let paired = std.json.decode<PairedNode>(std.sys.Fs.read_text(file)?)?
+        assert paired.node_id == "paired-node" && paired.portal_url == "https://portal.test" && paired.node_token == "private-token"
+    }
+}
+
+test "host execution requires an authenticated trusted local match and denies forks and external jobs" {
+    let job = ForgeDispatch {
+        runner_id: "r", clone_url: "https://portal.test/team/project.git", commit_sha: "", context: "build", report_url: "", auth_token: "",
+    }
+    let allowed = job.clone_url.clone()
+    assert sandbox_policy(job, allowed, true) is .Strict
+    job.trusted_local = true
+    assert sandbox_policy(job, "", true) is .Strict
+    assert sandbox_policy(job, allowed, false) is .Strict
+    assert sandbox_policy(job, allowed, true) is .HostOptIn
+    job.fork_of_id = "other"
+    assert sandbox_policy(job, allowed, true) is .Strict
+    job.fork_of_id = ""
+    job.external = true
+    assert sandbox_policy(job, allowed, true) is .Strict
+}
+
+test "JIT runners use a private copy and cannot read adjacent agent state" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let runner = d.join("runner")?
+        let secret = d.join("agent.json")?
+        std.sys.write_text(secret, "probe")?
+        std.sys.Fs.create_dir(runner)?
+        std.sys.write_text("$runner/run.sh", """
+#!/bin/sh
+set -e
+test "$$1" = --jitconfig
+test "$$2" = 'test token'
+if /bin/cat '$secret' 2>/dev/null; then exit 1; fi
+test "$$ACTIONS_CACHE_URL" = 'https://cache.test'
+touch done
+""")?
+        assert netffi.exec_pipe(["/bin/chmod", "700", "$runner/run.sh"], [], "", [])?.exit_code == 0
+        let cfg = AgentConfig {
+            portal_url: "", node_id: "node", node_name: "", node_os: "", node_arch: "",
+            endpoint: "", listen_port: 0, max_slots: 1, mem_total_gb: 1, runner_dir: runner.clone(),
+            work_dir: d.path().clone(), dispatch_token: "private-token",
+        }
+        let req = providers.LocalDispatchRequest {
+            runner_id: "local", runner_name: "", jit_config: "test token", cache_url: "https://cache.test", cache_token: "", job_id: 1, repo: "team/project",
+        }
+        assert execute_local_job(cfg, req)
+        assert !std.sys.Fs.exists("$runner/done")? && std.sys.Fs.list(d.path())?.len() == 2
     }
 }

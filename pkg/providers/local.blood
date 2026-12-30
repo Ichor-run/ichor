@@ -16,8 +16,15 @@ pub struct LocalStopRequest {
     pub runner_id: str
 }
 
+priv fn local_headers(token: str) -> str fails { Error } {
+    if token.contains("\r") || token.contains("\n") || token.contains("\x00") {
+        fail Error.Config { detail: "invalid node token" }
+    }
+    if token.is_empty() { "Content-Type: application/json" } else { "Content-Type: application/json\nAuthorization: Bearer $token" }
+}
+
 /// Dispatches an ephemeral job to a local `ichor-agent`.
-pub fn dispatch_local(node: core.LocalNode, spec: LaunchSpec) -> LaunchResult needs { netffi.Transport } fails { Error } {
+pub fn dispatch_local(node: core.LocalNode, spec: LaunchSpec, node_token: str = "") -> LaunchResult needs { netffi.Transport } fails { Error } {
     let url = "${node.endpoint}/dispatch"
     let payload = LocalDispatchRequest {
         runner_id: spec.runner_id.clone(),
@@ -29,7 +36,7 @@ pub fn dispatch_local(node: core.LocalNode, spec: LaunchSpec) -> LaunchResult ne
         repo: spec.repo.clone(),
     }
     let body = std.json.encode(payload)
-    let hdrs = "Content-Type: application/json"
+    let hdrs = local_headers(node_token)?
     let reply = netffi.Transport.request("POST", url, hdrs, body, 10_000) catch {
         _ => fail Error.Http { status: 0, detail: "failed to reach local node agent ${node.name}" }
     }
@@ -41,10 +48,10 @@ pub fn dispatch_local(node: core.LocalNode, spec: LaunchSpec) -> LaunchResult ne
 }
 
 /// Stops an active runner process/container on a local node agent.
-pub fn stop_local(node: core.LocalNode, runner_id: str) needs { netffi.Transport } fails { Error } {
+pub fn stop_local(node: core.LocalNode, runner_id: str, node_token: str = "") needs { netffi.Transport } fails { Error } {
     let url = "${node.endpoint}/stop"
     let body = std.json.encode(LocalStopRequest { runner_id: runner_id.clone() })
-    let reply = netffi.Transport.request("POST", url, "Content-Type: application/json", body, 10_000) catch {
+    let reply = netffi.Transport.request("POST", url, local_headers(node_token)?, body, 10_000) catch {
         _ => fail Error.Http { status: 0, detail: "failed to stop runner on ${node.name}" }
     }
     if reply.status >= 400 && reply.status != 404 {

@@ -13,12 +13,17 @@ pub fn sign_aws_sigv4(
     payload: str,
     amz_date: str,
     date_stamp: str,
+    aws_session_token: str = "",
 ) -> str {
     let payload_b = std.bytes.of_str(payload)
     let payload_hash = netffi.hex_encode(std.crypto.sha256(payload_b.view_of()))
 
     let canonical_headers = "host:$host\nx-amz-date:$amz_date\n"
     let signed_headers = "host;x-amz-date"
+    if !aws_session_token.is_empty() {
+        canonical_headers.push("x-amz-security-token:$aws_session_token\n")
+        signed_headers.push(";x-amz-security-token")
+    }
     let canonical_req = "$method\n$canonical_uri\n$canonical_query\n$canonical_headers\n$signed_headers\n$payload_hash"
 
     let creq_b = std.bytes.of_str(canonical_req)
@@ -38,6 +43,56 @@ pub fn sign_aws_sigv4(
     "AWS4-HMAC-SHA256 Credential=$access_key/$scope, SignedHeaders=$signed_headers, Signature=$signature"
 }
 
+priv fn aws_headers(creds: CloudCredentials, reg: str, body: str, now_s: i64) -> str fails { Error } {
+    let token = creds.aws_session_token
+    if token.contains("\n") || token.contains("\r") || token.contains("\x00") {
+        fail Error.Config { detail: "invalid AWS session token" }
+    }
+    let host = "ec2.$reg.amazonaws.com"
+    let amz_date = core.utc_amz_date(now_s)
+    let date_stamp = core.utc_date_stamp(now_s)
+    let auth = sign_aws_sigv4(
+        creds.aws_access_key_id,
+        creds.aws_secret_access_key,
+        reg,
+        "ec2",
+        "POST",
+        host,
+        "/",
+        "",
+        body,
+        amz_date,
+        date_stamp,
+        creds.aws_session_token,
+    )
+    let hdrs = "Host: $host\nX-Amz-Date: $amz_date\nAuthorization: $auth\nContent-Type: application/x-www-form-urlencoded"
+    if !token.is_empty() { hdrs.push("\nX-Amz-Security-Token: $token") }
+    hdrs
+}
+
+pub fn launch_aws_fleet(creds: CloudCredentials, spec: LaunchSpec, now_s: i64, launch_template_id: str) -> LaunchResult needs { netffi.Transport } fails { Error } {
+    if creds.aws_access_key_id.is_empty() || creds.aws_secret_access_key.is_empty() || launch_template_id.is_empty() {
+        fail Error.Config { detail: "missing AWS credentials or launch template id" }
+    }
+    let reg = if spec.pool.cloud_region.is_empty() { creds.aws_region.clone() } else { spec.pool.cloud_region.clone() }
+    let data = netffi.base64_encode(std.bytes.of_str(build_cloud_init_script(spec)))
+    let template = "LaunchTemplateConfigs.1.LaunchTemplateSpecification"
+    let overrides = "LaunchTemplateConfigs.1.Overrides.1"
+    let body = "Action=CreateFleet&Version=2016-11-15&Type=instant&ClientToken=${url_encode(spec.runner_id)}&TargetCapacitySpecification.TotalTargetCapacity=1&TargetCapacitySpecification.DefaultTargetCapacityType=spot&SpotOptions.AllocationStrategy=price-capacity-optimized"
+    body.push("&$template.LaunchTemplateId=${url_encode(launch_template_id)}&$template.Version=%24Default&$template.LaunchTemplateSpecificationUserData=${url_encode(data)}")
+    body.push("&$overrides.InstanceType=${url_encode(spec.pool.instance_type)}")
+    if !creds.aws_subnet_id.is_empty() { body.push("&$overrides.SubnetId=${url_encode(creds.aws_subnet_id)}") }
+    let hdrs = aws_headers(creds, reg, body, now_s)?
+    let reply = netffi.Transport.request("POST", "https://ec2.$reg.amazonaws.com/", hdrs, body, 20_000) catch {
+        _ => fail Error.Http { status: 0, detail: "AWS CreateFleet failed" }
+    }
+    if reply.status < 200 || reply.status >= 300 { fail Error.Http { status: reply.status, detail: reply.body } }
+    let ids = extract_xml_tag(reply.body, "instanceIds") ?? ""
+    let id = extract_xml_tag(ids, "item") ?? ""
+    if !id.starts_with("i-") { fail Error.Parse { detail: "AWS CreateFleet did not launch an instance" } }
+    LaunchResult { external_id: id, target_note: "aws:$reg:${spec.pool.instance_type}" }
+}
+
 /// Launches an ephemeral EC2 Spot (or On-Demand) runner via EC2 `RunInstances` with direct `UserData` and baseline gp3 EBS.
 pub fn launch_aws_instance(
     creds: CloudCredentials,
@@ -48,9 +103,6 @@ pub fn launch_aws_instance(
         fail Error.Config { detail: "missing AWS credentials or AWS_AMI_ID" }
     }
     let reg = if spec.pool.cloud_region.is_empty() { creds.aws_region.clone() } else { spec.pool.cloud_region.clone() }
-    let host = "ec2.$reg.amazonaws.com"
-    let amz_date = core.utc_amz_date(now_s)
-    let date_stamp = core.utc_date_stamp(now_s)
     let script = build_cloud_init_script(spec)
     let user_data_b64 = netffi.base64_encode(std.bytes.of_str(script).view_of())
 
@@ -67,21 +119,8 @@ pub fn launch_aws_instance(
 
     let body = "Action=RunInstances&Version=2016-11-15&MinCount=1&MaxCount=1&ImageId=${url_encode(creds.aws_ami_id)}&InstanceType=${url_encode(spec.pool.instance_type)}&InstanceInitiatedShutdownBehavior=terminate&BlockDeviceMapping.1.DeviceName=%2Fdev%2Fsda1&BlockDeviceMapping.1.Ebs.VolumeSize=30&BlockDeviceMapping.1.Ebs.VolumeType=gp3&BlockDeviceMapping.1.Ebs.DeleteOnTermination=true&NetworkInterface.1.DeviceIndex=0&NetworkInterface.1.AssociatePublicIpAddress=true&NetworkInterface.1.SubnetId=${url_encode(creds.aws_subnet_id)}$sg_param$market_opts&TagSpecification.1.ResourceType=instance&TagSpecification.1.Tag.1.Key=ichor&TagSpecification.1.Tag.1.Value=true&TagSpecification.1.Tag.2.Key=ichor_runner_id&TagSpecification.1.Tag.2.Value=${url_encode(spec.runner_id)}&UserData=${url_encode(user_data_b64)}"
 
-    let auth = sign_aws_sigv4(
-        creds.aws_access_key_id,
-        creds.aws_secret_access_key,
-        reg,
-        "ec2",
-        "POST",
-        host,
-        "/",
-        "",
-        body,
-        amz_date,
-        date_stamp,
-    )
-    let hdrs = "Host: $host\nX-Amz-Date: $amz_date\nAuthorization: $auth\nContent-Type: application/x-www-form-urlencoded"
-    let reply = netffi.Transport.request("POST", "https://$host/", hdrs, body, 20_000) catch {
+    let hdrs = aws_headers(creds, reg, body, now_s)?
+    let reply = netffi.Transport.request("POST", "https://ec2.$reg.amazonaws.com/", hdrs, body, 20_000) catch {
         _ => fail Error.Http { status: 0, detail: "AWS EC2 RunInstances request failed" }
     }
     if reply.status < 200 || reply.status >= 300 {
@@ -109,25 +148,9 @@ pub fn terminate_aws_instance(
 ) needs { netffi.Transport } fails { Error } {
     if creds.aws_access_key_id.is_empty() || instance_id.is_empty() { return }
     let reg = if aws_region.is_empty() { creds.aws_region.clone() } else { aws_region.clone() }
-    let host = "ec2.$reg.amazonaws.com"
-    let amz_date = core.utc_amz_date(now_s)
-    let date_stamp = core.utc_date_stamp(now_s)
     let body = "Action=TerminateInstances&Version=2016-11-15&InstanceId.1=${url_encode(instance_id)}"
-    let auth = sign_aws_sigv4(
-        creds.aws_access_key_id,
-        creds.aws_secret_access_key,
-        reg,
-        "ec2",
-        "POST",
-        host,
-        "/",
-        "",
-        body,
-        amz_date,
-        date_stamp,
-    )
-    let hdrs = "Host: $host\nX-Amz-Date: $amz_date\nAuthorization: $auth\nContent-Type: application/x-www-form-urlencoded"
-    let reply = netffi.Transport.request("POST", "https://$host/", hdrs, body, 15_000) catch {
+    let hdrs = aws_headers(creds, reg, body, now_s)?
+    let reply = netffi.Transport.request("POST", "https://ec2.$reg.amazonaws.com/", hdrs, body, 15_000) catch {
         _ => fail Error.Http { status: 0, detail: "AWS TerminateInstances failed" }
     }
     if reply.status >= 400 && reply.status != 404 {

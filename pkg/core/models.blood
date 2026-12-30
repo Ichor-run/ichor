@@ -5,6 +5,7 @@ pub enum ProviderKind {
     Local
     Azure
     Aws
+    Managed
 }
 
 pub fn ProviderKind.as_str(k: ProviderKind) -> str {
@@ -12,6 +13,7 @@ pub fn ProviderKind.as_str(k: ProviderKind) -> str {
         .Local => "local"
         .Azure => "azure"
         .Aws => "aws"
+        .Managed => "managed"
     }
 }
 
@@ -19,6 +21,7 @@ pub fn parse_provider_kind(s: str) -> ProviderKind {
     match s {
         "azure" => .Azure
         "aws" => .Aws
+        "managed" => .Managed
         _ => .Local
     }
 }
@@ -129,6 +132,26 @@ pub struct RunnerPool {
     pub labels: str
     pub enabled: bool
     pub active_count: u64 = 0
+}
+
+@derive(std.Json)
+pub struct PairingCode {
+    pub code_hash: str
+    pub label: str
+    pub created_at_s: i64
+    pub expires_at_s: i64
+    pub used_at_s: i64 = 0
+}
+
+@derive(std.Json)
+pub struct AgentJobDispatch {
+    pub id: str
+    pub node_id: str
+    pub payload_json: str
+    pub status: str = "queued"
+    pub created_at_s: i64
+    pub claimed_at_s: i64 = 0
+    pub completed_at_s: i64 = 0
 }
 
 @derive(std.Json)
@@ -268,6 +291,7 @@ pub struct CostSummary {
     pub active_local_runners: u64
     pub active_azure_runners: u64
     pub active_aws_runners: u64
+    pub active_managed_runners: u64 = 0
     pub current_burn_usd_micros_per_hr: u64
     pub today_spend_usd_micros: u64
     pub mtd_spend_usd_micros: u64

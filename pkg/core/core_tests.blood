@@ -51,6 +51,12 @@ test "store seeds defaults and tracks runner lifecycle and calendar cost" {
         assert summary_done.active_azure_runners == 0
         assert summary_done.today_spend_usd_micros == 35_100
         assert summary_done.mtd_spend_usd_micros == 35_100
+        r.provider = .Managed
+        r.id = "managed-1"
+        store.upsert_runner(r)?
+        let managed = store.cost_summary(base_s + 3600)?
+        assert managed.active_managed_runners == 1 && managed.active_aws_runners == 0
+        assert managed.current_burn_usd_micros_per_hr == 35_100
     }
 }
 
@@ -282,5 +288,77 @@ test "offline local pools spill to Azure and recover only with a matching online
         for p in mut online { p.max_concurrency = 0 }
         assert choose_pool(req, policy, costs, online) is .QueueLocal { .. }
         assert choose_pool(parse_job_requirements(["ichor", "macos"], "build"), policy, costs, online) is .Rejected { .. }
+    }
+}
+
+test "pairing codes are single use and token rotation survives heartbeats" {
+    provide { std.sys.MemFs } {
+        let s = Store.open_memory()?
+        defer s.close()
+        s.seed_defaults(1)?
+        let node = s.list_local_nodes()?[0]
+        let code = PairingCode { code_hash: agent_token_hash("pin"), label: "worker", created_at_s: 10, expires_at_s: 20 }
+        s.create_pairing_code(code)?
+        assert s.consume_pairing_code(code.code_hash, 9)?.is_none()
+        assert s.consume_pairing_code(code.code_hash, 20)?.is_none()
+        let .Some(used) = s.consume_pairing_code(code.code_hash, 12)? else {
+            assert false
+            return
+        }
+        assert used.label == "worker" && used.used_at_s == 12
+        assert s.consume_pairing_code(code.code_hash, 13)?.is_none()
+        assert (try s.create_pairing_code(code)).is_err()
+        s.set_node_token_hash(node.id, agent_token_hash("first"))?
+        s.upsert_local_node(node)?
+        assert s.verify_node_token(node.id, "first")? && !s.verify_node_token("other", "first")?
+        s.set_node_token_hash(node.id, agent_token_hash("second"))?
+        assert !s.verify_node_token(node.id, "first")? && !s.verify_node_token(node.id, "")?
+        assert s.node_id_for_token("second")? == .Some(node.id)
+    }
+}
+
+test "two stores claim a job only once in node FIFO order and fence completion" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let db = d.join("dispatch.db")?
+        let a = Store.open_and_migrate(db)?
+        defer a.close()
+        let b = Store.open_and_migrate(db)?
+        defer b.close()
+        a.enqueue_agent_job(AgentJobDispatch { id: "later", node_id: "a", payload_json: "{}", created_at_s: 3 })?
+        a.enqueue_agent_job(AgentJobDispatch { id: "first", node_id: "a", payload_json: "payload", created_at_s: 2 })?
+        assert b.claim_next_agent_job("b", 4)?.is_none()
+        assert !b.complete_agent_job("a", "first", 4)?
+        let .Some(first) = a.claim_next_agent_job("a", 5)? else {
+            assert false
+            return
+        }
+        assert first.id == "first" && first.payload_json == "payload" && first.status == "claimed" && first.claimed_at_s == 5
+        let .Some(next) = b.claim_next_agent_job("a", 6)? else {
+            assert false
+            return
+        }
+        assert next.id == "later" && a.claim_next_agent_job("a", 7)?.is_none()
+        assert !b.complete_agent_job("b", first.id, 8)?
+        assert b.complete_agent_job("a", first.id, 8)? && !a.complete_agent_job("a", first.id, 9)?
+    }
+}
+
+test "managed affinity only selects a managed pool" {
+    provide { std.sys.MemFs } {
+        let s = Store.open_memory()?
+        defer s.close()
+        s.seed_defaults(1)?
+        let policy = s.load_policy()?
+        let costs = s.cost_summary(2)?
+        let req = parse_job_requirements(["self-hosted", "managed"], "build")
+        let pools = s.list_pools()?
+        assert choose_pool(req, policy, costs, pools) is .Rejected { .. }
+        let managed = RunnerPool {
+            id: "managed", provider: .Managed, os: "linux", arch: "x64", enabled: true, spot: true, ..pools[0].clone()
+        }
+        pools.push(managed)
+        assert choose_pool(req, policy, costs, pools) is .Selected { provider: .Managed, .. }
     }
 }

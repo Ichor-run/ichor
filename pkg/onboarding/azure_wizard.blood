@@ -1,0 +1,308 @@
+namespace onboarding
+
+priv const AZURE_DEVICECODE_URL: str = "https://login.microsoftonline.com/common/oauth2/v2.0/devicecode"
+priv const AZURE_TOKEN_URL: str = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+priv const AZURE_SCOPE: str = "https://management.azure.com/user_impersonation offline_access"
+
+pub fn start_azure_device_code(client_id: str) -> Result<AzureDeviceCode, str> needs { netffi.Transport } {
+    let clean_id = client_id.trim()
+    if clean_id.is_empty() {
+        return .Err("missing Azure client_id")
+    }
+    let body = "client_id=${providers.url_encode(clean_id)}&scope=${providers.url_encode(AZURE_SCOPE)}"
+    let reply = netffi.Transport.request(
+        "POST",
+        AZURE_DEVICECODE_URL,
+        "Content-Type: application/x-www-form-urlencoded",
+        body,
+        15_000,
+    ) catch {
+        err => {
+            let detail = match err {
+                netffi.Error.Transport { detail, .. } => detail,
+                netffi.Error.Crypto { detail, .. } => detail,
+                netffi.Error.Utf8 { detail } => detail,
+            }
+            return .Err("Azure device code request failed: $detail")
+        }
+    }
+    if reply.status < 200 || reply.status >= 300 {
+        return .Err("Azure device code HTTP ${reply.status}: ${reply.body}")
+    }
+    let bytes = std.bytes.of_str(reply.body)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let device_code = root.str_or("device_code", "") catch { _ => return .Err("malformed JSON in Azure device code response") }
+    let user_code = root.str_or("user_code", "") catch { _ => "" }
+    let verification_uri = root.str_or("verification_uri", "") catch { _ => "" }
+    if verification_uri.is_empty() {
+        verification_uri = root.str_or("verification_url", "") catch { _ => "" }
+    }
+    if device_code.is_empty() || user_code.is_empty() || verification_uri.is_empty() {
+        return .Err("missing required fields in Azure device code response")
+    }
+    let expires_in = root.i64_or("expires_in", 900) catch { _ => 900 }
+    let interval = root.i64_or("interval", 5) catch { _ => 5 }
+    let message = root.str_or("message", "") catch { _ => "" }
+    .Ok(AzureDeviceCode {
+        device_code,
+        user_code,
+        verification_uri,
+        expires_in,
+        interval,
+        message,
+    })
+}
+
+pub fn poll_azure_device_token(client_id: str, device_code: str) -> AzureTokenPoll needs { netffi.Transport } {
+    let clean_id = client_id.trim()
+    let clean_code = device_code.trim()
+    if clean_id.is_empty() || clean_code.is_empty() {
+        return AzureTokenPoll {
+            state: "error",
+            error_code: "invalid_request",
+            error_description: "client_id and device_code are required",
+        }
+    }
+    let body = "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=${providers.url_encode(clean_id)}&device_code=${providers.url_encode(clean_code)}"
+    let reply = netffi.Transport.request(
+        "POST",
+        AZURE_TOKEN_URL,
+        "Content-Type: application/x-www-form-urlencoded",
+        body,
+        15_000,
+    ) catch {
+        err => {
+            let detail = match err {
+                netffi.Error.Transport { detail, .. } => detail,
+                netffi.Error.Crypto { detail, .. } => detail,
+                netffi.Error.Utf8 { detail } => detail,
+            }
+            return AzureTokenPoll {
+                state: "error",
+                error_code: "transport_error",
+                error_description: detail,
+                fallback_hint: "Check outbound HTTPS connectivity or use the az CLI bootstrap command.",
+            }
+        }
+    }
+
+    let bytes = std.bytes.of_str(reply.body)
+    let root = std.json.Cursor.new(bytes.view_of())
+
+    if reply.status == 200 {
+        let access_token = root.str_or("access_token", "") catch { _ => "" }
+        if access_token.is_empty() {
+            return AzureTokenPoll {
+                state: "error",
+                error_code: "missing_access_token",
+                error_description: "Azure returned HTTP 200 without access_token",
+            }
+        }
+        let refresh_token = root.str_or("refresh_token", "") catch { _ => "" }
+        let expires_in = root.i64_or("expires_in", 3600) catch { _ => 3600 }
+        return AzureTokenPoll {
+            state: "success",
+            access_token,
+            refresh_token,
+            expires_in,
+        }
+    }
+
+    let err_name = root.str_or("error", "") catch { _ => "" }
+    let err_desc = root.str_or("error_description", "") catch { _ => reply.body.clone() }
+    let is_ca_block = reply.body.contains("AADSTS53003") || err_desc.contains("AADSTS53003") || has_error_code(root, 53003)
+
+    if is_ca_block {
+        return AzureTokenPoll {
+            state: "conditional_access_blocked",
+            error_code: "AADSTS53003",
+            error_description: err_desc,
+            fallback_hint: "Microsoft Entra Conditional Access blocked device code sign-in (AADSTS53003). Run the az CLI fallback command locally instead.",
+        }
+    }
+    if err_name == "authorization_pending" {
+        return AzureTokenPoll {
+            state: "pending",
+            error_code: err_name,
+            error_description: err_desc,
+        }
+    }
+    if err_name == "slow_down" {
+        return AzureTokenPoll {
+            state: "slow_down",
+            error_code: err_name,
+            error_description: err_desc,
+        }
+    }
+    AzureTokenPoll {
+        state: "error",
+        error_code: if err_name.is_empty() { "http_${reply.status}" } else { err_name },
+        error_description: err_desc,
+        fallback_hint: "Retry sign-in or use the az CLI bootstrap command.",
+    }
+}
+
+pub fn parse_azure_subscriptions_json(body: str) -> Vec<AzureSubscription> {
+    let out: Vec<AzureSubscription> = []
+    let trimmed = body.trim()
+    if trimmed.is_empty() {
+        return out
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let arr_opt = root.get_field("value") catch { _ => return out }
+    let .Some(arr) = arr_opt else { return out }
+
+    loop {
+        let elem_opt = arr.next_elem() catch { _ => break }
+        let .Some(item) = elem_opt else { break }
+        let sub_id = item.str_or("subscriptionId", "") catch { _ => "" }
+        if sub_id.trim().is_empty() {
+            continue
+        }
+        let display_name = item.str_or("displayName", "") catch { _ => "" }
+        let state = item.str_or("state", "") catch { _ => "" }
+        let tenant_id = item.str_or("tenantId", "") catch { _ => "" }
+        out.push(AzureSubscription {
+            subscription_id: sub_id.trim(),
+            display_name: display_name.trim(),
+            state: state.trim(),
+            tenant_id: tenant_id.trim(),
+        })
+    }
+    out
+}
+
+pub fn parse_azure_spot_quota_json(body: str, family_hint: str) -> AzureSpotQuota {
+    let hint_low = std.text.ascii_lower_str(family_hint.trim())
+    let trimmed = body.trim()
+    if trimmed.is_empty() {
+        return AzureSpotQuota {
+            family_name: family_hint.trim(),
+            has_quota: false,
+            warning: "Azure quota response was empty; Spot vCPU limit could not be verified.",
+        }
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let arr_opt = root.get_field("value") catch { _ => .None }
+    let .Some(arr) = arr_opt else {
+        return AzureSpotQuota {
+            family_name: family_hint.trim(),
+            has_quota: false,
+            warning: "Azure quota JSON missing value array.",
+        }
+    }
+
+    let found = false
+    let best_name = ""
+    let best_loc = ""
+    let best_cur: i64 = 0
+    let best_lim: i64 = 0
+
+    loop {
+        let elem_opt = arr.next_elem() catch { _ => break }
+        let .Some(item) = elem_opt else { break }
+        let name_val = ""
+        let name_loc = ""
+        let name_obj_opt = item.get_field("name") catch { _ => .None }
+        if name_obj_opt is .Some(nobj) {
+            name_val = nobj.str_or("value", "") catch { _ => "" }
+            name_loc = nobj.str_or("localizedValue", "") catch { _ => "" }
+        }
+        let val_low = std.text.ascii_lower_str(name_val)
+        let loc_low = std.text.ascii_lower_str(name_loc)
+        let matched = if hint_low.is_empty() {
+            val_low.contains("lowpriority") || val_low.contains("spot") || loc_low.contains("low-priority") || loc_low.contains("spot")
+        } else {
+            val_low == hint_low || val_low.contains(hint_low) || loc_low.contains(hint_low)
+        }
+        if matched {
+            let cur = item.i64_or("currentValue", 0) catch { _ => 0 }
+            let lim = item.i64_or("limit", 0) catch { _ => 0 }
+            found = true
+            best_name = name_val
+            best_loc = name_loc
+            best_cur = cur
+            best_lim = lim
+            if val_low == hint_low && !hint_low.is_empty() {
+                break
+            }
+        }
+    }
+
+    if !found {
+        return AzureSpotQuota {
+            family_name: family_hint.trim(),
+            has_quota: false,
+            warning: "Spot vCPU quota family not found in Azure usages response.",
+        }
+    }
+    if best_lim == 0 {
+        return AzureSpotQuota {
+            family_name: best_name,
+            localized_name: best_loc,
+            current_value: best_cur,
+            limit: 0,
+            has_quota: false,
+            warning: "Azure is connected, but your Spot vCPU limit is 0",
+        }
+    }
+    if best_cur >= best_lim {
+        return AzureSpotQuota {
+            family_name: best_name,
+            localized_name: best_loc,
+            current_value: best_cur,
+            limit: best_lim,
+            has_quota: false,
+            warning: "Azure is connected, but your Spot vCPU quota is exhausted ($best_cur/$best_lim)",
+        }
+    }
+    AzureSpotQuota {
+        family_name: best_name,
+        localized_name: best_loc,
+        current_value: best_cur,
+        limit: best_lim,
+        has_quota: true,
+        warning: "",
+    }
+}
+
+pub fn build_azure_cli_bootstrap_cmd(rg: str, r#region: str, sub_id: str) -> str {
+    let clean_rg = if rg.trim().is_empty() { "ichor-rg" } else { rg.trim() }
+    let clean_reg = if r#region.trim().is_empty() { "eastus2" } else { r#region.trim() }
+    let clean_sub = sub_id.trim()
+    let sub_flag = if clean_sub.is_empty() {
+        ""
+    } else {
+        " --subscription ${az_quote(clean_sub)}"
+    }
+    let q_rg = az_quote(clean_rg)
+    let q_reg = az_quote(clean_reg)
+    let role_sub = if clean_sub.is_empty() { "$$(az account show --query id -o tsv)" } else { clean_sub }
+    "az group create -n $q_rg -l $q_reg$sub_flag && az ad sp create-for-rbac --name ichor-runner --role Contributor --scopes /subscriptions/$role_sub/resourceGroups/$clean_rg --sdk-auth"
+}
+
+pub fn build_deploy_to_azure_url(template_url: str) -> str {
+    let enc = providers.url_encode(template_url.trim())
+    "https://portal.azure.com/#create/Microsoft.Template/uri/$enc"
+}
+
+priv fn has_error_code(root: std.json.Cursor, target: i64) -> bool {
+    let codes_opt = root.get_field("error_codes") catch { _ => return false }
+    let .Some(codes) = codes_opt else { return false }
+    loop {
+        let elem_opt = codes.next_elem() catch { _ => break }
+        let .Some(item) = elem_opt else { break }
+        let v = item.as_i64() catch { _ => continue }
+        if v == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn az_quote(s: str) -> str {
+    let escaped = s.replace("'", "'\"'\"'")
+    "'$escaped'"
+}

@@ -1,6 +1,7 @@
 namespace portal
 
-const CSS: str = """
+/// Colours, type and spacing, plus the saved theme. Every document starts with these.
+const TOKENS: str = """
 :root{color-scheme:light dark;
 --bg:light-dark(#f4f4f1,#0e0e0c);--rail:light-dark(#ebebe6,#090908);--panel:light-dark(#fff,#161614);--well:light-dark(#fafaf8,#0b0b0a);
 --line:light-dark(#dcdbd5,#2a2925);--ctl:light-dark(#85827a,#747066);--ink:light-dark(#1a1916,#f3efe6);--dim:light-dark(#5d5a53,#a8a49a);
@@ -11,6 +12,9 @@ const CSS: str = """
 --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;--mono:ui-monospace,"SF Mono",Menlo,Consolas,"Roboto Mono",monospace;
 --s1:4px;--s2:8px;--s3:12px;--s4:16px;--s5:24px;--s6:32px;--s7:48px;--bar:56px;--dock:0px}
 :root[data-theme=light],:root:has([name=theme][value=light]:active){color-scheme:light}:root[data-theme=dark],:root:has([name=theme][value=dark]:active){color-scheme:dark}
+"""
+
+const CSS: str = """
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%;scroll-padding-top:calc(var(--bar) + 16px)}
 body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 var(--sans);font-variant-numeric:tabular-nums}
@@ -109,6 +113,7 @@ td .ln2{display:flex;justify-content:space-between;gap:10px;margin-bottom:5px}.l
 .stage+.stage::before{content:"";position:absolute;left:-5px;top:43px;width:8px;height:8px;border:solid var(--dim);border-width:1.6px 1.6px 0 0;rotate:45deg;background:var(--panel)}
 .stage h3{font-weight:500}.fig{display:block;font-size:28px;font-weight:600;letter-spacing:-.025em;line-height:1.2;margin:4px 0 10px;white-space:nowrap}.fig small{font-size:14px;font-weight:400;letter-spacing:0;color:var(--dim)}
 .cells{display:flex;gap:3px;height:18px;margin-bottom:10px;overflow:hidden}.cells i{width:13px;border-radius:3px;background:var(--c,var(--local))}.cells i.o{background:none;box-shadow:inset 0 0 0 1.5px var(--ctl)}.cells i.w{background:none;box-shadow:inset 0 0 0 1.5px var(--warn)}.cells hr{width:7px;margin:0;border:0}.cells u{flex:1;align-self:center;height:2px;background:linear-gradient(90deg,var(--track),transparent);margin-left:4px}.cells u:first-child{margin-left:0}
+.burst{margin-top:8px;padding-top:8px;border-top:1px solid var(--line)}
 .cols{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:var(--s6);margin-top:var(--s6);align-items:start}
 .act .seg label{padding:0 12px}
 .act:has(#f-wait:checked) tbody:not(.wait),.act:has(#f-run:checked) tbody:not(.run),.act:has(#f-done:checked) tbody:not(.done){display:none}
@@ -191,13 +196,22 @@ td .ln2{display:flex;justify-content:space-between;gap:10px;margin-bottom:5px}.l
 .conn>header,.conn footer{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;padding:14px 24px}.conn>header{border-bottom:1px solid var(--line)}.conn footer{justify-content:space-between;padding-block:12px;border-top:1px solid var(--line);background:var(--well)}.conn>form:last-child>footer{border-radius:0 0 8px 8px}
 .set>div>.st{margin-top:10px;font-size:12.5px}.cap{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:5px;font-size:12.5px}.f .tick{margin-top:10px}.f .tick input{padding:0}.f .tick small{margin:0}.fields>.tick{grid-column:1/-1}.conn .clone{border-color:var(--line)}.reveal{overflow-wrap:anywhere}.btns.start{justify-content:flex-start}.grab{user-select:all;-webkit-user-select:all}
 .setup li p a{color:var(--ink);padding-block:10px}
+.wiz{max-width:860px}.far{display:flex;flex-wrap:wrap;align-items:center;gap:6px 16px;margin-bottom:var(--s4)}.far b{font-weight:650}.dots{display:flex;gap:4px}.dots i{width:28px;height:6px;border-radius:3px;background:var(--track);box-shadow:inset 0 0 0 1px var(--ctl)}.dots .on{background:var(--gf);box-shadow:none}
+.step+.step{margin-top:var(--s3)}.step>summary{display:grid;grid-template-columns:32px auto minmax(0,1fr) 16px;gap:2px 14px;align-items:center;min-height:60px;padding:10px 20px;list-style:none}.step>summary::-webkit-details-marker{display:none}.step>summary>.dim{text-align:right;overflow-wrap:anywhere}.step>summary::after{content:"";width:7px;height:7px;border:solid var(--dim);border-width:0 1.6px 1.6px 0;rotate:45deg;justify-self:center}.step[open]>summary::after{rotate:225deg}.step h2{font-size:16px}.step[open] h2{font-size:18px}.step[open]:not(.did)>summary .no{background:var(--gold);color:var(--on-gold);box-shadow:none;font-weight:700}.did>summary .no{background:var(--ok-wash);color:var(--ok);box-shadow:none}
+.step .in{padding:4px 20px 24px 66px;display:grid;gap:var(--s4);justify-items:start}.in>*,.kinds>div,.stack2{width:100%}.in>.btn,.in>.st,.in>form:not(.stack2),.kinds form{width:auto}.in .note{margin:0}.in .ro{margin:0}.stack2{display:grid;gap:var(--s4)}.pairs2,.half{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--s3)}.half{gap:var(--s5)}.half form{display:grid;gap:var(--s3);align-content:start;justify-items:start}.half .f{width:100%}.inline{display:flex;flex-wrap:wrap;gap:var(--s3);align-items:flex-end}.inline .f{width:150px}
+.spec{display:grid;grid-template-columns:repeat(4,auto);justify-content:space-between;gap:12px 24px}.spec dt{font-size:12.5px;color:var(--dim)}.spec dd{font-size:16px;font-weight:600;margin-top:2px}
+.slip{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:8px 24px;padding:18px 20px;border-radius:8px;border:1px solid var(--ok);background:var(--ok-wash)}.slip .fig{margin:4px 0 0}.nocost{font-size:18px;font-weight:650;color:var(--ok)}
+.rows li{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding:12px 0;border-top:1px solid var(--line)}.rows li:last-child{border-bottom:1px solid var(--line)}.rows li>div:first-child{flex:1;min-width:0;display:grid;gap:2px;justify-items:start;overflow-wrap:anywhere}.rows .st{font-size:12.5px}.rows details{flex-basis:100%}.rows summary,.alt summary{font-size:12.5px;color:var(--dim)}.rows pre,.rows details p{margin-top:8px}
+.offer{display:flex;align-items:center;justify-content:space-between;gap:12px 24px;padding:14px 16px;border:1px solid var(--line);border-radius:8px;background:var(--well)}.offer>div:first-child{min-width:0;overflow-wrap:anywhere}.capped{margin-top:var(--s5)}.capped .seg{min-width:190px}
+.kinds>.seg{max-width:460px;margin-bottom:var(--s4)}.k-machines,.k-azure,.k-aws{display:none}.kinds:has(#k-machines:checked) .k-machines,.kinds:has(#k-azure:checked) .k-azure,.kinds:has(#k-aws:checked) .k-aws{display:grid;gap:var(--s3);justify-items:start}.kinds>div>:is(ul,ol,p,.note,.clone,details){width:100%}.alt[open]{display:grid;gap:var(--s2);justify-items:start}
+.code2{display:grid;grid-template-columns:auto 1fr auto;gap:var(--s4) var(--s5);align-items:end;padding:18px 20px;border:1px solid var(--line);border-radius:8px;background:var(--well)}.code2 p{margin-bottom:8px}.code2.pair{grid-template-columns:minmax(0,1fr) minmax(0,1.4fr);align-items:start}.code2.pair form{display:grid;gap:var(--s3);justify-items:start}.code2 .f{width:100%}.ucode{display:block;font:650 26px/1.3 var(--mono);letter-spacing:.06em;user-select:all;-webkit-user-select:all}
 
 @container page (max-width:1130px){.cols{grid-template-columns:minmax(0,1fr) 264px;gap:var(--s5)}}
 @container page (max-width:1080px){.credit{grid-template-columns:minmax(0,1fr) 250px;gap:var(--s5)}.guard{padding-left:var(--s5)}.work{grid-template-columns:270px minmax(0,1fr)}.try{padding:18px}.rule{grid-template-columns:36px minmax(0,1fr) auto}.to{grid-column:2;grid-row:2}.to .mono{display:inline;margin-left:8px}.rule .go{grid-column:3;grid-row:1}}
 @container page (max-width:930px){.cols{grid-template-columns:minmax(0,1fr)}.side{grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--s5);grid-row:1}}
 @container page (max-width:760px){.side{grid-template-columns:minmax(0,1fr);grid-row:auto}.flow{grid-template-columns:minmax(0,1fr);padding:0 16px}
 .stage{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 12px;padding:14px 0;align-items:center}.stage+.stage{border-left:0;border-top:1px solid var(--line)}.stage+.stage::before{left:2px;top:-5px;rotate:135deg}
-.stage .fig{font-size:20px;margin:0}.cells{grid-column:1/-1;margin:4px 0}.stage p{grid-column:1/-1}
+.stage .fig{font-size:20px;margin:0}.cells{grid-column:1/-1;margin:4px 0}.stage p{grid-column:1/-1}.burst a{display:inline-block;padding-block:10px;margin-block:-10px}
 .note{flex-wrap:wrap}.note p{flex-basis:100%}.setup{padding:12px 16px 4px}.setup .sec>.dim{order:0;flex-basis:auto}.setup ol{grid-template-columns:minmax(0,1fr)}
 .credit{grid-template-columns:minmax(0,1fr);padding:18px 16px}.guard{border-left:0;border-top:1px solid var(--line);padding:16px 0 0}.scale{flex-direction:column;gap:6px}.scale>span{order:-1;align-self:flex-end}
 .work{grid-template-columns:minmax(0,1fr)}.try{border-right:0;border-bottom:1px solid var(--line);border-radius:8px 8px 0 0;padding:16px}.rule{padding-inline:12px 8px;gap:4px 12px}.skip-r::before,.hit::before{left:27px}.rule+.rule::after,.else::after{left:60px}.else{padding-inline:12px;gap:12px}.to .mono{display:block;margin-left:0}
@@ -205,6 +219,7 @@ td .ln2{display:flex;justify-content:space-between;gap:10px;margin-bottom:5px}.l
 @container page (max-width:760px){.items>li,.quad,.ruling{grid-template-columns:minmax(0,1fr)}.items>li{padding:16px}.btns{justify-content:flex-start}.btns .st{flex-basis:100%;margin:0}.note.hold{flex-wrap:nowrap;align-items:flex-start}.note.hold p{flex-basis:0}.box{padding:16px}.langs{grid-template-columns:minmax(0,1fr)}.langs>div{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px;padding:12px 16px}.langs h3{flex:1}.langs>div+div{border-left:0;border-top:1px solid var(--line)}}
 @container page (max-width:760px){.hop{grid-template-columns:minmax(0,1fr)}.hop a{display:flex;align-items:center;justify-content:space-between;min-height:44px;padding:8px 16px}.hop a+a{border-left:0;border-top:1px solid var(--line)}.conn>header,.conn footer{padding-inline:16px}.conn .fields:not(.tri){grid-template-columns:minmax(0,1fr)}.conn footer .btn{flex:1 1 100%}.btns.start .btn{flex:1 1 180px}}
 @container page (max-width:560px){.modes,.fields.tri{grid-template-columns:minmax(0,1fr)}.stats{grid-template-columns:1fr 1fr;padding:0}.stats>div{padding:14px 16px}.stats>div:first-child{grid-column:1/-1}.stats>div+div{border-left:0;border-top:1px solid var(--line)}.stats>div:last-child{border-left:1px solid var(--line)}}
+@container page (max-width:760px){.step>summary{grid-template-columns:32px minmax(0,1fr) 16px;padding:12px 16px}.step>summary>.dim{grid-column:2;grid-row:2;text-align:left;font-size:13px}.step>summary::after{grid-column:3;grid-row:1}.step .in{padding:4px 16px 18px}.pairs2,.half,.code2,.code2.pair{grid-template-columns:minmax(0,1fr)}.spec{grid-template-columns:1fr 1fr;justify-content:stretch}.offer{flex-wrap:wrap}.rows summary,.alt summary{padding-block:12px}.kinds>.seg{max-width:none}.kinds .seg :is(label,button){min-height:44px}}
 @container tbl (max-width:960px){.x2{display:none}}
 @container tbl (min-width:721px) and (max-width:1000px){.crs .x2{display:none}}
 @container tbl (max-width:800px){.act .sku,.x1{display:none}}
@@ -237,6 +252,20 @@ td .ln2{display:flex;justify-content:space-between;gap:10px;margin-bottom:5px}.l
 .dock{position:fixed;inset:auto 0 0;z-index:6;display:grid;grid-template-columns:repeat(6,minmax(0,1fr));background:var(--rail);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom)}
 .dock a{position:relative}.dock em{position:absolute;top:4px;left:calc(50% + 5px);min-width:16px;padding:0 4px;font-size:11px;line-height:16px}.dock a,.dock summary{display:grid;justify-items:center;align-content:center;gap:3px;height:56px;font-size:12px;text-decoration:none;color:var(--dim);cursor:pointer;list-style:none}.dock summary::-webkit-details-marker{display:none}.dock [aria-current],.more[open] summary{color:var(--gold-ink);font-weight:600}.more[open] summary::before{content:"";position:fixed;inset:0 0 var(--dock);background:#0006}}
 """
+
+/// The live strip's own sheet. It reloads every few seconds, so it carries no more than it draws.
+const LIVE_CSS: str = """
+*{box-sizing:border-box}body{margin:0;background:var(--panel);color:var(--ink);font:13.5px/1.4 var(--sans);font-variant-numeric:tabular-nums}
+ul,p{margin:0;padding:0;list-style:none}a{color:inherit;text-underline-offset:3px}a:focus-visible{outline:2px solid var(--gold-ink);outline-offset:2px}
+.now{display:flex;flex-wrap:wrap;align-items:center;gap:6px 18px;padding:12px 16px}.now b{font-size:17px;font-weight:600;letter-spacing:-.01em}.now time{margin-left:auto}
+.dim{color:var(--dim)}.warn{color:var(--warn);font-weight:600}
+.cells{display:flex;gap:3px;height:16px}.cells i{width:12px;border-radius:3px;background:var(--local)}.cells i.o{background:none;box-shadow:inset 0 0 0 1.5px var(--ctl)}.cells hr{width:6px;margin:0;border:0}.cells u{display:none}
+li{display:flex;gap:4px 14px;align-items:baseline;padding:0 16px;border-top:1px solid var(--line)}li a{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:550;padding-block:9px}li span{white-space:nowrap}
+@media (max-width:480px){.now time{margin-left:0}li a{padding-block:13px}}
+"""
+
+/// Running jobs named on the live strip before the rest become a count.
+const LIVE_ROWS: u64 = 4
 
 /// Metered runs listed on `/github`; the totals at the top cover the whole month.
 const USAGE_ROWS: u64 = 20
@@ -721,6 +750,143 @@ pub fn render_overview_v2(badges: RailBadges, snap: core.DashboardSnapshot, repo
     close_main(mut b)
     dry_run_drawer(mut b)
     new_repo_drawer(mut b)
+    close_page(mut b)
+}
+
+/// What the Mac app needs to know, as plain facts. `mode` is `developer` or `mini-server`;
+/// `hub_state` is `off`, `paired` or `behind`. `alert` is one line that needs a person, or empty.
+pub struct ShellStateView {
+    pub ready: bool = true
+    pub slots_busy: i64 = 0
+    pub slots_total: i64 = 0
+    pub jobs_waiting: i64 = 0
+    pub mode: str = "developer"
+    pub hub_state: str = "off"
+    pub hub_synced_ago: str = ""
+    pub decisions: i64 = 0
+    pub alert: str = ""
+    pub alert_url: str = ""
+    pub setup_done: bool = true
+}
+
+@derive(std.Json)
+priv struct ShellItem {
+    title: str
+    url: str
+}
+
+@derive(std.Json)
+priv struct ShellState {
+    schema: i64
+    icon: str
+    pill: str
+    title: str
+    lines: Vec<str>
+    menu: Vec<ShellItem>
+    stay_awake: bool
+    open_url: str
+    refresh_secs: i64
+}
+
+/// Route `GET /shell/state`: everything the Mac app draws. The app holds no rules of its own, so
+/// the icon, the words, the menu and whether to keep the Mac awake are all settled here.
+/// `icon` is `idle`, `busy`, `waiting`, `attention` or `starting`. Menu addresses are portal paths.
+pub fn render_shell_state_json(s: ShellStateView) -> str {
+    let busy = nat(s.slots_busy)
+    let total = nat(s.slots_total)
+    let waiting = nat(s.jobs_waiting)
+    let decisions = nat(s.decisions)
+    let icon = if !s.ready { "starting" } else if !s.alert.is_empty() { "attention" } else if waiting > 0 { "waiting" } else if busy > 0 { "busy" } else { "idle" }
+    let title = match icon {
+        "starting" => "Starting Ichor"
+        "attention" => s.alert.clone()
+        "waiting" => "${count_text(waiting, "job", "jobs")} waiting"
+        "busy" => "${count_text(busy, "job", "jobs")} running"
+        _ => "Ready"
+    }
+    let lines: Vec<str> = []
+    let menu: Vec<ShellItem> = []
+    if s.ready {
+        lines.push(if total == 0 { "No slots yet" } else { "$busy of ${count_text(total, "slot", "slots")} busy" })
+        lines.push(match s.hub_state {
+            "paired" => if s.hub_synced_ago.is_empty() { "Paired with ichor.run" } else { "Synced to ichor.run ${s.hub_synced_ago}" }
+            "behind" => "Waiting to sync to ichor.run"
+            _ => "Not paired with ichor.run"
+        })
+        if !s.alert.is_empty() && !s.alert_url.is_empty() { menu.push(ShellItem { title: "Fix this", url: s.alert_url.clone() }) }
+        if !s.setup_done { menu.push(ShellItem { title: "Finish setup", url: "/onboarding" }) }
+        if decisions > 0 { menu.push(ShellItem { title: "Decide on ${count_text(decisions, "check", "checks")}", url: "/ci" }) }
+        menu.push(ShellItem { title: "Open Ichor", url: "/" })
+        menu.push(ShellItem { title: "Repos", url: "/repos" })
+        menu.push(ShellItem { title: "Settings", url: "/settings" })
+    }
+    std.json.encode(ShellState {
+        schema: 1,
+        icon,
+        pill: if busy > 0 && total > 0 { "$busy/$total" } else { "" },
+        title,
+        lines,
+        menu,
+        stay_awake: s.ready && (s.mode == "mini-server" || busy > 0),
+        open_url: if s.setup_done { "/" } else { "/onboarding" },
+        refresh_secs: if s.ready && busy + waiting == 0 { 15 } else { 5 },
+    })
+}
+
+/// Slots, the queue and running jobs as a small document that reloads itself every 5 seconds.
+/// Put it in an `<iframe>`: only the frame reloads, so a half-filled form around it is left alone.
+/// A visitor who is not signed in sees counts and no job names.
+pub fn render_live_strip_fragment(snap: core.DashboardSnapshot, v: ViewerContext, now_s: i64) -> str {
+    let b = std.bytes.Bytes.with_capacity(8_192)
+    b.push_str("<!doctype html><html lang=\"en\"")
+    if v.theme == "light" || v.theme == "dark" { b.push_str(" data-theme=\"${v.theme}\"") }
+    b.push_str("><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"refresh\" content=\"5\"><title>Live jobs</title><style>")
+    b.push_str(TOKENS)
+    b.push_str(LIVE_CSS)
+    b.push_str("</style></head><body><div class=\"now\">")
+    let slots: u64 = 0
+    let busy: u64 = 0
+    for n in snap.nodes {
+        if !n.online { continue }
+        slots += n.max_slots
+        busy += std.num.min(n.active_slots, n.max_slots)
+    }
+    let waiting: u64 = 0
+    for j in snap.jobs {
+        if job_phase(j.status) == 0 { waiting += 1 }
+    }
+    let live: u64 = 0
+    let cloud: u64 = 0
+    for r in snap.runners {
+        if !r.state.is_active() { continue }
+        live += 1
+        if !(r.provider is .Local) { cloud += 1 }
+    }
+    if slots == 0 {
+        b.push_str("<b>No machine is online</b>")
+    } else {
+        b.push_str("<p><b>$busy of $slots</b> ${if slots == 1 { "slot" } else { "slots" }} busy</p><div class=\"cells\" aria-hidden=\"true\">")
+        machine_cells(mut b, snap.nodes, busy, slots)
+        b.push_str("</div>")
+    }
+    b.push_str(if waiting > 0 { "<span class=\"warn\">$waiting waiting</span>" } else { "<span class=\"dim\">Nothing waiting</span>" })
+    if cloud > 0 { b.push_str("<span>$cloud in the cloud</span>") }
+    if now_s > 0 { b.push_str("<time class=\"dim\">${format_at(now_s, "%H:%M:%S")} UTC</time>") }
+    b.push_str("</div>")
+    if v.authenticated && live > 0 {
+        let shown: u64 = 0
+        b.push_str("<ul>")
+        for r in snap.runners {
+            if !r.state.is_active() || shown == LIVE_ROWS { continue }
+            shown += 1
+            b.push_str("<li><a target=\"_top\" href=\"/#r-${url_part(r.id, false)}\">")
+            escape_into(mut b, runner_title(r, snap.jobs))
+            let age = if now_s > r.created_at_s { (now_s - r.created_at_s).to_u64() } else { 0 }
+            b.push_str("</a><span class=\"dim\">${runner_place(r, snap.pools)}</span><span>${state_name(r.state)} ${format_duration(age)}</span></li>")
+        }
+        if live > shown { b.push_str("<li><a target=\"_top\" href=\"/\">${live - shown} more running</a></li>") }
+        b.push_str("</ul>")
+    }
     close_page(mut b)
 }
 
@@ -1943,6 +2109,7 @@ priv fn open_head(mut b: std.bytes.Bytes, title: str, theme: str) {
     b.push_str(" - ichor</title>")
     b.push_str(ICON)
     b.push_str("<style>")
+    b.push_str(TOKENS)
     b.push_str(CSS)
     b.push_str("</style></head>")
 }
@@ -2778,11 +2945,13 @@ priv fn incident(mut b: std.bytes.Bytes, snap: core.DashboardSnapshot, now_s: i6
 
 priv fn flow_strip(mut b: std.bytes.Bytes, snap: core.DashboardSnapshot, v: ViewerContext) {
     let waiting: u64 = 0
+    let movable = false
     let why: str = "Nothing is waiting"
     for j in snap.jobs {
         if job_phase(j.status) == 0 {
             if waiting == 0 { why = waiting_reason(j, snap) }
             waiting += 1
+            if core.parse_job_requirements(j.labels_csv.split(","), j.job_name).os != "macos" { movable = true }
         }
     }
     b.push_str("<section class=\"panel flow\" aria-label=\"Where work is running, in the order jobs are routed\"><div class=\"stage\"><h3>Waiting</h3><strong class=\"fig\">$waiting</strong><div class=\"cells\" aria-hidden=\"true\">")
@@ -2792,7 +2961,13 @@ priv fn flow_strip(mut b: std.bytes.Bytes, snap: core.DashboardSnapshot, v: View
     if waiting == 0 { b.push_str("<u></u>") }
     b.push_str("</div><p class=\"dim sm\">")
     escape_into(mut b, why)
-    b.push_str("</p></div>")
+    b.push_str("</p>")
+    if movable && !cloud_ready(snap, v) {
+        b.push_str("<p class=\"sm burst\">${count_text(waiting, "job", "jobs")} waiting. Add Azure/AWS Spot in 2 clicks, or enable Ichor Cloud Burst.")
+        if v.is_admin { b.push_str(" <a href=\"/policy#connections\">Set it up</a>") }
+        b.push_str("</p>")
+    }
+    b.push_str("</div>")
 
     let slots: u64 = 0
     let busy: u64 = 0
@@ -2806,24 +2981,7 @@ priv fn flow_strip(mut b: std.bytes.Bytes, snap: core.DashboardSnapshot, v: View
         if n.max_slots > 0 && n.active_slots >= n.max_slots { full = short_name(n.name) }
     }
     b.push_str("<div class=\"stage\"><h3>Your machines</h3><strong class=\"fig\">$busy <small>of ${count_text(slots, "slot", "slots")}</small></strong><div class=\"cells\" aria-hidden=\"true\">")
-    if slots == 0 {
-        b.push_str("<u></u>")
-    } else if slots <= CELL_LIMIT {
-        let first = true
-        for n in snap.nodes {
-            if !n.online { continue }
-            if !first { b.push_str("<hr>") }
-            first = false
-            for i in 0..n.max_slots {
-                b.push_str(if i < n.active_slots { "<i></i>" } else { "<i class=\"o\"></i>" })
-            }
-        }
-    } else {
-        for _ in 0..std.num.min(busy, CELL_LIMIT) {
-            b.push_str("<i></i>")
-        }
-        b.push_str("<u></u>")
-    }
+    machine_cells(mut b, snap.nodes, busy, slots)
     b.push_str("</div><p class=\"dim sm\">")
     if online == 0 {
         b.push_str("No machine is online")
@@ -2839,6 +2997,37 @@ priv fn flow_strip(mut b: std.bytes.Bytes, snap: core.DashboardSnapshot, v: View
     cloud_stage(mut b, snap, .Azure, "Azure Spot", snap.costs.active_azure_runners, v.azure_connected)
     cloud_stage(mut b, snap, .Aws, "AWS Spot", snap.costs.active_aws_runners, v.aws_connected)
     b.push_str("</section>")
+}
+
+/// Whether a job that finds every machine full has somewhere else to go.
+priv fn cloud_ready(snap: core.DashboardSnapshot, v: ViewerContext) -> bool {
+    if v.azure_connected || v.aws_connected { return true }
+    for p in snap.pools {
+        if p.provider is .Managed && p.enabled { return true }
+    }
+    false
+}
+
+/// One square per slot, grouped by machine. A fleet past the limit shows only what is busy.
+priv fn machine_cells(mut b: std.bytes.Bytes, nodes: Vec<core.LocalNode>, busy: u64, slots: u64) {
+    if slots == 0 {
+        b.push_str("<u></u>")
+    } else if slots <= CELL_LIMIT {
+        let first = true
+        for n in nodes {
+            if !n.online { continue }
+            if !first { b.push_str("<hr>") }
+            first = false
+            for i in 0..n.max_slots {
+                b.push_str(if i < n.active_slots { "<i></i>" } else { "<i class=\"o\"></i>" })
+            }
+        }
+    } else {
+        for _ in 0..std.num.min(busy, CELL_LIMIT) {
+            b.push_str("<i></i>")
+        }
+        b.push_str("<u></u>")
+    }
 }
 
 /// Counts Spot only. On-Demand is a fallback with its own price, so it gets its own words.
@@ -3808,7 +3997,7 @@ priv fn code_tab(mut b: std.bytes.Bytes, repo: RepoCardView, href: str, current_
     }
     ref_picker(mut b, href, "code", current_ref, current_path, branches)
     if !blob.is_empty() || tree.is_empty() {
-        blob_view(mut b, blob)
+        blob_view(mut b, blob, "")
         return
     }
     let q = "$href?tab=code&amp;ref=${url_part(current_ref, false)}&amp;path="
@@ -3832,7 +4021,9 @@ priv fn code_tab(mut b: std.bytes.Bytes, repo: RepoCardView, href: str, current_
     }
 }
 
-priv fn blob_view(mut b: std.bytes.Bytes, text: str) {
+/// Lines are numbered links. `copy_href` adds a "Copy into..." link to the line that is picked;
+/// it is markup-safe and takes the line number at its end. Empty leaves the links out.
+priv fn blob_view(mut b: std.bytes.Bytes, text: str, copy_href: str) {
     if text.is_empty() {
         empty(mut b, "This file is empty.")
         return
@@ -3850,6 +4041,7 @@ priv fn blob_view(mut b: std.bytes.Bytes, text: str) {
         let n = i + 1
         b.push_str("<tr id=\"L$n\"><td class=\"ln\"><a href=\"#L$n\">$n</a></td><td>")
         escape_into(mut b, lines[i])
+        if !copy_href.is_empty() { b.push_str("<a class=\"cp\" href=\"$copy_href$n\">Copy into...</a>") }
         b.push_str("</td></tr>")
     }
     b.push_str("</tbody></table></div>")
@@ -4531,6 +4723,7 @@ priv fn provider_class(k: core.ProviderKind) -> str {
         .Local => ""
         .Azure => "az"
         .Aws => "aw"
+        .Managed => "az"
     }
 }
 
@@ -4539,6 +4732,7 @@ priv fn provider_name(k: core.ProviderKind) -> str {
         .Local => "Local"
         .Azure => "Azure"
         .Aws => "AWS"
+        .Managed => "Ichor Cloud"
     }
 }
 

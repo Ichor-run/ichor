@@ -1,0 +1,224 @@
+namespace ichor_sync
+
+priv struct CheckedObjects {
+    paths: Map<str, str> = Map.new()
+    git_bytes: i64 = 0
+    lfs_bytes: i64 = 0
+    largest: i64 = 0
+}
+
+priv fn checked_object(mut s: HubStore, pool: str, digest: str, kind: str, size: i64, mut objects: CheckedObjects) -> str needs { std.sys.Fs } fails { forge.Error } {
+    if !forge.valid_oid(digest) || size < 0 { fail invalid("invalid object reference") }
+    let row = query(mut s.db, """
+SELECT disk_path FROM hub_objects WHERE pool_id=? AND digest=? AND kind=? AND size_bytes=? AND state IN ('staged','live')
+""", [txt(pool), txt(digest), txt(kind), num(size)])?
+    if row.is_empty() { fail invalid("missing or deleting object") }
+    let file = field(row, 0)
+    let meta = std.sys.Fs.stat(file) ?? fail invalid("missing object data")
+    if !(meta.kind is .File) || meta.len != size.to_u64() { fail invalid("wrong object size") }
+    objects.paths.insert(digest.clone(), file.clone())
+    file
+}
+
+priv fn assemble(mut s: HubStore, pool: str, b: sync_protocol.BundleManifest, file: str, mut objects: CheckedObjects) needs { std.sys.Fs, netffi.RawNet } fails { forge.Error, std.sys.IoError } {
+    if b.total_bytes <= 0 || b.chunks.is_empty() || (b.kind is .Full) != b.prereq_oids.is_empty() { fail invalid("invalid bundle") }
+    let out = std.sys.Fs.open(file, .CreateNew)?
+    defer { let _ = try std.sys.Fs.close(move out) }
+    let offset = 0i64
+    for chunk in b.chunks {
+        if chunk.offset != offset || chunk.length <= 0 || chunk.length > 104_857_600 || chunk.length > b.total_bytes - offset {
+            fail invalid("invalid chunk bounds")
+        }
+        let source = checked_object(mut s, pool, chunk.sha256, "git", chunk.length, mut objects)?
+        let bytes = std.sys.Fs.read(source)?
+        if netffi.hex_encode(std.crypto.sha256(bytes)) != chunk.sha256 { fail invalid("corrupt chunk") }
+        std.sys.Fs.write_all(out, bytes)?
+        offset += chunk.length
+    }
+    if offset != b.total_bytes || file_hash(file)? != b.bundle_sha256 { fail invalid("bundle hash mismatch") }
+    if objects.git_bytes > 9_223_372_036_854_775_807 - offset { fail invalid("bundle size overflow") }
+    objects.git_bytes += offset
+}
+
+priv fn scratch(s: HubStore) -> str needs { std.sys.Fs, netffi.RawNet } fails { forge.Error } {
+    let dir = "${s.objects}/${random_id()?}"
+    std.sys.Fs.create_dir_mode(dir, 448) catch { _ => fail invalid("cannot create validation directory") }
+    dir
+}
+
+priv fn reconstruct(mut s: HubStore, m: sync_protocol.SnapshotManifest, repo: str, mut objects: CheckedObjects) needs { std.sys.Fs, netffi.RawNet } fails { forge.Error } {
+    if m.bundles.is_empty() || !(m.bundles[0].kind is .Full) { fail invalid("missing full bundle") }
+    let pool = pool_for(mut s, m.repo_id)?
+    let format = if m.projection.head_oid.len() == 64 { "sha256" } else { "sha1" }
+    let _ = git(repo, ["init", "--bare", "--quiet", "--object-format=$format", "--initial-branch=${m.projection.default_branch}"])?
+    let tips: Map<str, str> = Map.new()
+    for i in 0..m.bundles.len() {
+        let b = m.bundles[i]
+        if i > 0 && !(b.kind is .Delta) { fail invalid("expected incremental bundle") }
+        for oid in b.prereq_oids {
+            if !valid_git_oid(oid) { fail invalid("invalid prerequisite") }
+            let _ = git(repo, ["cat-file", "-e", "${oid}^{commit}"])?
+        }
+        let file = "$repo/$i.bundle"
+        assemble(mut s, pool, b, file, mut objects) catch { std.sys.IoError { .. } => fail invalid("cannot assemble bundle"), _ => ? }
+        let update = import_bundles(repo, [file.clone()])?
+        for name in update.keys_view() {
+            let oid = update.get(name) ?? fail invalid("invalid advertised ref")
+            let _ = git(repo, ["update-ref", "--no-deref", name.clone(), oid.clone()])?
+            tips.insert(name.clone(), oid)
+        }
+        let _ = try std.sys.Fs.remove(file)
+    }
+    let seen: Set<str> = Set.new()
+    for ref in m.refs {
+        if !exported_name(ref.name) || !seen.insert(ref.name.clone()) || ref.generation < 1 { fail invalid("invalid manifest ref") }
+        let _ = git(repo, ["check-ref-format", ref.name.clone()])?
+        if ref.tombstone {
+            if !ref.oid.is_empty() { fail invalid("invalid tombstone") }
+            if tips.contains(ref.name) { let _ = git(repo, ["update-ref", "-d", ref.name.clone()])? }
+        } else if !valid_git_oid(ref.oid) || (tips.get(ref.name) ?? "") != ref.oid { fail invalid("bundle ref mismatch") }
+    }
+    for name in tips.keys_view() { if !seen.contains(name) { fail invalid("unlisted ref") } }
+    if checked_tip(repo, "refs/heads/${m.projection.default_branch}")? != m.projection.head_oid { fail invalid("head mismatch") }
+    let _ = git(repo, ["fsck", "--strict", "--no-dangling"])?
+}
+
+priv fn verify_history(repo: str, m: sync_protocol.SnapshotManifest, old: [sync_protocol.RefEntry], expected: [sync_protocol.RefEntry]) -> i64 needs { netffi.RawNet } fails { forge.Error } {
+    if old.len() != expected.len() { fail invalid("expected refs incomplete") }
+    let before: Map<str, sync_protocol.RefEntry> = Map.new()
+    for ref in old { before.insert(ref.name.clone(), ref.clone()) }
+    let checked: Set<str> = Set.new()
+    for ref in expected {
+        let prev = before.get(ref.name) ?? fail invalid("unexpected base ref")
+        if !checked.insert(ref.name.clone()) || prev.oid != ref.oid || prev.generation != ref.generation || prev.tombstone != ref.tombstone {
+            fail invalid("stale ref")
+        }
+    }
+    for ref in m.refs {
+        if before.remove(ref.name) is .Some(prev) {
+            let changed = prev.oid != ref.oid || prev.tombstone != ref.tombstone
+            if ref.generation != prev.generation + (if changed { 1 } else { 0 }) { fail invalid("invalid ref generation") }
+            if changed && !prev.tombstone && !ref.tombstone {
+                if !ref.name.starts_with("refs/heads/") || !is_ancestor(repo, prev.oid, ref.oid)? { fail invalid("protected ref rewind") }
+            }
+        } else if ref.generation != 1 || ref.tombstone { fail invalid("invalid new ref") }
+        if !ref.tombstone && !scan_tip(repo, ref.oid)?.is_empty() { fail invalid("secret in snapshot") }
+    }
+    if before.len() != 0 { fail invalid("missing ref or tombstone") }
+    let ids = git(repo, ["rev-list", "--objects", "--no-object-names", "--branches", "--tags"])?
+    let sizes = git(repo, ["cat-file", "--batch-check=%(objecttype) %(objectsize)"], ids)?
+    let largest = 0i64
+    for line in sizes.lines() {
+        if line.starts_with("blob ") {
+            let size = line[5..line.len()].clone()
+            largest = std.num.max(largest, std.num.parse_i64(size) ?? fail invalid("unreadable blob size"))
+        }
+    }
+    largest
+}
+
+priv fn validate_base(mut s: HubStore, p: sync_protocol.PublishProposal, now_s: i64) -> Vec<sync_protocol.RefEntry> needs { std.sys.Fs } fails { forge.Error } {
+    let m = p.manifest
+    let l = p.lease
+    if l.repo_id != m.repo_id || l.node_id != m.home_node_id || l.epoch != m.epoch || now_s < 0 || l.expires_at <= now_s {
+        fail invalid("invalid or expired lease")
+    }
+    let row = query(mut s.db, """
+SELECT r.current_epoch,r.lease_until,r.published_seq,r.published_root,r.manifest_json
+FROM hub_repos r JOIN hub_nodes n ON n.node_id=r.home_node_id AND n.owner=r.owner
+WHERE r.repo_id=? AND r.owner=? AND r.name=? AND r.visibility=? AND r.home_node_id=?
+""", [txt(m.repo_id), txt(m.owner), txt(m.name), txt(m.visibility), txt(l.node_id)])?
+    if row.is_empty() || number(row, 0) != l.epoch || number(row, 1) != l.expires_at { fail invalid("stale lease") }
+    if m.seq <= 0 || m.seq - 1 != number(row, 2) || m.base_root != field(row, 3) { fail invalid("stale base") }
+    if m.seq == 1 { return [] }
+    let prior = std.json.decode<sync_protocol.SnapshotManifest>(field(row, 4)) ?? fail invalid("invalid base snapshot")
+    if prior.projection.default_branch != m.projection.default_branch { fail invalid("protected default branch changed") }
+    prior.refs.clone()
+}
+
+priv fn check_quota(mut s: HubStore, m: sync_protocol.SnapshotManifest, objects: CheckedObjects, now_s: i64) needs { std.sys.Fs } fails { forge.Error } {
+    let q = query(mut s.db, "SELECT max_file_bytes,max_repo_bytes,max_lfs_bytes,sync_per_minute,bucket,sync_count FROM hub_account_quotas WHERE owner=?", [txt(m.owner)])?
+    let count = if number(q, 4) == now_s / 60 { number(q, 5) } else { 0 }
+    let used = query(mut s.db, "SELECT SUM(lfs_bytes) FROM hub_repos WHERE owner=? AND repo_id<>?", [txt(m.owner), txt(m.repo_id)])?
+    if q.is_empty() || count >= number(q, 3) || objects.largest > number(q, 0) ||
+        objects.git_bytes > number(q, 1) || objects.lfs_bytes > number(q, 1) - objects.git_bytes ||
+        objects.lfs_bytes > number(q, 2) - number(used, 0) { fail invalid("account quota exceeded") }
+    let _ = write(mut s.db, "UPDATE hub_account_quotas SET bucket=?,sync_count=? WHERE owner=?", [num(now_s / 60), num(count + 1), txt(m.owner)])?
+}
+
+priv fn journal_leaves(mut s: HubStore, id: str) -> Vec<str> needs { std.sys.Fs } fails { forge.Error } {
+    let rows = query(mut s.db, "SELECT leaf_hash FROM hub_journal WHERE repo_id=? ORDER BY seq", [txt(id)])?
+    let leaves: Vec<str> = []
+    for i in 0..rows.len() { leaves.push(field(rows, 0, i)) }
+    leaves
+}
+
+pub fn HubStore.consistency_proof(mut s: HubStore, repo_id: str, old_size: u64) -> Vec<str> needs { std.sys.Fs } fails { forge.Error } {
+    let leaves = journal_leaves(mut s, repo_id)?
+    if old_size > leaves.len() { fail invalid("future journal size") }
+    sync_protocol.build_consistency_proof(leaves, old_size)
+}
+
+priv fn append_head(mut s: HubStore, move m: sync_protocol.SnapshotManifest, objects: CheckedObjects, now_s: i64) -> sync_protocol.PublishReceipt needs { std.sys.Fs } fails { forge.Error } {
+    let record = sync_protocol.canonical_record(m)
+    let leaf = sync_protocol.merkle_leaf_hash(record)
+    let leaves = journal_leaves(mut s, m.repo_id)?
+    if leaves.len().to_i64() != m.seq - 1 || (!leaves.is_empty() && sync_protocol.compute_merkle_root(leaves) != m.base_root) {
+        fail invalid("journal base mismatch")
+    }
+    leaves.push(leaf.clone())
+    let root = sync_protocol.compute_merkle_root(leaves)
+    if root.is_empty() || (!m.journal_root.is_empty() && root != m.journal_root) { fail invalid("journal root mismatch") }
+    m.journal_root = root.clone()
+    let changed = write(mut s.db, """
+UPDATE hub_repos SET published_seq=?,published_root=?,manifest_json=?,projection_json=?,git_bytes=?,lfs_bytes=?,updated_at=?
+WHERE repo_id=? AND current_epoch=? AND published_seq=? AND published_root=? AND home_node_id=?
+""", [num(m.seq), txt(root), txt(std.json.encode(m)), txt(std.json.encode(m.projection)), num(objects.git_bytes),
+        num(objects.lfs_bytes), num(now_s), txt(m.repo_id), num(m.epoch), num(m.seq - 1), txt(m.base_root), txt(m.home_node_id)])?
+    if changed != 1 { fail invalid("stale publication") }
+    let _ = write(mut s.db, "INSERT INTO hub_journal VALUES(?,?,?,?,?,?,?)",
+        [txt(m.repo_id), num(m.seq), num(m.epoch), txt(record), txt(leaf), txt(root), num(now_s)])?
+    let sig = sync_protocol.sign_tree_head(s.signing_key, m.repo_id, m.seq, m.epoch, root)
+    sync_protocol.PublishReceipt { ok: true, seq: m.seq, epoch: m.epoch, journal_root: root, tree_head_sig: sig }
+}
+
+priv fn publish(mut s: HubStore, p: sync_protocol.PublishProposal, now_s: i64) -> sync_protocol.PublishReceipt needs { std.sys.Fs, netffi.RawNet } fails { forge.Error } {
+    let old = validate_base(mut s, p, now_s)?
+    let m = p.manifest
+    let pool = pool_for(mut s, m.repo_id)?
+    let repo = scratch(s)?
+    defer { let _ = try std.sys.Fs.remove_tree(repo) }
+    let objects = CheckedObjects {}
+    reconstruct(mut s, m, repo, mut objects)?
+    objects.largest = verify_history(repo, m, old, p.expected_refs)?
+    let projection = generate_browser_projection(repo, m.projection.default_branch, m.projection.file_blobs.len())?
+    if std.json.encode(projection) != std.json.encode(m.projection) { fail invalid("projection mismatch") }
+    for obj in m.lfs_objects {
+        if objects.paths.contains(obj.oid) { fail invalid("duplicate object") }
+        let file = checked_object(mut s, pool, obj.oid, "lfs", obj.size_bytes, mut objects)?
+        if file_hash(file)? != obj.oid { fail invalid("corrupt LFS object") }
+        objects.largest = std.num.max(objects.largest, obj.size_bytes)
+        if obj.size_bytes > 9_223_372_036_854_775_807 - objects.lfs_bytes { fail invalid("LFS overflow") }
+        objects.lfs_bytes += obj.size_bytes
+    }
+    script(mut s.db, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try script(mut s.db, "ROLLBACK") }
+    let _ = validate_base(mut s, p, now_s)?
+    check_quota(mut s, m, objects, now_s)?
+    let _ = write(mut s.db, "DELETE FROM hub_object_pins WHERE repo_id=?", [txt(m.repo_id)])?
+    for digest in objects.paths.keys_view() {
+        let file = objects.paths.get(digest) ?? fail invalid("missing object")
+        let changed = write(mut s.db, """
+UPDATE hub_objects SET state='live' WHERE pool_id=? AND digest=? AND disk_path=? AND state IN ('staged','live')
+""", [txt(pool), txt(digest), txt(file)])?
+        if changed != 1 { fail invalid("object reclaimed during verification") }
+        let _ = write(mut s.db, "INSERT INTO hub_object_pins VALUES(?,?)", [txt(m.repo_id), txt(digest)])?
+    }
+    let receipt = append_head(mut s, m.clone(), objects, now_s)?
+    script(mut s.db, "COMMIT")?
+    receipt
+}
+
+pub fn commit_publication(mut store: HubStore, proposal: sync_protocol.PublishProposal, now_s: i64) -> sync_protocol.PublishReceipt needs { std.sys.Fs, netffi.RawNet } {
+    publish(mut store, proposal, now_s) catch { e => sync_protocol.PublishReceipt { error: "$e" } }
+}

@@ -46,6 +46,10 @@ priv struct PortalSettings {
     oidc_display_name: str = ""
     admins: str = ""
     default_owner: str = ""
+    machine_mode: str = ""
+    ichor_cloud_url: str = ""
+    ichor_hub_url: str = ""
+    ichor_hub_node_id: str = ""
     runtime_saved: bool = false
     enable_image_runner: bool = false
 }
@@ -104,6 +108,12 @@ pub fn effective_portal_config(cfg: PortalConfig) -> PortalConfig needs { std.sy
         live.admins = s.admins.clone()
         live.default_owner = s.default_owner.clone()
     }
+    if !s.machine_mode.is_empty() { live.machine_mode = s.machine_mode.clone() }
+    if !s.ichor_cloud_url.is_empty() { live.cloud_creds.ichor_cloud_url = s.ichor_cloud_url.clone() }
+    if !s.ichor_hub_url.is_empty() { live.ichor_hub_url = s.ichor_hub_url.clone() }
+    if !s.ichor_hub_node_id.is_empty() { live.ichor_hub_node_id = s.ichor_hub_node_id.clone() }
+    apply_secret(mut live.ichor_hub_node_token, keys, "ichor_hub_node_token")
+    apply_secret(mut live.cloud_creds.ichor_cloud_api_key, keys, "ichor_cloud_api_key")
     if s.runtime_saved { live.enable_image_runner = s.enable_image_runner }
     apply_secret(mut live.github_cfg.private_key_pem, keys, "github_private_key_pem")
     apply_secret(mut live.github_cfg.webhook_secret, keys, "github_webhook_secret")
@@ -231,7 +241,13 @@ priv fn update_section(mut s: PortalSettings, rid: u32, form: Map<str, str>, cfg
         ROUTE_CONNECTIONS_RUNTIME => {
             s.runtime_saved = true
             s.enable_image_runner = form_get(form, "enable_image_runner", "") == "1"
-            .Ok(["cache_token", "agent_token"])
+            s.ichor_cloud_url = form_get(form, "ichor_cloud_url", s.ichor_cloud_url).trim()
+            s.ichor_hub_url = form_get(form, "ichor_hub_url", s.ichor_hub_url).trim()
+            s.ichor_hub_node_id = form_get(form, "ichor_hub_node_id", s.ichor_hub_node_id).trim()
+            if !valid_issuer(s.ichor_cloud_url) || !valid_issuer(s.ichor_hub_url) {
+                return .Err("Enter valid cloud and hub URLs.")
+            }
+            .Ok(["cache_token", "agent_token", "ichor_cloud_api_key", "ichor_hub_node_token"])
         }
         _ => .Err("Unknown settings section.")
     }
@@ -242,6 +258,7 @@ priv fn contains_plain_secret(defaults: PortalConfig, keys: Map<str, str>, form:
         defaults.github_cfg.private_key_pem.clone(), defaults.github_cfg.webhook_secret.clone(), defaults.github_token.clone(),
         defaults.cloud_creds.azure_client_secret.clone(), defaults.cloud_creds.azure_ssh_public_key.clone(),
         defaults.cache_storage.azure_account_key_b64.clone(), defaults.cloud_creds.aws_secret_access_key.clone(),
+        defaults.cloud_creds.ichor_cloud_api_key.clone(), defaults.ichor_hub_node_token.clone(),
         defaults.oidc_client_secret.clone(), defaults.cache_token.clone(), defaults.agent_token.clone(),
     ]
     for name in keys.keys_view() { secrets.push(form_get(keys, name, "")) }
@@ -256,16 +273,16 @@ priv fn contains_plain_secret(defaults: PortalConfig, keys: Map<str, str>, form:
     false
 }
 
-priv fn save_section(cfg: PortalConfig, defaults: PortalConfig, user: SessionUser, rid: u32, form: Map<str, str>, mut keys: Map<str, str>)
+priv fn save_section(cfg: PortalConfig, defaults: PortalConfig, user: SessionUser, rid: u32, form: Map<str, str>, mut keys: Map<str, str>, next: str = "/settings")
     -> http.Response needs { std.sys.Fs } {
     let file = ci_file(cfg, "settings.json")
     let s = settings_file(file, PortalSettings {}) ?? return http.Response.status(503)
     let fields = match update_section(mut s, rid, form, cfg, user) {
         .Ok(names) => names
-        .Err(message) => return banner(cfg, "/settings", "err", message)
+        .Err(message) => return banner(cfg, next, "err", message)
     }
     if contains_plain_secret(defaults, keys, form, fields) {
-        return banner(cfg, "/settings", "err", "Keep credentials in secret fields only.")
+        return banner(cfg, next, "err", "Keep credentials in secret fields only.")
     }
     let changed = false
     for name in fields {
@@ -273,7 +290,7 @@ priv fn save_section(cfg: PortalConfig, defaults: PortalConfig, user: SessionUse
         let value = if name == "github_private_key_pem" { raw.replace("\r\n", "\n") } else { raw.trim() }
         let clear = form_get(form, "clear_$name", "") == "1"
         if clear && !value.is_empty() {
-            return banner(cfg, "/settings", "err", "Choose either a new value or clear the saved value, not both.")
+            return banner(cfg, next, "err", "Choose either a new value or clear the saved value, not both.")
         }
         if clear {
             let _ = keys.remove(name)
@@ -287,7 +304,7 @@ priv fn save_section(cfg: PortalConfig, defaults: PortalConfig, user: SessionUse
                 if value.contains("\r") || value.contains("\x00") ||
                     !first.starts_with("-----BEGIN ") || !first.ends_with("PRIVATE KEY-----") ||
                     !last.starts_with("-----END ") || !last.ends_with("PRIVATE KEY-----") {
-                    return banner(cfg, "/settings", "err", "Paste the entire PEM private key, including its BEGIN and END lines.")
+                    return banner(cfg, next, "err", "Paste the entire PEM private key, including its BEGIN and END lines.")
                 }
             }
             keys.insert(name.clone(), move value)
@@ -295,12 +312,12 @@ priv fn save_section(cfg: PortalConfig, defaults: PortalConfig, user: SessionUse
         }
     }
     if changed && (try write_reviewer_key(ci_file(cfg, "settings.secrets.json"), std.json.encode(keys))).is_err() {
-        return banner(cfg, "/settings", "err", "Could not save secrets.")
+        return banner(cfg, next, "err", "Could not save secrets.")
     }
     if (try std.sys.Fs.write_durable(file, std.json.encode(s), .Stable)).is_err() {
-        return banner(cfg, "/settings", "err", "Could not save settings.")
+        return banner(cfg, next, "err", "Could not save settings.")
     }
-    banner(cfg, "/settings", "ok", "Settings saved.")
+    banner(cfg, next, "ok", "Settings saved.")
 }
 
 priv fn settings_route(cfg: PortalConfig, defaults: PortalConfig, user: SessionUser, badges: RailBadges, req: http.Request, kind: str, flash: str)

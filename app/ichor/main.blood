@@ -16,6 +16,10 @@ pub fn main() -> u8 {
         }
         let cfg = portal.PortalConfig {
             reviewer,
+            home_dir: env_or("HOME", ""),
+            ichor_hub_url: env_or("ICHOR_HUB_URL", "https://ichor.run"),
+            ichor_hub_node_id: env_or("ICHOR_HUB_NODE_ID", ""),
+            ichor_hub_node_token: env_or("ICHOR_HUB_NODE_TOKEN", ""),
             loopback: env_or("ICHOR_LOOPBACK", "0") == "1",
             forge_storage: forge.ForgeStorageConfig {
                 repos_dir: "$root/repos", lfs_dir: "$root/lfs", hooks_dir: "$root/hooks", logs_dir: "$root/logs",
@@ -61,8 +65,11 @@ pub fn main() -> u8 {
                 azure_subnet_id: env_or("AZURE_SUBNET_ID", ""),
                 azure_gallery_image_id: env_or("AZURE_GALLERY_IMAGE_ID", ""),
                 azure_ssh_public_key: env_or("AZURE_SSH_PUBLIC_KEY", ""),
+                ichor_cloud_url: env_or("ICHOR_CLOUD_URL", ""),
+                ichor_cloud_api_key: env_or("ICHOR_CLOUD_API_KEY", ""),
                 aws_access_key_id: env_or("AWS_ACCESS_KEY_ID", ""),
                 aws_secret_access_key: env_or("AWS_SECRET_ACCESS_KEY", ""),
+                aws_session_token: env_or("AWS_SESSION_TOKEN", ""),
                 aws_region: env_or("AWS_REGION", "us-east-1"),
                 aws_subnet_id: env_or("AWS_SUBNET_ID", ""),
                 aws_security_group_id: env_or("AWS_SECURITY_GROUP_ID", ""),

@@ -329,3 +329,46 @@ test "agent token parent cannot mint pat child token" {
         assert child_agent.kind == "agent" && child_agent.parent_token_id == agent.id
     }
 }
+
+test "legacy repositories migrate twice and forks start with CI off" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let db = d.join("legacy.db")?
+        {
+            let legacy = bsqlite.Database.open_rw(db)?
+            defer legacy.close()
+            let _ = legacy.exec("""
+CREATE TABLE forge_repos (id TEXT PRIMARY KEY, owner TEXT, name TEXT, description TEXT, visibility TEXT,
+    default_branch TEXT, mirror_url TEXT, mirror_mode TEXT, mirror_branch_filter TEXT, disable_github_actions INTEGER,
+    merge_strategy TEXT, disk_path TEXT, created_at INTEGER, updated_at INTEGER);
+INSERT INTO forge_repos VALUES ('old','org','demo','','private','main','','none','',0,'ff','',1,1);
+""")?
+        }
+        {
+            let a = ForgeStore.open_and_migrate(db)?
+            defer a.close()
+            let old = a.list_repos()?[0]
+            assert old.ci_enabled && old.sync_mode == "local_only" && old.ref_epoch == 0
+            a.create_repo(Repo { id: "fork", owner: "team", name: "demo", fork_of_id: old.id, pool_id: "pool", home_node_id: "node" })?
+        }
+        let s = ForgeStore.open_and_migrate(db)?
+        defer s.close()
+        let .Some(forked) = s.get_repo_by_id("fork")? else {
+            assert false
+            return
+        }
+        assert !forked.ci_enabled && forked.fork_of_id == "old" && forked.pool_id == "pool" && forked.home_node_id == "node"
+        forked.ci_enabled = true
+        forked.ref_epoch = 5
+        forked.sync_mode = "private_mirror"
+        s.update_repo(forked)?
+        let .Some(updated) = s.get_repo("team", "demo")? else {
+            assert false
+            return
+        }
+        assert updated.ci_enabled && updated.ref_epoch == 5 && updated.sync_mode == "private_mirror"
+        forked.sync_mode = "invalid"
+        assert (try s.update_repo(forked)).is_err()
+    }
+}

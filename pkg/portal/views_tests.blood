@@ -167,8 +167,15 @@ priv fn seeded_snapshot() -> core.DashboardSnapshot needs { std.sys.Fs } fails {
 
 priv fn count_of(html: str, needle: str) -> u64 { html.split(needle).len() - 1 }
 
-/// Every page is one complete document with balanced tags, no script, no inline handler and no raw input.
+/// Every page is one balanced document with exactly one main part and one top heading.
 priv fn assert_document(html: str) {
+    assert_balanced(html)
+    assert count_of(html, "<h1") == 1
+    assert count_of(html, "<main") == 1
+}
+
+/// Balanced tags, no script, no inline handler and no raw input.
+priv fn assert_balanced(html: str) {
     assert html.starts_with("<!doctype html><html lang=\"en\"")
     assert html.ends_with("</body></html>")
     for tag in ["div", "section", "form", "table", "thead", "tbody", "tr", "td", "th", "span", "button", "select", "details", "summary", "fieldset", "label", "ul", "li", "pre", "p", "a", "b", "header", "nav", "aside", "main", "h1", "h2", "h3", "textarea", "code", "svg"] {
@@ -178,8 +185,6 @@ priv fn assert_document(html: str) {
     for banned in ["<script", "javascript:", " onclick=", " onchange=", " onsubmit=", "stylesheet", "src=\"http", "@import"] {
         assert !html.contains(banned)
     }
-    assert count_of(html, "<h1") == 1
-    assert count_of(html, "<main") == 1
 }
 
 /// A signed-in page: the whole rail, and `active` marked in it.
@@ -1423,5 +1428,581 @@ test "only admins get settings, in the rail, the setup steps and the page itself
                 assert !html.contains(text)
             }
         }
+    }
+}
+
+/// Copy on these pages is plain ASCII, so no typographic dash or quote can slip in.
+priv fn assert_ascii(html: str) {
+    let odd: u64 = 0
+    for i in 0..html.len() {
+        if html.byte(i) > 127 { odd += 1 }
+    }
+    assert odd == 0
+}
+
+/// Onboarding step `n`, up to the next one.
+priv fn step_of(html: str, n: u64) -> str {
+    html.split("id=\"step-$n\"")[1].split("id=\"step-${n + 1}\"")[0].clone()
+}
+
+priv fn test_hub_repo() -> HubRepoPageView {
+    HubRepoPageView {
+        owner: "acme",
+        name: "flame",
+        description: "A tiny server",
+        live: true,
+        up_days: 12,
+        license: "MIT",
+        forks: 1_214,
+        size_bytes: 4_404_019,
+        files: [HubFileRow { name: "src", kind: "tree", path: "src" }, HubFileRow { name: "README.md", kind: "blob", path: "README.md", size_bytes: 3_292 }],
+        commits: [HubCommitRow { short_sha: "4401737", summary: "Close idle sockets", author: "Robin", age: "2h ago", checks: "passed" }, HubCommitRow { short_sha: "77ab310", summary: "Try zero-copy", author: "agent/perf", age: "yesterday", checks: "failed" }, HubCommitRow { short_sha: "c0ffee1", summary: "First light", author: "Robin", age: "12 days ago" }],
+        readme_text: "# flame",
+    }
+}
+
+test "the hero page tells the whole story and offers every way to install" {
+    let html = render_ichor_hero_page(HubHeroStats { public_repos: 1_284, live_now: 1, forks: 5_902 }, [])
+    assert_document(html)
+    assert_ascii(html)
+    let words = html.split("<h1")[1].split("</h1>")[0].clone()
+    assert words.contains("Your Mac is the forge.")
+    assert words.contains("ichor.run is how")
+    assert words.contains("sees it.")
+    assert html.contains("Download Ichor.dmg")
+    assert html.contains("href=\"/download/Ichor.dmg\"")
+    assert html.contains("curl -fsSL https://ichor.run/install | sh")
+    assert html.contains("href=\"https://github.com/Ichor-run/ichor\"")
+    for part in ["Pull the cable.", "30 seconds", "100% Blood", "500 lines", "Linux and Docker", "Fork to my Ichor", "git clone https://ichor.run/", "read-only", "$$8/mo", "Zero free CI tax", "Ichor Cloud Burst", "Prepaid credit", "Tier-1 language checks", "Anti-tampering", "Code Map verdict reuse", "AI CI Reviewer"] {
+        assert html.contains(part)
+    }
+    for count in ["<b>1,284</b>public repos", "<b>1</b>live right now", "<b>5,902</b>forks"] {
+        assert html.contains(count)
+    }
+    assert count_of(html, "name=\"viewport\"") == 1
+    assert !html.contains("<form")
+    assert !html.contains(" src=\"/")
+}
+
+test "the hero page never shows a zero as a number to be proud of" {
+    let html = render_ichor_hero_page(HubHeroStats {}, [])
+    assert_document(html)
+    assert !html.contains("class=\"tell ")
+    assert !html.contains("marker-end")
+    assert !html.contains("<ul class=\"cards\">")
+    assert html.contains("No public repos to show yet.")
+    let one = render_ichor_hero_page(HubHeroStats { public_repos: 1, live_now: -4, forks: 1 }, [])
+    assert one.contains("<b>1</b>public repo</p>")
+    assert one.contains("<b>1</b>fork</p>")
+    assert count_of(one, "class=\"tell ") == 2
+}
+
+test "repo cards say live or synced and never name the machine" {
+    let html = render_ichor_hero_page(HubHeroStats {}, [
+        HubRepoCard { owner: "acme", name: "flame", description: EVIL, live: true, forks: 1 },
+        HubRepoCard { owner: "lumen", name: "tidepool", synced_ago: "3m ago", forks: 88 },
+        HubRepoCard { owner: "a\"b", name: EVIL, live: true, host_kind: "secret-host.local" },
+        HubRepoCard { owner: "o", name: "studio", live: true, host_kind: "mac-studio" },
+        HubRepoCard { owner: "o", name: "book", live: true, host_kind: "macbook" },
+        HubRepoCard { owner: "o", name: "box", live: true, host_kind: "linux" },
+        HubRepoCard { owner: "o", name: "new" },
+    ])
+    assert_document(html)
+    let cards = html.split("<ul class=\"cards\">")[1].split("</ul>")[0].clone()
+    assert count_of(cards, "<li>") == 7
+    assert cards.contains("<a href=\"/acme/flame\">")
+    assert cards.contains("<span class=\"st\">Live from a Mac mini</span><span>1 fork</span>")
+    assert cards.contains("<span class=\"st copy\">Synced copy, 3m ago</span><span>88 forks</span>")
+    assert cards.contains("<span class=\"st\">Live from a home server</span>")
+    assert cards.contains("Live from a Mac Studio")
+    assert cards.contains("Live from a MacBook")
+    assert cards.contains("Live from a Linux machine")
+    assert cards.contains("<span class=\"st copy\">Synced copy</span>")
+    assert !html.contains("secret-host")
+    assert cards.contains(EVIL_SAFE)
+    assert !cards.contains("href=\"/a\"b")
+}
+
+test "a hub repo page offers fork, open and both clone commands" {
+    let html = render_hub_repo_page(test_hub_repo())
+    assert_document(html)
+    assert_ascii(html)
+    assert_form(html, "/hub/acme/flame/fork", [])
+    assert html.contains("<form method=\"post\" action=\"/hub/acme/flame/fork\"><button class=\"btn main\">Fork to my Ichor</button></form>")
+    assert count_of(html, "<form") == 1
+    assert html.contains("href=\"ichor://fork/acme/flame\"")
+    assert html.contains("href=\"ichor://open/acme/flame\"")
+    assert html.contains(">ichor clone acme/flame</code>")
+    assert html.contains(">git clone https://ichor.run/acme/flame.git</code>")
+    assert count_of(html, "name=\"way\"") == 2
+    assert html.contains("id=\"way-ichor\" checked>Clone with Ichor")
+    assert html.contains("<span class=\"st ok\">Live from a Mac mini, up 12 days</span>")
+    assert html.contains("<b>1,214</b> forks")
+    assert html.contains("MIT")
+    assert html.contains("href=\"/acme/flame?ref=main&amp;path=src\"")
+    assert html.contains("href=\"/acme/flame?ref=main&amp;path=README.md\"")
+    assert count_of(html, "Checks passed") == 1
+    assert count_of(html, "Checks failed") == 1
+    assert !html.contains("Forked from")
+}
+
+test "a hub repo page is honest about a sleeping owner" {
+    let r = test_hub_repo()
+    let away = render_hub_repo_page(HubRepoPageView { live: false, synced_ago: "12s ago", forked_from: "lumen/flame", ..r.clone() })
+    assert_document(away)
+    assert away.contains("<span class=\"st off\">Synced copy, 12s ago</span>")
+    assert !away.contains("Live from")
+    assert away.contains("Forked from <a href=\"/lumen/flame\">lumen/flame</a>")
+    let strange = render_hub_repo_page(HubRepoPageView { host_kind: "secret-host.local", up_days: 0, ..r.clone() })
+    assert strange.contains("Live from a home server, up since today")
+    assert !strange.contains("secret-host")
+    assert render_hub_repo_page(HubRepoPageView { up_days: 1, ..r }).contains("up 1 day<")
+    let bare = render_hub_repo_page(HubRepoPageView { owner: "acme", name: "new" })
+    assert_document(bare)
+    assert bare.contains("Nothing has been synced here yet.")
+    assert bare.contains("No commits yet.")
+    assert !bare.contains("aria-label=\"Readme\"")
+}
+
+test "a hub file links its path and copies one line or all of it" {
+    let html = render_hub_repo_page(HubRepoPageView { is_file: true, current_ref: "release/1 & 2", current_path: "src/a b/main.blood", blob_content: "one\n$EVIL\nthree", ..test_hub_repo() })
+    assert_document(html)
+    let here = "/acme/flame?ref=release%2F1%20%26%202"
+    assert html.contains("<a href=\"$here\">flame</a>")
+    assert html.contains("<a href=\"$here&amp;path=src\">src</a>")
+    assert html.contains("<a href=\"$here&amp;path=src/a%20b\">a b</a>")
+    assert html.contains("<b>main.blood</b>")
+    let copy = "ichor://copy/acme/flame?ref=release%2F1%20%26%202&amp;path=src/a%20b/main.blood"
+    assert html.contains("href=\"$copy\">Copy into...</a>")
+    for n in 1..4 {
+        assert html.contains("href=\"$copy&amp;line=$n\"")
+    }
+    assert !html.contains("line=4\"")
+    assert html.contains(EVIL_SAFE)
+    assert !html.contains("aria-label=\"Files\"")
+    assert !html.contains("aria-label=\"Readme\"")
+}
+
+test "a readme renders its basics and cannot inject markup" {
+    let html = render_hub_repo_page(HubRepoPageView { readme_text: "# Top\ntwo\nlines with **bold** and `<i>`\n### Third\n- one\n- two\n1. first\n```sh\n# not a heading\n<b>$EVIL\n```\n[docs](https://ichor.run/docs?a=1&b=\"2) [bad](javascript:alert(1)) ![shot](https://x.example/p.png)\n<img src=x onerror=alert(1)>\n**open `open [open", ..test_hub_repo() })
+    assert_document(html)
+    let md = html.split("aria-label=\"Readme\">")[1].split("</section>")[0].clone()
+    assert md.contains("<h2>Top</h2><p>two lines with <b>bold</b> and <code>&lt;i&gt;</code></p><h3>Third</h3><ul><li>one</li><li>two</li></ul><ol><li>first</li></ol>")
+    assert md.contains("<pre tabindex=\"0\"><code># not a heading\n&lt;b&gt;$EVIL_SAFE\n</code></pre>")
+    assert md.contains("<a rel=\"nofollow noopener noreferrer\" href=\"https://ichor.run/docs?a=1&amp;b=&quot;2\">docs</a>")
+    assert count_of(md, "<a ") == 1
+    assert !md.contains("<img")
+    assert md.contains("&lt;img src=x onerror=alert(1)&gt;")
+    assert md.contains("**open `open [open")
+    let unclosed = render_hub_repo_page(HubRepoPageView { readme_text: "```\nnever closed", ..test_hub_repo() })
+    assert_document(unclosed)
+    assert unclosed.contains("never closed\n</code></pre>")
+}
+
+test "every hub repo field is escaped" {
+    let html = render_hub_repo_page(HubRepoPageView {
+        owner: EVIL,
+        name: EVIL,
+        description: EVIL,
+        base_url: EVIL,
+        live: false,
+        synced_ago: EVIL,
+        forked_from: EVIL,
+        license: EVIL,
+        current_ref: EVIL,
+        current_path: EVIL,
+        files: [HubFileRow { name: EVIL, kind: "blob", path: EVIL }],
+        commits: [HubCommitRow { short_sha: EVIL, summary: EVIL, author: EVIL, age: EVIL, checks: EVIL }],
+        readme_text: EVIL,
+    })
+    assert_document(html)
+    assert !html.contains(EVIL)
+    assert !html.contains("alert('x')")
+}
+
+priv fn test_onboarding() -> OnboardingStateView {
+    OnboardingStateView {
+        chip: "Apple M4 Pro",
+        ram_gb: 48,
+        slots: 4,
+        sandbox_on: true,
+        repo_slug: "acme/flame",
+        job_state: "green",
+        job_name: "blood test",
+        job_secs: 14,
+        hub_state: "paired",
+        hub_account: "robin",
+        hub_synced_ago: "8s ago",
+        agents: [DetectedAgentTool { kind: "claude-code", name: "Claude Code", detected: true, config_path: "~/.claude.json", snippet: "claude mcp add ichor" }, DetectedAgentTool { kind: "codex", name: "Codex", detected: true, connected: true }, DetectedAgentTool { kind: "t3", name: "T3 Code" }],
+        hosts: [DetectedSshHost { alias: "buildbox", user: "robin", hostname: "linux-runner.local", os: "linux" }, DetectedSshHost { alias: "nas", hostname: "nas.example.ts.net", via: "tailscale", online: false }],
+        aws: AwsQuickCreateView { profiles: ["default", "work"], quick_create_url: "https://console.aws.amazon.com/cloudformation/home" },
+    }
+}
+
+test "onboarding opens the first unfinished step and only that one" {
+    provide { std.sys.MemFs } {
+        let b = viewer_badges(seeded_snapshot()?, true)
+        let ready = test_onboarding()
+        let blank = OnboardingStateView {}
+        let imported = OnboardingStateView { job_state: "", hub_state: "off", agents: [], ..ready.clone() }
+        let checked = OnboardingStateView { hub_state: "off", agents: [], ..ready.clone() }
+        let paired = OnboardingStateView { agents: [], ..ready.clone() }
+        let unsafe_mac = OnboardingStateView { sandbox_on: false, ..ready.clone() }
+        for c in [(blank, 1u64, 0u64), (imported, 2, 1), (checked, 3, 2), (paired, 4, 3), (ready.clone(), 5, 4), (unsafe_mac, 1, 3)] {
+            let html = render_onboarding_page(b, c.0, "", "")
+            assert_document(html)
+            assert_ascii(html)
+            assert_confirms(html)
+            assert count_of(html, "<details class=\"panel step") == 5
+            for n in 1..6 {
+                assert html.contains("id=\"step-$n\" open>") == (n == c.1)
+            }
+            assert html.contains("<b>${c.2} of 5</b> done")
+            assert count_of(html, "<i class=\"on\"></i>") == c.2
+            assert html.contains(">Go to Overview</a>") == (c.1 == 5)
+            assert html.contains(">Finish later</a>") == (c.1 != 5)
+        }
+        let all = render_onboarding_page(b, OnboardingStateView { azure: AzureDeviceCodeView { state: "connected", spot_vcpu_limit: 64 }, ..ready.clone() }, "ok", "Saved $EVIL")
+        assert all.contains("<b>5 of 5</b> done")
+        assert all.contains("You are all set.")
+        assert all.contains("Saved $EVIL_SAFE")
+        let no_quota = render_onboarding_page(b, OnboardingStateView { azure: AzureDeviceCodeView { state: "connected", spot_vcpu_limit: 0 }, ..ready }, "", "")
+        assert no_quota.contains("<b>4 of 5</b> done")
+    }
+}
+
+test "onboarding forms post exactly the fields the server reads" {
+    provide { std.sys.MemFs } {
+        let b = viewer_badges(seeded_snapshot()?, true)
+        let ready = test_onboarding()
+        let html = render_onboarding_page(b, ready, "", "")
+        assert_form(html, "/onboarding/machine", ["mode", "slots"])
+        assert_form(html, "/onboarding/hub/publish", ["repo", "publish"])
+        assert_form(html, "/onboarding/agents/connect", ["kind"])
+        assert_form(html, "/onboarding/agents/token", [])
+        assert_form(html, "/onboarding/machines/add", ["alias", "via"])
+        assert_form(html, "/onboarding/machines/code", [])
+        assert_form(html, "/onboarding/azure/start", [])
+        assert_form(html, "/onboarding/aws/profile", ["profile"])
+        assert_form(html, "/onboarding/aws/outputs", ["outputs_json"])
+        assert_form(html, "/onboarding/cap", ["cap_usd"])
+        let start = render_onboarding_page(b, OnboardingStateView {}, "", "")
+        assert_form(start, "/onboarding/repo/import", ["source"])
+        assert_form(start, "/onboarding/repo/create", ["name"])
+        assert_form(start, "/onboarding/hub/pair", [])
+        let imported = render_onboarding_page(b, OnboardingStateView { job_state: "", ..ready.clone() }, "", "")
+        assert_form(imported, "/onboarding/repo/check", ["repo"])
+        assert html.contains("name=\"mode\" value=\"developer\" checked")
+        assert render_onboarding_page(b, OnboardingStateView { mode: "mini-server", ..ready.clone() }, "", "").contains("name=\"mode\" value=\"mini-server\" checked")
+        assert count_of(html, "aria-pressed=\"true\">$$15</button>") == 1
+        assert render_onboarding_page(b, OnboardingStateView { cap_usd: 50, ..ready }, "", "").contains("value=\"50\" aria-pressed=\"true\">$$50</button>")
+    }
+}
+
+test "the first check is free, timed and honest when it fails" {
+    provide { std.sys.MemFs } {
+        let b = viewer_badges(seeded_snapshot()?, true)
+        let ready = test_onboarding()
+        let green = step_of(render_onboarding_page(b, ready, "", ""), 2)
+        assert green.contains("Green in 14s")
+        assert green.contains("Cost: free")
+        assert green.contains("It ran on this Mac.")
+        let running = step_of(render_onboarding_page(b, OnboardingStateView { job_state: "running", ..ready.clone() }, "", ""), 2)
+        assert running.contains("14s so far")
+        assert !running.contains("Green in")
+        let failed = step_of(render_onboarding_page(b, OnboardingStateView { job_state: "failed", job_url: "/ci?run=7&x=\"1", ..ready.clone() }, "", ""), 2)
+        assert failed.contains("The first check failed after 14s.")
+        assert failed.contains("href=\"/ci?run=7&amp;x=&quot;1\"")
+        assert failed.contains("Run it again")
+        assert !failed.contains("Green in")
+        let linux = render_onboarding_page(b, OnboardingStateView { is_mac: false, ..ready }, "", "")
+        assert linux.contains("This machine is ready")
+        assert linux.contains("Developer machine")
+        assert !linux.contains("this Mac")
+    }
+}
+
+test "publishing asks first, and a found secret stops it" {
+    provide { std.sys.MemFs } {
+        let b = viewer_badges(seeded_snapshot()?, true)
+        let ready = test_onboarding()
+        let private_page = step_of(render_onboarding_page(b, ready, "", ""), 3)
+        assert private_page.contains("popovertarget=\"publish\"")
+        assert private_page.contains("Publish acme/flame?")
+        assert private_page.contains("name=\"publish\" value=\"1\"")
+        assert private_page.contains("Anyone on the internet will be able to read, clone and fork it")
+        let live = step_of(render_onboarding_page(b, OnboardingStateView { published: true, secret_findings: 0, ..ready.clone() }, "", ""), 3)
+        assert live.contains("role=\"switch\" aria-checked=\"true\"")
+        assert live.contains("name=\"publish\" value=\"0\"")
+        assert !live.contains("popovertarget=\"publish\"")
+        assert live.contains("Secret scan passed.")
+        let stopped = step_of(render_onboarding_page(b, OnboardingStateView { secret_findings: 1, ..ready.clone() }, "", ""), 3)
+        assert stopped.contains("Not published. 1 possible secret found.")
+        assert !stopped.contains("Secret scan passed.")
+        let waiting = step_of(render_onboarding_page(b, OnboardingStateView { hub_state: "waiting", hub_pair_url: "https://ichor.run/pair/abc", ..ready.clone() }, "", ""), 3)
+        assert waiting.contains("href=\"https://ichor.run/pair/abc\"")
+        let hostile = step_of(render_onboarding_page(b, OnboardingStateView { hub_state: "waiting", hub_pair_url: "javascript:alert(1)", ..ready }, "", ""), 3)
+        assert !hostile.contains("javascript:")
+        assert hostile.contains("action=\"/onboarding/hub/pair\"")
+    }
+}
+
+test "an agent token shows once and only found agents can connect" {
+    provide { std.sys.MemFs } {
+        let b = viewer_badges(seeded_snapshot()?, true)
+        let ready = test_onboarding()
+        let html = step_of(render_onboarding_page(b, ready, "", ""), 4)
+        assert count_of(html, "action=\"/onboarding/agents/connect\"") == 1
+        assert html.contains("name=\"kind\" value=\"claude-code\"")
+        assert html.contains("Not found")
+        assert html.contains("claude mcp add ichor")
+        assert !html.contains("Copy this token now")
+        let minted = step_of(render_onboarding_page(b, OnboardingStateView { agent_token: "ich_agt_test", ..ready }, "", ""), 4)
+        assert count_of(minted, ">ich_agt_test</code>") == 1
+        assert minted.contains("Copy this token now")
+    }
+}
+
+test "a new machine is one confirmed click or one pasted line" {
+    provide { std.sys.MemFs } {
+        let b = viewer_badges(seeded_snapshot()?, true)
+        let ready = test_onboarding()
+        let html = step_of(render_onboarding_page(b, ready, "", ""), 5)
+        assert html.contains("From your SSH config")
+        assert html.contains("On your tailnet")
+        assert html.contains("Ichor signs in as robin@linux-runner.local over SSH")
+        assert count_of(html, "action=\"/onboarding/machines/add\"") == 1
+        assert html.contains("Offline")
+        assert !html.contains("pair.sh")
+        let coded = step_of(render_onboarding_page(b, OnboardingStateView { hosts: [], portal_url: "http://ichor.example.org:8080", pairing_code: "7F3K-Q2", ..ready }, "", ""), 5)
+        assert coded.contains(">curl -fsSL http://ichor.example.org:8080/pair.sh | sh -s -- --code 7F3K-Q2</code>")
+        assert !coded.contains("From your SSH config")
+        assert !coded.contains("On your tailnet")
+        assert !coded.contains("action=\"/onboarding/machines/code\"")
+    }
+}
+
+priv fn azure_page(b: RailBadges, azure: AzureDeviceCodeView) -> str {
+    step_of(render_onboarding_page(b, OnboardingStateView { cloud_tab: "azure", azure: azure.clone(), ..test_onboarding() }, "", ""), 5)
+}
+
+test "azure sign-in covers waiting, expired, blocked and an empty quota" {
+    provide { std.sys.MemFs } {
+        let b = viewer_badges(seeded_snapshot()?, true)
+        let fresh = azure_page(b, AzureDeviceCodeView {})
+        assert fresh.contains("id=\"k-azure\" checked")
+        assert fresh.contains(">Connect Azure</button>")
+        let waiting = azure_page(b, AzureDeviceCodeView { state: "waiting", verification_uri: "https://microsoft.com/devicelogin", user_code: "F7K2QXWMD", expires_min: 1 })
+        assert waiting.contains(">F7K2QXWMD</code>")
+        assert waiting.contains("href=\"https://microsoft.com/devicelogin\"")
+        assert waiting.contains("action=\"/onboarding/azure/check\"")
+        assert waiting.contains("expires in 1 minute.")
+        assert !azure_page(b, AzureDeviceCodeView { state: "waiting", verification_uri: "javascript:alert(1)" }).contains("javascript:")
+        assert azure_page(b, AzureDeviceCodeView { state: "expired" }).contains(">Get a new code</button>")
+        let blocked = azure_page(b, AzureDeviceCodeView { state: "blocked", cli_ready: true, cli_command: "az ad sp create-for-rbac" })
+        assert !blocked.contains("action=\"/onboarding/azure/start\"")
+        assert blocked.contains("<details class=\"alt\" open>")
+        assert blocked.contains("action=\"/onboarding/azure/cli\"")
+        assert blocked.contains(">az ad sp create-for-rbac</code>")
+        let empty_quota = azure_page(b, AzureDeviceCodeView { state: "connected", subscription: "Main", spot_vcpu_limit: 0 })
+        assert empty_quota.contains("Connected to Main")
+        assert empty_quota.contains("Your Spot vCPU quota is 0")
+        assert empty_quota.contains(">Request quota</a>")
+        let usable = azure_page(b, AzureDeviceCodeView { state: "connected", spot_vcpu_limit: 1_200, spot_vcpu_used: 16 })
+        assert usable.contains("16 of 1,200 Spot vCPUs in use.")
+        assert !usable.contains("Request quota")
+        assert azure_page(b, AzureDeviceCodeView { state: "connected" }).contains("Spot quota has not been read yet.")
+    }
+}
+
+test "aws setup offers found profiles, then the browser" {
+    provide { std.sys.MemFs } {
+        let b = viewer_badges(seeded_snapshot()?, true)
+        let ready = OnboardingStateView { cloud_tab: "aws", ..test_onboarding() }
+        let html = step_of(render_onboarding_page(b, ready, "", ""), 5)
+        assert html.contains("id=\"k-aws\" checked")
+        assert count_of(html, "action=\"/onboarding/aws/profile\"") == 2
+        assert html.contains("name=\"profile\" value=\"work\"")
+        assert html.contains("href=\"https://console.aws.amazon.com/cloudformation/home\"")
+        let bad_link = step_of(render_onboarding_page(b, OnboardingStateView { aws: AwsQuickCreateView { quick_create_url: "javascript:alert(1)" }, ..ready.clone() }, "", ""), 5)
+        assert !bad_link.contains("javascript:")
+        assert bad_link.contains("The link is not ready yet.")
+        let connected = step_of(render_onboarding_page(b, OnboardingStateView { aws: AwsQuickCreateView { connected: true, account: "1234" }, ..ready }, "", ""), 5)
+        assert connected.contains("Connected to 1234")
+        assert !connected.contains("/onboarding/aws/")
+    }
+}
+
+test "members can follow onboarding but post nothing on it" {
+    provide { std.sys.MemFs } {
+        let b = viewer_badges(seeded_snapshot()?, false)
+        let ready = test_onboarding()
+        for ob in [OnboardingStateView {}, ready.clone(), OnboardingStateView { job_state: "", hub_state: "waiting", hub_pair_url: "https://ichor.run/pair/abc", ..ready.clone() }, OnboardingStateView { job_state: "failed", published: true, azure: AzureDeviceCodeView { state: "waiting", verification_uri: "https://microsoft.com/devicelogin", user_code: "F7K2QXWMD", cli_ready: true }, ..ready.clone() }] {
+            let html = render_onboarding_page(b, ob, "", "")
+            assert_document(html)
+            assert html.contains("Read-only for Members")
+            assert !html.contains("action=\"/onboarding")
+            assert !html.contains("popovertarget=\"publish\"")
+            assert !html.contains("F7K2QXWMD")
+            assert !html.contains("ichor.run/pair/abc")
+        }
+    }
+}
+
+test "every onboarding field is escaped" {
+    provide { std.sys.MemFs } {
+        let b = viewer_badges(seeded_snapshot()?, true)
+        for state in ["waiting", "connected", "blocked"] {
+            for job in ["", "green", "failed"] {
+                let html = render_onboarding_page(b, OnboardingStateView {
+                    chip: EVIL,
+                    mode: EVIL,
+                    repo_slug: EVIL,
+                    job_state: job.clone(),
+                    job_name: EVIL,
+                    job_url: EVIL,
+                    hub_state: "paired",
+                    hub_account: EVIL,
+                    hub_synced_ago: EVIL,
+                    agents: [DetectedAgentTool { kind: EVIL, name: EVIL, detected: true, config_path: EVIL, snippet: EVIL }],
+                    agent_token: EVIL,
+                    hosts: [DetectedSshHost { alias: EVIL, user: EVIL, hostname: EVIL, os: EVIL }],
+                    portal_url: EVIL,
+                    pairing_code: EVIL,
+                    cloud_tab: EVIL,
+                    azure: AzureDeviceCodeView { state: state.clone(), verification_uri: "https://$EVIL", user_code: EVIL, subscription: EVIL, spot_vcpu_limit: 0, quota_url: EVIL, cli_command: EVIL, message: EVIL },
+                    aws: AwsQuickCreateView { connected: state == "connected", account: EVIL, aws_region: EVIL, profiles: [EVIL], quick_create_url: "https://$EVIL", message: EVIL },
+                }, "err", EVIL)
+                assert_document(html)
+                assert_confirms(html)
+                assert !html.contains("alert('x')")
+                assert html.contains("id=\"k-machines\" checked")
+            }
+        }
+    }
+}
+
+test "shell state picks one icon, one title and one refresh rate" {
+    let idle = ShellStateView { slots_total: 6 }
+    for c in [
+        (idle.clone(), "idle", "", "Ready", 15i64),
+        (ShellStateView { slots_busy: 3, ..idle.clone() }, "busy", "3/6", "3 jobs running", 5),
+        (ShellStateView { slots_busy: 6, jobs_waiting: 1, ..idle.clone() }, "waiting", "6/6", "1 job waiting", 5),
+        (ShellStateView { slots_busy: 1, jobs_waiting: 2, alert: "Disk is full", ..idle.clone() }, "attention", "1/6", "Disk is full", 5),
+        (ShellStateView { ready: false, alert: "Disk is full", ..idle.clone() }, "starting", "", "Starting Ichor", 5),
+        (ShellStateView { slots_busy: -2, jobs_waiting: -1, ..idle }, "idle", "", "Ready", 15),
+    ] {
+        let s = std.json.decode<ShellState>(render_shell_state_json(c.0))?
+        assert s.schema == 1
+        assert s.icon == c.1
+        assert s.pill == c.2
+        assert s.title == c.3
+        assert s.refresh_secs == c.4
+    }
+}
+
+test "shell state keeps a mac awake only when it should" {
+    for c in [(true, "developer", 0i64, false), (true, "developer", 1, true), (true, "mini-server", 0, true), (false, "mini-server", 2, false)] {
+        let s = std.json.decode<ShellState>(render_shell_state_json(ShellStateView { ready: c.0, mode: c.1.clone(), slots_busy: c.2, slots_total: 4 }))?
+        assert s.stay_awake == c.3
+    }
+}
+
+test "shell state offers what needs a person first and stays valid json" {
+    let plain = std.json.decode<ShellState>(render_shell_state_json(ShellStateView { slots_total: 1, slots_busy: 1, hub_state: "paired", hub_synced_ago: "12s ago" }))?
+    assert plain.lines == ["1 of 1 slot busy", "Synced to ichor.run 12s ago"]
+    assert plain.menu.len() == 3
+    assert plain.menu[0].url == "/"
+    assert plain.open_url == "/"
+    let busy = std.json.decode<ShellState>(render_shell_state_json(ShellStateView { hub_state: "behind", decisions: 2, alert: "$EVIL\n\\", alert_url: "/settings?a=\"b", setup_done: false }))?
+    assert busy.title == "$EVIL\n\\"
+    assert busy.lines == ["No slots yet", "Waiting to sync to ichor.run"]
+    assert busy.open_url == "/onboarding"
+    let titles: Vec<str> = []
+    for m in busy.menu { titles.push(m.title.clone()) }
+    assert titles == ["Fix this", "Finish setup", "Decide on 2 checks", "Open Ichor", "Repos", "Settings"]
+    assert busy.menu[0].url == "/settings?a=\"b"
+    let starting = std.json.decode<ShellState>(render_shell_state_json(ShellStateView { ready: false }))?
+    assert starting.lines.is_empty()
+    assert starting.menu.is_empty()
+}
+
+test "the live strip reloads itself and leaves the page around it alone" {
+    provide { std.sys.MemFs } {
+        let snap = seeded_snapshot()?
+        let html = render_live_strip_fragment(snap, test_viewer(true), NOW)
+        assert_balanced(html)
+        assert_ascii(html)
+        assert count_of(html, "<meta http-equiv=\"refresh\" content=\"5\">") == 1
+        assert !html.contains("<form")
+        assert !html.contains("<button")
+        assert html.contains("<b>2 of 8</b> slots busy")
+        assert html.contains("1 waiting")
+        assert html.contains("2 in the cloud")
+        assert count_of(html, "<li>") == 4
+        assert count_of(html, "<a ") == count_of(html, "target=\"_top\"")
+        assert html.contains("href=\"/#r-loc-1\"")
+        assert !html.contains("br-az-old")
+        assert html.len() < 12_000
+        assert html.starts_with("<!doctype html><html lang=\"en\"><head>")
+        let dark = render_live_strip_fragment(snap, ViewerContext { theme: "dark", ..test_viewer(true) }, NOW)
+        assert dark.contains("<html lang=\"en\" data-theme=\"dark\">")
+        assert !render_live_strip_fragment(snap, ViewerContext { theme: EVIL, ..test_viewer(true) }, NOW).contains(" data-theme=\"")
+    }
+}
+
+test "the live strip hides job names from visitors and folds long lists" {
+    provide { std.sys.MemFs } {
+        let snap = seeded_snapshot()?
+        let guest = render_live_strip_fragment(snap, ViewerContext { authenticated: false }, NOW)
+        assert_balanced(guest)
+        assert guest.contains("<b>2 of 8</b> slots busy")
+        assert !guest.contains("br-")
+        assert !guest.contains("<ul>")
+        let store = core.Store.open_memory()?
+        defer store.close()
+        store.seed_defaults(NOW)?
+        let quiet = render_live_strip_fragment(store.snapshot(NOW)?, test_viewer(true), NOW)
+        assert_balanced(quiet)
+        assert quiet.contains("No machine is online")
+        assert quiet.contains("Nothing waiting")
+        assert !quiet.contains("in the cloud")
+        for i in 0..7 {
+            store.upsert_runner(test_runner("r$i", "azure-eus2-4vcpu-spot", .Azure, .Running, 35_100))?
+        }
+        let crowded = render_live_strip_fragment(store.snapshot(NOW)?, test_viewer(true), NOW)
+        assert_balanced(crowded)
+        assert count_of(crowded, "<li>") == LIVE_ROWS + 1
+        assert crowded.contains("3 more running")
+    }
+}
+
+priv fn overview_for(snap: core.DashboardSnapshot, v: ViewerContext) -> str { render_overview_v2(with_viewer(test_badges(snap), v), snap, [], "", "") }
+
+test "a waiting job points at the cloud until there is one" {
+    provide { std.sys.MemFs } {
+        let snap = seeded_snapshot()?
+        let offer = "1 job waiting. Add Azure/AWS Spot in 2 clicks, or enable Ichor Cloud Burst."
+        let v = test_viewer(true)
+        let admin = overview_for(snap, ViewerContext { azure_connected: false, aws_connected: false, ..v.clone() })
+        assert_document(admin)
+        assert count_of(admin, "$offer <a href=\"/policy#connections\">Set it up</a>") == 1
+        let member = overview_for(snap, ViewerContext { azure_connected: false, aws_connected: false, ..test_viewer(false) })
+        assert member.contains("$offer</p>")
+        assert !overview_for(snap, ViewerContext { azure_connected: true, aws_connected: false, ..v.clone() }).contains("Ichor Cloud Burst")
+        assert !overview_for(snap, ViewerContext { azure_connected: false, aws_connected: true, ..v.clone() }).contains("Ichor Cloud Burst")
+
+        let store = core.Store.open_memory()?
+        defer store.close()
+        store.seed_defaults(NOW)?
+        let bare = ViewerContext { azure_connected: false, aws_connected: false, ..v }
+        let idle = store.snapshot(NOW)?
+        assert !overview_for(idle, bare).contains("Ichor Cloud Burst")
+        store.upsert_job(core.JobRecord { labels_csv: "self-hosted,macos,arm64", ..test_job(601, "", "queued") })?
+        let mac_only = store.snapshot(NOW)?
+        assert !overview_for(mac_only, bare).contains("Ichor Cloud Burst")
+        store.upsert_job(test_job(602, "", "queued"))?
+        let mixed = store.snapshot(NOW)?
+        assert overview_for(mixed, bare).contains("2 jobs waiting. Add Azure/AWS Spot in 2 clicks")
     }
 }

@@ -1,0 +1,250 @@
+namespace onboarding
+
+pub fn parse_ssh_config(content: str) -> Vec<SshHostEntry> {
+    let entries: Vec<SshHostEntry> = []
+    let active_indices: Vec<u64> = []
+
+    for raw_line in content.lines() {
+        let line = strip_cr(raw_line).trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let (key_raw, val_raw) = split_directive(line)
+        if key_raw.is_empty() {
+            continue
+        }
+        let key = std.text.ascii_lower_str(key_raw)
+        let val = val_raw.trim()
+        if val.is_empty() {
+            continue
+        }
+        if key == "match" {
+            active_indices.clear()
+            continue
+        }
+        if key == "host" {
+            active_indices.clear()
+            for pat in split_ws(val) {
+                if pat.contains("*") || pat.contains("?") || pat.starts_with("!") {
+                    continue
+                }
+                let idx = entries.len()
+                entries.push(SshHostEntry { alias: pat.clone() })
+                active_indices.push(idx)
+            }
+            continue
+        }
+        if active_indices.is_empty() {
+            continue
+        }
+        if key == "hostname" {
+            for idx in active_indices {
+                entries[idx].hostname = val.clone()
+            }
+        } else if key == "user" {
+            for idx in active_indices {
+                entries[idx].user = val.clone()
+            }
+        } else if key == "port" {
+            let parsed = std.text.parse_i64(val) catch { _ => 0 }
+            if parsed > 0 && parsed <= 65535 {
+                for idx in active_indices {
+                    entries[idx].port = parsed
+                }
+            }
+        } else if key == "identityfile" {
+            let cleaned = unquote_simple(val)
+            for idx in active_indices {
+                entries[idx].identity_file = cleaned.clone()
+            }
+        }
+    }
+    entries
+}
+
+pub fn parse_tailscale_status_json(raw_json: str) -> Vec<TailscalePeer> {
+    let out: Vec<TailscalePeer> = []
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        return out
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let peer_opt = root.get_field("Peer") catch { _ => return out }
+    let .Some(peer_map) = peer_opt else { return out }
+
+    loop {
+        let field_opt = peer_map.next_field() catch { _ => break }
+        let .Some(f) = field_opt else { break }
+        let p = f.value
+        let online = p.bool_or("Online", false) catch { _ => false }
+        if !online {
+            continue
+        }
+        let os_raw = p.str_or("OS", "") catch { _ => "" }
+        let os_low = std.text.ascii_lower_str(os_raw.trim())
+        if os_low != "linux" && os_low != "macos" && os_low != "darwin" {
+            continue
+        }
+        let ipv4 = ""
+        let ips_opt = p.get_field("TailscaleIPs") catch { _ => .None }
+        if ips_opt is .Some(ips) {
+            loop {
+                let elem_opt = ips.next_elem() catch { _ => break }
+                let .Some(ip_cur) = elem_opt else { break }
+                let ip_s = ip_cur.as_str() catch { _ => continue }
+                let ip_t = ip_s.trim()
+                if !ip_t.is_empty() && !ip_t.contains(":") && ip_t.contains(".") {
+                    ipv4 = ip_t
+                    break
+                }
+            }
+        }
+        let hostname = p.str_or("HostName", "") catch { _ => "" }
+        let dns_raw = p.str_or("DNSName", "") catch { _ => "" }
+        let dns_name = strip_trailing_chars(dns_raw.trim(), '.')
+        out.push(TailscalePeer {
+            hostname: hostname.trim(),
+            dns_name,
+            ipv4,
+            os: os_low,
+            online: true,
+        })
+    }
+    out
+}
+
+pub fn generate_pairing_code() -> (str, str) needs { netffi.RawNet } fails { netffi.Error } {
+    let hex_s = netffi.random_hex(8)?
+    let alphabet_b = std.bytes.of_str("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
+    let alpha = alphabet_b.view_of()
+    let out = std.bytes.Bytes.with_capacity(9)
+    let hex_b = std.bytes.of_str(hex_s)
+    for i in 0..8u64 {
+        if i == 4 {
+            out.push_byte('-')
+        }
+        let hi = hex_nibble(hex_b[i * 2])
+        let lo = hex_nibble(hex_b[i * 2 + 1])
+        let idx = ((hi << 4) | lo) & 31
+        out.push_byte(alpha[idx])
+    }
+    let code = out.to_str() catch { _ => "AAAA-AAAA" }
+    let digest = netffi.sha256_hex(std.bytes.of_str(code).view_of())?
+    (code, digest)
+}
+
+pub fn render_pair_install_script(portal_url: str, code: str) -> str {
+    let clean_url = strip_trailing_chars(portal_url.trim(), '/')
+    let clean_code = code.trim()
+    let q_url = sh_single_quote(clean_url)
+    let q_code = sh_single_quote(clean_code)
+    """
+#!/bin/sh
+set -eu
+
+PORTAL_URL=$q_url
+PAIR_CODE=$q_code
+
+if [ -z "$$PORTAL_URL" ] || [ -z "$$PAIR_CODE" ]; then
+  echo "error: portal URL and pairing code are required" >&2
+  exit 1
+fi
+
+OS=$$(uname -s | tr '[:upper:]' '[:lower:]')
+ARCH=$$(uname -m)
+case "$$ARCH" in
+  x86_64|amd64) ARCH="amd64" ;;
+  arm64|aarch64) ARCH="arm64" ;;
+esac
+
+if ! command -v ichor-agent >/dev/null 2>&1; then
+  INSTALL_DIR="$${ICHOR_INSTALL_DIR:-/usr/local/bin}"
+  TMP_BIN=$$(mktemp)
+  trap 'rm -f "$$TMP_BIN"' EXIT
+  curl -fsSL "$$PORTAL_URL/downloads/ichor-agent-$${OS}-$${ARCH}" -o "$$TMP_BIN"
+  chmod +x "$$TMP_BIN"
+  if [ -w "$$INSTALL_DIR" ]; then
+    mv "$$TMP_BIN" "$$INSTALL_DIR/ichor-agent"
+  else
+    sudo mv "$$TMP_BIN" "$$INSTALL_DIR/ichor-agent"
+  fi
+fi
+
+exec ichor-agent pair --portal "$$PORTAL_URL" --code "$$PAIR_CODE"
+"""
+}
+
+priv fn hex_nibble(b: u8) -> u64 {
+    if b >= '0' && b <= '9' {
+        return (b - '0').to_u64()
+    }
+    if b >= 'a' && b <= 'f' {
+        return (b - 'a' + 10).to_u64()
+    }
+    if b >= 'A' && b <= 'F' {
+        return (b - 'A' + 10).to_u64()
+    }
+    0
+}
+
+priv fn strip_cr(s: str) -> str {
+    if s.ends_with("\r") && s.len() > 0 {
+        return s[0..s.len() - 1].clone()
+    }
+    s.clone()
+}
+
+priv fn strip_trailing_chars(s: str, ch: u8) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == ch {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn unquote_simple(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
+        return t[1..t.len() - 1].clone()
+    }
+    t
+}
+
+priv fn split_directive(line: str) -> (str, str) {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && line.byte(i) != ' ' && line.byte(i) != '\t' && line.byte(i) != '=' {
+        i += 1
+    }
+    let key = line[0..i].clone()
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t' || line.byte(i) == '=') {
+        i += 1
+    }
+    let val = if i < n { line[i..n].clone() } else { "" }
+    (key, val)
+}
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+            i += 1
+        }
+        let start = i
+        while i < n && s.byte(i) != ' ' && s.byte(i) != '\t' {
+            i += 1
+        }
+        if i > start {
+            parts.push(s[start..i].clone())
+        }
+    }
+    parts
+}
+
+priv fn sh_single_quote(s: str) -> str {
+    let escaped = s.replace("'", "'\"'\"'")
+    "'$escaped'"
+}

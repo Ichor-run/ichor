@@ -1,0 +1,34 @@
+name: Ichor
+options:
+  bundleIdPrefix: run.ichor
+  createIntermediateGroups: true
+  deploymentTarget:
+    macOS: "14.0"
+settings:
+  base:
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "5.0"
+    ARCHS: arm64
+targets:
+  Ichor:
+    type: application
+    platform: macOS
+    sources:
+      - path: IchorApp
+        excludes:
+          - Info.plist
+          - Ichor.entitlements
+          - AppIcon.icon
+      - path: IchorApp/AppIcon.icon
+        type: file
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_NAME: Ichor
+        PRODUCT_BUNDLE_IDENTIFIER: run.ichor.app
+        INFOPLIST_FILE: IchorApp/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: IchorApp/Ichor.entitlements
+        ENABLE_HARDENED_RUNTIME: YES
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

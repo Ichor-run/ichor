@@ -1,0 +1,58 @@
+namespace onboarding
+
+pub fn render_mcp_client_snippet(client_kind: str, portal_url: str, agent_token: str) -> str {
+    let kind = std.text.ascii_lower_str(client_kind.trim())
+    let base = trim_trailing_slash(portal_url.trim())
+    let mcp_url = "$base/mcp"
+    let url_json = std.json.encode(mcp_url)
+    let auth_json = std.json.encode("Bearer ${agent_token.trim()}")
+
+    if kind == "claude" {
+        return """
+{
+  "mcpServers": {
+    "ichor": {
+      "type": "http",
+      "url": $url_json,
+      "headers": {
+        "Authorization": $auth_json
+      }
+    }
+  }
+}
+"""
+    }
+    if kind == "codex" {
+        return """
+[mcp_servers.ichor]
+url = $url_json
+http_headers = { Authorization = $auth_json }
+"""
+    }
+    if kind == "t3" {
+        return """
+{
+  "name": "ichor",
+  "transport": "http",
+  "url": $url_json,
+  "headers": {
+    "Authorization": $auth_json
+  }
+}
+"""
+    }
+    ""
+}
+
+pub fn render_git_insteadof_commands(local_portal_url: str) -> str {
+    let base = trim_trailing_slash(local_portal_url.trim())
+    "git config --global url.\"$base/\".insteadOf \"https://ichor.run/\""
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}

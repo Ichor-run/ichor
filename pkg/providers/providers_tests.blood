@@ -229,3 +229,75 @@ test "reaper protects healthy long-running jobs while catching boot timeouts and
         }
     }
 }
+
+layer DispatchTransport: netffi.Transport {
+    fn request(method: str, url: str, headers_nl: str, body: str, timeout_ms: u64) -> netffi.HttpReply fails { netffi.Error } {
+        let _ = timeout_ms
+        if url.contains("amazonaws.com") {
+            if !headers_nl.contains("SignedHeaders=host;x-amz-date;x-amz-security-token,") || !headers_nl.contains("X-Amz-Security-Token: session") {
+                fail netffi.Error.Transport { code: 1, detail: "missing session token" }
+            }
+            if body.starts_with("Action=CreateFleet&") && body.contains("Type=instant") && body.contains("LaunchTemplateSpecification.LaunchTemplateId=lt-example") &&
+                body.contains("LaunchTemplateSpecification.LaunchTemplateSpecificationUserData=") && body.contains("DefaultTargetCapacityType=spot") {
+                return netffi.HttpReply { status: 200, body: "<fleetInstanceSet><item><instanceIds><item>i-123</item></instanceIds></item></fleetInstanceSet>", headers: "" }
+            }
+            if body.starts_with("Action=RunInstances&") || body.starts_with("Action=TerminateInstances&") {
+                return netffi.HttpReply { status: 200, body: "<instanceId>i-123</instanceId>", headers: "" }
+            }
+        }
+        if url.starts_with("https://cloud.test/v1/") && headers_nl.contains("Authorization: Bearer cloud-key") {
+            if method == "DELETE" {
+                for code in [200u32, 202u32, 204u32, 404u32, 503u32] {
+                    if url.ends_with("/$code") { return netffi.HttpReply { status: code, body: "", headers: "" } }
+                }
+            }
+            if method == "POST" && url.ends_with("/runners") && body.contains("forge_run_id") {
+                return netffi.HttpReply { status: 201, body: r#"{"external_id":"managed-1","target_note":"managed"}"#, headers: "" }
+            }
+            if method == "GET" && url.contains("/quote?") {
+                return netffi.HttpReply { status: 200, body: r#"{"hourly_usd_micros":42000,"available":true}"#, headers: "" }
+            }
+        }
+        if url.starts_with("http://node.test/") && headers_nl.contains("Authorization: Bearer node-token") {
+            return netffi.HttpReply { status: 200, body: "", headers: "" }
+        }
+        fail netffi.Error.Transport { code: 2, detail: "unexpected request" }
+    }
+}
+
+test "temporary AWS keys sign the session header and native launch skips JIT for both clouds" {
+    provide { std.sys.MemFs, DispatchTransport } {
+        let auth = sign_aws_sigv4("key", "secret", "us-east-1", "ec2", "POST", "ec2.us-east-1.amazonaws.com",
+            "/", "", "Action=CreateFleet", "20260101T000000Z", "20260101", "session")
+        assert auth.ends_with("Signature=644a914eba6dbb2c1e405cfd165b6e544eab87c0220da4aa17bb4fa049a58daf")
+        let s = core.Store.open_memory()?
+        defer s.close()
+        s.seed_defaults(1)?
+        let spec = LaunchSpec {
+            runner_id: "runner", runner_name: "test", pool: s.list_pools()?[0].clone(), cache_url: "https://ci.test",
+            cache_token: "", job_id: 10, repo: "org/project", workflow: "build", jit_config: "JIT_SECRET",
+            forge_run_id: "run-1", forge_repo_url: "https://ci.test/org/project.git", forge_commit_sha: "0123456789012345678901234567890123456789",
+            forge_job_token: "job-token", forge_script: "printf 'ok' && exit 42",
+        }
+        let creds = CloudCredentials {
+            aws_access_key_id: "key", aws_secret_access_key: "secret", aws_session_token: "session", aws_ami_id: "ami-example",
+            azure_ssh_public_key: "test-key", ichor_cloud_url: "https://cloud.test", ichor_cloud_api_key: "cloud-key",
+        }
+        let script = build_cloud_init_script(spec)
+        assert !script.contains("jitconfig") && !script.contains("JIT_SECRET") && script.contains("git checkout")
+        assert script.contains("/api/v1/repos/org/project/checks/") && script.contains("trap cleanup EXIT")
+        assert build_azure_vm_payload(creds, spec)?.contains(netffi.base64_encode(std.bytes.of_str(script)))
+        assert launch_aws_fleet(creds, spec, 1_700_000_000, "lt-example")?.external_id == "i-123"
+        assert launch_aws_instance(creds, spec, 1_700_000_000)?.external_id == "i-123"
+        terminate_aws_instance(creds, "", "i-123", 1_700_000_001)?
+        let node = s.list_local_nodes()?[0].clone()
+        node.endpoint = "http://node.test"
+        let _ = dispatch_local(node, spec, "node-token")?
+        stop_local(node, "runner", "node-token")?
+        assert launch_managed_runner(creds, spec)?.external_id == "managed-1"
+        assert fetch_managed_quote(creds, spec.pool)?.hourly_usd_micros == 42000
+        for id in ["200", "204", "404"] { assert terminate_managed_runner(creds, id)? }
+        assert !terminate_managed_runner(creds, "202")?
+        assert (try terminate_managed_runner(creds, "503")).is_err()
+    }
+}

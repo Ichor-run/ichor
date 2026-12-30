@@ -1,0 +1,116 @@
+namespace sync_protocol
+
+pub fn canonical_record(manifest: SnapshotManifest) -> str {
+    let record = manifest.clone()
+    record.journal_root = ""
+    record.refs.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    record.lfs_objects.sort_by { a, b => std.text.cmp(a.oid, b.oid) }
+    let paths = std.slice.to_vec(record.projection.file_blobs.keys_view())
+    paths.sort()
+    record.projection.file_blobs.clear()
+    for path in paths {
+        record.projection.file_blobs.insert(path.clone(), manifest.projection.file_blobs.get(path) ?? "")
+    }
+    std.json.encode(record)
+}
+
+pub fn merkle_leaf_hash(record: str) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update([0])
+    h.update(std.bytes.of_str(record))
+    netffi.hex_encode(h.finish())
+}
+
+priv fn digest_ok(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0..64u64 {
+        let b = value.byte(i)
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+pub fn merkle_parent_hash(left: str, right: str) -> str {
+    if !digest_ok(left) || !digest_ok(right) { return "" }
+    let buf = Vec.zeroed_u8(65)
+    buf[0] = 1
+    let _ = std.enc.hex_decode(left, mut buf.slice_mut(1, 33)) ?? return ""
+    let _ = std.enc.hex_decode(right, mut buf.slice_mut(33, 65)) ?? return ""
+    netffi.hex_encode(std.crypto.sha256(buf))
+}
+
+priv fn split_size(n: u64) -> u64 {
+    let k = 1u64
+    while k <= (n - 1) / 2 { k *= 2 }
+    k
+}
+
+pub fn compute_merkle_root(leaf_hashes: [str]) -> str {
+    let n = leaf_hashes.len()
+    if n == 0 { return netffi.hex_encode(std.crypto.sha256([])) }
+    if n == 1 { return if digest_ok(leaf_hashes[0]) { leaf_hashes[0].clone() } else { "" } }
+    let k = split_size(n)
+    merkle_parent_hash(compute_merkle_root(leaf_hashes[0..k]), compute_merkle_root(leaf_hashes[k..n]))
+}
+
+priv fn subproof(leaves: [str], m: u64, complete: bool, mut proof: Vec<str>) {
+    let n = leaves.len()
+    if m == n {
+        if !complete { proof.push(compute_merkle_root(leaves)) }
+        return
+    }
+    let k = split_size(n)
+    if m <= k {
+        subproof(leaves[0..k], m, complete, mut proof)
+        proof.push(compute_merkle_root(leaves[k..n]))
+    } else {
+        subproof(leaves[k..n], m - k, false, mut proof)
+        proof.push(compute_merkle_root(leaves[0..k]))
+    }
+}
+
+pub fn build_consistency_proof(leaf_hashes: [str], old_size: u64) -> Vec<str> {
+    let proof: Vec<str> = []
+    if old_size > 0 && old_size <= leaf_hashes.len() { subproof(leaf_hashes, old_size, true, mut proof) }
+    proof
+}
+
+pub fn verify_consistency_proof(old_size: u64, new_size: u64, old_root: str, new_root: str, proof: [str]) -> bool {
+    if old_size > new_size || !digest_ok(old_root) || !digest_ok(new_root) { return false }
+    if old_size == 0 {
+        return proof.is_empty() && old_root == compute_merkle_root([]) && (new_size > 0 || old_root == new_root)
+    }
+    if old_size == new_size { return proof.is_empty() && old_root == new_root }
+    if proof.is_empty() { return false }
+    let first = old_size - 1
+    let last = new_size - 1
+    while first % 2 == 1 { first /= 2; last /= 2 }
+    let start = if first == 0 { 0u64 } else { 1u64 }
+    let before = if first == 0 { old_root.clone() } else { proof[0].clone() }
+    let after = before.clone()
+    for i in start..proof.len() {
+        if last == 0 { return false }
+        if first % 2 == 1 || first == last {
+            before = merkle_parent_hash(proof[i], before)
+            after = merkle_parent_hash(proof[i], after)
+            while first != 0 && first % 2 == 0 { first /= 2; last /= 2 }
+        } else {
+            after = merkle_parent_hash(after, proof[i])
+        }
+        first /= 2
+        last /= 2
+    }
+    last == 0 && before == old_root && after == new_root
+}
+
+pub fn sign_tree_head(secret: str, repo_id: str, seq: i64, epoch: i64, root: str) -> str {
+    let mac = std.crypto.HmacSha256.new(std.bytes.of_str(secret))
+    mac.update(std.bytes.of_str("ichor-v1\n${std.json.encode(repo_id)}\n$seq\n$epoch\n$root"))
+    netffi.hex_encode(mac.finish())
+}
+
+pub fn verify_tree_head(secret: str, repo_id: str, seq: i64, epoch: i64, root: str, signature: str) -> bool {
+    if secret.is_empty() || !digest_ok(root) || signature.len() != 64 { return false }
+    let expected = sign_tree_head(secret, repo_id, seq, epoch, root)
+    std.crypto.ct_eq(std.bytes.of_str(expected), std.bytes.of_str(signature))
+}

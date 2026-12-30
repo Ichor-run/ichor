@@ -1,0 +1,71 @@
+namespace sync_protocol
+
+test "RFC 9162 vectors and consistency across every prefix" {
+    assert compute_merkle_root([]) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let leaves: Vec<str> = [merkle_leaf_hash("a"), merkle_leaf_hash("b"), merkle_leaf_hash("c")]
+    assert leaves[0] == "022a6979e6dab7aa5ae4c3e5e45f7e977112a7e63593820dbec1ec738a24f93c"
+    assert merkle_parent_hash(leaves[0], leaves[1]) == "b137985ff484fb600db93107c77b0365c80d78f5b429ded0fd97361d077999eb"
+    assert compute_merkle_root(leaves) == "36642e73c2540ab121e3a6bf9545b0a24982cd830eb13d3cd19de3ce6c021ec1"
+    for n in 3..=19u64 {
+        let root = compute_merkle_root(leaves)
+        for m in 0..=n {
+            let old = compute_merkle_root(leaves.slice(0, m))
+            let proof = build_consistency_proof(leaves, m)
+            assert verify_consistency_proof(m, n, old, root, proof)
+            assert !verify_consistency_proof(n + 1, n, old, root, proof)
+            if !proof.is_empty() {
+                let bad = proof.clone()
+                bad[0] = merkle_leaf_hash("tampered")
+                assert !verify_consistency_proof(m, n, old, root, bad)
+                assert !verify_consistency_proof(m, n, old, root, proof.slice(0, proof.len() - 1))
+            }
+            proof.push(root.clone())
+            assert !verify_consistency_proof(m, n, old, root, proof)
+        }
+        leaves.push(merkle_leaf_hash("$n"))
+    }
+}
+
+test "tree head binds repository epoch sequence and root" {
+    let root = merkle_leaf_hash("record")
+    let sig = sign_tree_head("key", "repo", 4, 2, root)
+    assert sig == "019b884a047b2acd20cfae8492477950cb8260c74250de2370c00a9ca3478328"
+    assert verify_tree_head("key", "repo", 4, 2, root, sig)
+    assert !verify_tree_head("key", "other", 4, 2, root, sig)
+    assert !verify_tree_head("key", "repo", 4, 3, root, sig)
+    assert !verify_tree_head("key", "repo", 5, 2, root, sig)
+    assert !verify_tree_head("key", "repo", 4, 2, merkle_leaf_hash("alternate"), sig)
+    assert !verify_tree_head("", "repo", 4, 2, root, sig)
+}
+
+test "closed wire enums reject unknown kinds and outbound verbs" {
+    assert std.json.encode(BundleKind.Full) == "\"full\""
+    assert std.json.encode(BundleKind.Delta) == "\"delta\""
+    assert (try std.json.decode<BundleKind>("\"other\"")).is_err()
+    for verb in ["CHECKPOINT_CHANGED", "FETCH_VIEW", "FETCH_CHUNK", "FORK_REQUESTED", "COLLABORATION_EVENT"] {
+        assert is_valid_outbound_verb(verb)
+        let envelope = OutboundEnvelope { id: "1", verb: std.json.decode<OutboundVerb>(std.json.encode(verb))?, repo_id: "repo", payload_json: "{}", created_at: 1 }
+        let encoded = std.json.encode(envelope)
+        assert (try std.json.decode<OutboundEnvelope>(encoded.replace(verb, "WRITE"))).is_err()
+    }
+    assert !is_valid_outbound_verb("WRITE") && !is_valid_outbound_verb("fetch_view")
+}
+
+test "canonical manifest ignores map order and the derived root but binds ref generations" {
+    let a = SnapshotManifest {
+        repo_id: "r", owner: "org", name: "repo", visibility: "public", home_node_id: "node",
+        seq: 1, epoch: 2, refs: [RefEntry { name: "refs/heads/z", oid: "z" }, RefEntry { name: "refs/heads/a", oid: "a" }],
+        bundles: [], projection: BrowserProjection { default_branch: "a", head_oid: "a" }, published_at: 42,
+    }
+    a.projection.file_blobs.insert("z", "last")
+    a.projection.file_blobs.insert("a", "first")
+    let b = a.clone()
+    b.journal_root = "derived"
+    b.refs = [a.refs[1].clone(), a.refs[0].clone()]
+    b.projection.file_blobs.clear()
+    b.projection.file_blobs.insert("a", "first")
+    b.projection.file_blobs.insert("z", "last")
+    assert canonical_record(a) == canonical_record(b)
+    b.refs[0].generation = 2
+    assert canonical_record(a) != canonical_record(b)
+}

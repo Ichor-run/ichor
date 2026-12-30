@@ -24,6 +24,11 @@ pub struct PortalConfig {
     pub public_url: str
     pub cache_token: str
     pub agent_token: str = ""
+    pub ichor_hub_url: str = "https://ichor.run"
+    pub ichor_hub_node_id: str = ""
+    pub ichor_hub_node_token: str = ""
+    pub home_dir: str = ""
+    pub machine_mode: str = "developer"
     pub settings_unavailable: bool = false
     pub cache_storage: cache.BlobStorageConfig
     pub github_cfg: github.AppConfig
@@ -69,6 +74,7 @@ pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     register_forge_routes(mut b)?
     register_ci_routes(mut b)?
     register_settings_routes(mut b)?
+    register_onboarding_routes(mut b)?
     b.add(.Get, "/healthz", ROUTE_HEALTH)?
     b.add(.Get, "/", ROUTE_OVERVIEW)?
     b.add(.Get, "/policy", ROUTE_POLICY_GET)?
@@ -126,9 +132,20 @@ pub layer PortalApp(defaults: PortalConfig): http.App needs { std.sys.Fs, std.sy
         }
         let user = resolve_session(cfg, req, now_s)
         if rid >= ROUTE_API_CI_CHECKS && rid <= ROUTE_API_CI_STATS { return ci_api(cfg, req, user, now_s) }
+        if rid == ROUTE_PAIR_SCRIPT { return pair_script(cfg, req) }
+        if rid >= ROUTE_AGENT_PAIR && rid <= ROUTE_AGENT_COMPLETE {
+            let store = core.Store.open(cfg.db_path) ?? return http.Response.status(500)
+            defer store.close()
+            return agent_route(mut store, req, now_s)
+        }
+        if rid == ROUTE_SHELL_STATE || (rid >= ROUTE_SYNC_PUBLISH && rid <= ROUTE_SYNC_STATUS) {
+            if !user.authenticated { return http.Response.status(401) }
+            if !user.is_admin { return http.Response.status(403) }
+            if rid != ROUTE_SHELL_STATE { return sync_route(cfg, req, now_s) }
+        }
         let missing = rid == http.NO_ROUTE
         if missing && http.unmatched_response(req) is .Some(response) && response.status == 405 { return response }
-        let protected = !missing && (rid < ROUTE_WEBHOOK_GH || rid > ROUTE_CACHE_BLOB_GET) && rid != ROUTE_API_ROUTE
+        let protected = !missing && rid != ROUTE_LIVE_STRIP && (rid < ROUTE_WEBHOOK_GH || rid > ROUTE_CACHE_BLOB_GET) && rid != ROUTE_API_ROUTE
         if protected && !user.authenticated && rid != ROUTE_REPO { return login_required(cfg, req) }
         let denied = protected && !user.is_admin && !(req.method() is .Get) && !(req.method() is .Head) &&
             rid != ROUTE_REPO_CREATE && rid != ROUTE_REVIEW && rid != ROUTE_COMMENT && rid != ROUTE_RESOLVE &&
@@ -152,6 +169,11 @@ pub layer PortalApp(defaults: PortalConfig): http.App needs { std.sys.Fs, std.sy
         if rid == ROUTE_CACHE_BLOB_PUT { return cache_put(cfg, req.param(0) ?? "", query, body_bytes) }
         let body_str = std.text.from_utf8_slice(body_bytes) catch { _ => "" }
 
+        if rid == ROUTE_LIVE_STRIP {
+            let snap = store.snapshot(now_s) ?? return http.Response.status(500)
+            return html_response(render_live_strip_fragment(snap, viewer_for(cfg, user, req, false), now_s))
+                .with_header("Cache-Control", "no-store")
+        }
         if missing || denied || rid >= ROUTE_REPOS || rid == ROUTE_OVERVIEW || rid == ROUTE_RUNNERS_SIM ||
             rid == ROUTE_POLICY_GET || rid == ROUTE_POOLS_GET ||
             rid == ROUTE_IMAGES_GET || rid == ROUTE_CACHES_GET || rid == ROUTE_GITHUB_GET || rid == ROUTE_GITHUB_TEST_ROUTE {
@@ -171,6 +193,9 @@ pub layer PortalApp(defaults: PortalConfig): http.App needs { std.sys.Fs, std.sy
             let notice = read_flash(cfg, req)
             let (kind, flash) = notice ?? ("ok", flash_from_query(form_get(query, "ok", "")))
             let page = match rid {
+                ROUTE_SHELL_STATE => shell_state(cfg, snap, badges, repos, now_s)
+                route if route >= ROUTE_ONBOARDING && route <= ROUTE_OB_CAP =>
+                    onboarding_route(mut store, mut fs, cfg, user, badges, snap, repos, req, body_str, now_s, kind, flash)
                 ROUTE_OVERVIEW | ROUTE_RUNNERS_SIM => {
                     if rid == ROUTE_RUNNERS_SIM {
                         kind = "info"
@@ -403,6 +428,12 @@ pub layer PortalApp(defaults: PortalConfig): http.App needs { std.sys.Fs, std.sy
             ROUTE_RUNNER_DONE => {
                 let runner_id = req.param(0) ?? ""
                 if !runner_id.is_empty() {
+                    if (try store.get_runner(runner_id)) is .Ok(runner) && runner.external_id.starts_with("local:paired-") {
+                        let identity = store.node_id_for_token(bearer_token(req)) ?? return http.Response.status(500)
+                        let .Some(node_id) = identity else { return http.Response.status(401) }
+                        if runner.external_id != "local:$node_id:$runner_id" { return http.Response.status(403) }
+                        return complete_dispatch(mut store, node_id, runner_id, now_s)
+                    }
                     drain_and_terminate_runner(mut store, cfg, runner_id, false, now_s)
                 }
                 http.Response.text(200, "{\"ok\":true}").with_content_type("application/json")
@@ -415,7 +446,7 @@ pub layer PortalApp(defaults: PortalConfig): http.App needs { std.sys.Fs, std.sy
                 http.Response.text(200, "{\"ok\":true}").with_content_type("application/json")
             }
             ROUTE_AGENT_HB => {
-                handle_agent_heartbeat(mut store, body_str, now_s)
+                handle_agent_heartbeat(mut store, cfg, req, body_str, now_s)
             }
             ROUTE_CACHE_CREATE => {
                 let creq = std.json.decode<cache.ReserveRequest>(body_str) catch {
@@ -685,7 +716,7 @@ priv fn dispatch_queued_job(
             let active_region = match provider {
                 .Azure => pol.azure_region.clone()
                 .Aws => pol.aws_region.clone()
-                .Local => pool.cloud_region.clone()
+                .Local | .Managed => pool.cloud_region.clone()
             }
             let effective_pool = core.RunnerPool { cloud_region: active_region.clone(), ..pool }
             let initial_runner = core.RunnerInstance {
@@ -749,13 +780,25 @@ priv fn dispatch_queued_job(
                     let hit: Option<providers.LaunchResult> = .None
                     for n in nodes {
                         if hit is .None && n.online && n.os == spec.pool.os && n.arch == spec.pool.arch && n.active_slots < n.max_slots {
-                            if (try providers.dispatch_local(n, spec)) is .Ok(res) {
+                            if n.endpoint == "outbound" {
+                                let payload = providers.LocalDispatchRequest {
+                                    runner_id: spec.runner_id.clone(), runner_name: spec.runner_name.clone(),
+                                    jit_config: spec.jit_config.clone(), cache_url: spec.cache_url.clone(),
+                                    cache_token: spec.cache_token.clone(), job_id: spec.job_id, repo: spec.repo.clone(),
+                                }
+                                if (try store.enqueue_agent_job(core.AgentJobDispatch {
+                                    id: spec.runner_id.clone(), node_id: n.id.clone(), payload_json: std.json.encode(payload), created_at_s: now_s,
+                                })).is_ok() {
+                                    hit = .Some(providers.LaunchResult { external_id: "local:${n.id}:${spec.runner_id}", target_note: n.name.clone() })
+                                }
+                            } else if (try providers.dispatch_local(n, spec, cfg.agent_token)) is .Ok(res) {
                                 hit = .Some(res)
                             }
                         }
                     }
                     hit
                 }
+                .Managed => try providers.launch_managed_runner(cfg.cloud_creds, spec)
             }
 
             match launched {
@@ -857,14 +900,17 @@ priv fn drain_and_terminate_runner(
                 let nodes = store.list_local_nodes() catch { _ => [] }
                 let stopped = true
                 for n in nodes {
-                    if r.external_id.contains(n.id) {
-                        if (try providers.stop_local(n, r.id)) is .Err(_) {
+                    if r.external_id == "local:${n.id}:${r.id}" {
+                        if n.endpoint == "outbound" {
+                            stopped = cancel_queued_dispatch(cfg, n.id, r.id, now_s)
+                        } else if (try providers.stop_local(n, r.id, cfg.agent_token)) is .Err(_) {
                             stopped = false
                         }
                     }
                 }
                 stopped
             }
+            .Managed => providers.terminate_managed_runner(cfg.cloud_creds, r.external_id) ?? false
         }
     }
 
@@ -876,11 +922,24 @@ priv fn drain_and_terminate_runner(
 
 priv fn handle_agent_heartbeat(
     mut store: core.Store,
+    cfg: PortalConfig,
+    req: http.Request,
     body_str: str,
     now_s: i64,
 ) -> http.Response needs { std.sys.Fs } {
     let node = std.json.decode<core.LocalNode>(body_str) catch {
         _ => return http.Response.error_json(400, "bad_json", "invalid LocalNode heartbeat")
+    }
+    let token = bearer_token(req)
+    if (store.node_id_for_token(token) ?? return http.Response.status(500)) is .Some(id) {
+        if id != node.id { return http.Response.status(401) }
+        node.endpoint = "outbound"
+        for existing in store.list_local_nodes() ?? [] {
+            if existing.id == id { node.name = existing.name.clone() }
+        }
+    } else if node.id.starts_with("paired-") || node.endpoint == "outbound" ||
+        (!cfg.agent_token.is_empty() && !std.crypto.ct_eq(cfg.agent_token, token)) {
+        return http.Response.status(401)
     }
     let updated = core.LocalNode { last_heartbeat_s: now_s, online: true, ..node }
     store.upsert_local_node(updated) catch {
@@ -1181,4 +1240,71 @@ priv fn cache_put(cfg: PortalConfig, file: str, query: Map<str, str>, body: [u8]
     } catch {
         _ => http.Response.error_json(500, "io_error", "cache write failed")
     }
+}
+
+@derive(std.Json)
+priv struct NodePairInput {
+    code: str
+    name: str = "Local runner"
+    os: str = "linux"
+    arch: str = "x64"
+    max_slots: u64 = 1
+}
+
+@derive(std.Json)
+priv struct NodeCredentials {
+    node_id: str
+    node_token: str
+}
+
+priv fn bearer_token(req: http.Request) -> str {
+    (req.header("authorization") ?? "").strip_prefix("Bearer ") ?? ""
+}
+
+priv fn agent_route(mut store: core.Store, req: http.Request, now: i64) -> http.Response needs { std.sys.Fs, netffi.RawNet } {
+    let body = std.text.from_utf8_slice(req.body_bytes()) ?? return http.Response.status(400)
+    if req.route_id() == ROUTE_AGENT_PAIR {
+        let input = std.json.decode<NodePairInput>(body) ?? return http.Response.status(400)
+        let id = "paired-${netffi.random_hex(16) ?? return http.Response.status(500)}"
+        let token = netffi.random_hex(32) ?? return http.Response.status(500)
+        let code = store.consume_pairing_code(core.agent_token_hash(input.code.trim()), now) ?? return http.Response.status(500)
+        let .Some(pair) = code else { return http.Response.error_json(401, "bad_code", "Invalid or expired pairing code.") }
+        let node = core.LocalNode {
+            id: id.clone(), name: if pair.label.is_empty() { input.name.clone() } else { pair.label.clone() },
+            os: input.os.clone(), arch: input.arch.clone(), endpoint: "outbound", max_slots: std.num.max(input.max_slots, 1),
+            active_slots: 0, cpu_pct: 0, mem_used_gb: 0, mem_total_gb: 0, load_1m_x100: 0, last_heartbeat_s: now, online: true,
+        }
+        store.set_node_token_hash(id, core.agent_token_hash(token)) ?? return http.Response.status(500)
+        store.upsert_local_node(node) ?? return http.Response.status(500)
+        return http.Response.json(200, NodeCredentials { node_id: id, node_token: token }).with_header("Cache-Control", "no-store")
+    }
+    let found = store.node_id_for_token(bearer_token(req)) ?? return http.Response.status(500)
+    let .Some(node_id) = found else { return http.Response.status(401) }
+    if req.route_id() == ROUTE_AGENT_NEXT {
+        if !(req.method() is .Get) { return http.Response.status(405) }
+        let job = store.claim_next_agent_job(node_id, now) ?? return http.Response.status(500)
+        let .Some(row) = job else { return http.Response.empty(204) }
+        return http.Response.json(200, row).with_header("Cache-Control", "no-store")
+    }
+    let bytes = std.bytes.of_str(body)
+    let input = std.json.Cursor.new(bytes.view_of())
+    let id = input.str_or("id", input.str_or("dispatch_id", "") ?? "") ?? ""
+    if id.is_empty() { return http.Response.status(400) }
+    complete_dispatch(mut store, node_id, id, now)
+}
+
+priv fn cancel_queued_dispatch(cfg: PortalConfig, node_id: str, id: str, now: i64) -> bool needs { std.sys.Fs } {
+    let db = bsqlite.Database.open_rw(cfg.db_path) ?? return false
+    defer db.close()
+    let changed = db.exec_params("UPDATE agent_job_dispatches SET status='completed',completed_at_s=?,payload_json='' WHERE node_id=? AND id=? AND status='queued'",
+        [.Int(now), .Text(std.bytes.of_str(node_id)), .Text(std.bytes.of_str(id))]) ?? return false
+    changed == 1
+}
+
+priv fn complete_dispatch(mut store: core.Store, node_id: str, id: str, now: i64) -> http.Response needs { std.sys.Fs } {
+    if !(store.complete_agent_job(node_id, id, now) ?? return http.Response.status(500)) { return http.Response.status(409) }
+    if (try store.get_runner(id)) is .Ok(runner) && runner.external_id == "local:$node_id:$id" && runner.state.is_active() {
+        store.mark_runner_state(id, .Terminated, now) ?? return http.Response.status(500)
+    }
+    http.Response.text(200, "{\"ok\":true}").with_content_type("application/json")
 }

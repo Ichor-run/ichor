@@ -38,7 +38,7 @@ test "portal router compiles cleanly with all public endpoints" {
     let b = http.RouterBuilder.new()
     register_routes(mut b)?
     let r = b.compile()?
-    assert r.len() == 110
+    assert r.len() == 136
 }
 
 test "form parsing and url decoding handle special chars" {
@@ -1328,6 +1328,247 @@ test "portal settings do not silently disable saved auth or overwrite unreadable
                 std.sys.Fs.write_durable(file, original, .Stable)?
             }
             assert http.call(.Get, "/settings", settings_session("first")).status == 200
+        }
+    }
+}
+
+test "onboarding routes enforce owner access and drive shell and live state" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        let member = settings_session("viewer")
+        provide { PortalApp(cfg.clone()) } {
+            let page = http.call(.Get, "/onboarding", SETTINGS_ADMIN)
+            assert page.status == 200 && test_body(page).contains("/onboarding/machine")
+            for action in ["machine", "repo/create", "repo/import", "repo/check", "hub/pair", "hub/publish", "agents/connect",
+                "agents/token", "machines/add", "machines/code", "azure/start", "azure/check", "azure/cli", "aws/profile", "aws/outputs", "cap"] {
+                assert http.call(.Post, "/onboarding/$action", member).status == 403
+            }
+            assert http.call(.Get, "/shell/state", member).status == 403
+            assert http.call(.Get, "/shell/state").status == 401
+            assert http.call(.Post, "/onboarding/machine", SETTINGS_ADMIN, "mode=mini-server&slots=3").status == 303
+            assert http.call(.Post, "/onboarding/cap", SETTINGS_ADMIN, "cap_usd=50").status == 303
+            let store = core.Store.open(cfg.db_path)?
+            defer store.close()
+            let policy = store.load_policy()?
+            assert policy.local_max_concurrent == 3 && policy.monthly_budget_cents == 5000
+            let shell = http.call(.Get, "/shell/state", SETTINGS_ADMIN)
+            assert shell.status == 200 && test_body(shell).contains("\"stay_awake\":true") && test_body(shell).contains("\"schema\":1")
+            assert test_body(http.call(.Get, "/live/strip")).contains("<title>Live jobs</title>")
+            let script = test_body(http.call(.Get, "/pair.sh"))
+            assert script.contains("--code") && script.contains("https://ichor.example") && script.contains("ichor-agent pair")
+            assert test_body(http.call(.Get, "/pair.sh?code=ABCD-EFGH")).contains("ABCD-EFGH")
+            assert http.call(.Get, "/api/sync/status", member).status == 403
+            let summary = http.call(.Get, "/api/sync/status", SETTINGS_ADMIN)
+            assert summary.status == 200 && test_body(summary).contains("sync_outbox") && test_body(summary).contains("sync_repository")
+        }
+    }
+}
+
+test "onboarding blocks secrets on every branch before public visibility and accepts a clean repo" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        let fs = forge.ForgeStore.open(cfg.db_path)?
+        defer fs.close()
+        let repo = forge.create_bare_repo(mut fs, cfg.forge_storage, "dev", "sample", "", "private", "main")?
+        let tree = fixture_git(repo, ["mktree"])?
+        let _ = fixture_commit(repo, "main", "", tree, "clean")?
+        let blob = fixture_git(repo, ["hash-object", "-w", "--stdin"], "-----BEGIN PRIVATE KEY-----\n")?
+        let leaked = fixture_git(repo, ["mktree"], "100644 blob $blob\tleak.pem\n")?
+        let _ = fixture_commit(repo, "other", "", leaked, "blocked")?
+        provide { PortalApp(cfg.clone()) } {
+            let target = "/onboarding/hub/publish"
+            let form = "repo=dev%2Fsample&publish=1"
+            let blocked = http.call(.Post, target, SETTINGS_ADMIN, form)
+            let msg = test_payload(test_cookie(blocked, "ichor_flash"))
+            assert msg.starts_with("err|") && msg.contains("leak.pem")
+            assert (fs.get_repo("dev", "sample")? ?? fail forge.Error.Invalid { detail: "missing" }).visibility == "private"
+            let _ = fixture_git(repo, ["update-ref", "-d", "refs/heads/other"])?
+            let clean = http.call(.Post, target, SETTINGS_ADMIN, form)
+            assert test_payload(test_cookie(clean, "ichor_flash")).starts_with("ok|")
+            assert (fs.get_repo("dev", "sample")? ?? fail forge.Error.Invalid { detail: "missing" }).visibility == "public"
+            assert http.call(.Post, target, SETTINGS_ADMIN, "repo=dev%2Fsample&publish=0").status == 303
+            assert (fs.get_repo("dev", "sample")? ?? fail forge.Error.Invalid { detail: "missing" }).visibility == "private"
+            let publish = http.call(.Post, "/api/sync/publish", SETTINGS_ADMIN, r#"{"owner":"dev","repo":"sample"}"#)
+            assert publish.status == 403
+        }
+    }
+}
+
+test "onboarding AWS outputs and runtime hub and managed secrets reload privately" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        provide { PortalApp(cfg.clone()) } {
+            let raw = r#"{"AccessKeyId":"fixture-id","SecretAccessKey":"private-aws","SubnetId":"subnet-test","SecurityGroupId":"sg-test","AmiId":"ami-test","Region":"us-west-2"}"#
+            let result = http.call(.Post, "/onboarding/aws/outputs", SETTINGS_ADMIN, "outputs_json=${providers.url_encode(raw)}")
+            assert result.status == 303 && !result.headers.contains("private-aws")
+            assert settings_save("runtime", "ichor_hub_url=https%3A%2F%2Fhub.example&ichor_hub_node_id=paired&ichor_hub_node_token=private-hub&ichor_cloud_url=https%3A%2F%2Fcompute.example&ichor_cloud_api_key=private-managed").starts_with("ok|")
+            let file = ci_file(cfg, "settings.secrets.json")
+            assert (std.sys.Fs.stat(file)?.mode & 0o777) == 0o600
+            let secret = std.sys.Fs.read_text(file)?
+            let plain = std.sys.Fs.read_text(ci_file(cfg, "settings.json"))?
+            assert !plain.contains("private-") && plain.contains("subnet-test") && plain.contains("paired")
+            assert secret.contains("private-aws") && secret.contains("private-hub") && secret.contains("private-managed")
+            let cloud = effective_portal_config(cfg).cloud_creds
+            assert cloud.aws_access_key_id == "fixture-id" && cloud.aws_secret_access_key == "private-aws" && cloud.aws_region == "us-west-2"
+            assert cloud.ichor_cloud_url == "https://compute.example" && cloud.ichor_cloud_api_key == "private-managed"
+            let bad = http.call(.Post, "/onboarding/aws/outputs", SETTINGS_ADMIN, "outputs_json=%7B%7D")
+            assert test_payload(test_cookie(bad, "ichor_flash")).starts_with("err|")
+            assert std.sys.Fs.read_text(file)? == secret
+        }
+    }
+}
+
+priv fn portal_job(labels: str, now: i64) -> core.JobRecord {
+    core.JobRecord {
+        github_job_id: 445, run_id: 901, repo: "dev/demo", workflow: "checks", job_name: "build",
+        labels_csv: labels.clone(), status: "queued", pool_id: "", runner_id: "", queued_at_s: now,
+        started_at_s: 0, completed_at_s: 0, cost_usd_micros: 0,
+    }
+}
+
+test "onboarding single use codes authenticate outbound claims and completion" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        let store = core.Store.open(cfg.db_path)?
+        defer store.close()
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        provide { PortalApp(cfg.clone()) } {
+            let minted = http.call(.Post, "/onboarding/machines/code", SETTINGS_ADMIN)
+            assert minted.status == 200 && minted.header("Cache-Control") == .Some("no-store")
+            let tail = test_body(minted).split("--code ")
+            assert tail.len() == 2
+            let code = tail[1][0..9].clone()
+            let body = "{\"code\":\"$code\",\"name\":\"worker\",\"os\":\"linux\",\"arch\":\"x64\"}"
+            assert http.call(.Post, "/api/agent/pair", "", r#"{"code":"invalid"}"#).status == 401
+            let pair = http.call(.Post, "/api/agent/pair", "", body)
+            assert pair.status == 200 && pair.header("Cache-Control") == .Some("no-store")
+            assert http.call(.Post, "/api/agent/pair", "", body).status == 401
+            let keys = std.json.decode<Map<str, str>>(test_body(pair))?
+            let token = form_get(keys, "node_token", "")
+            let id = form_get(keys, "node_id", "")
+            assert token.len() >= 64 && store.verify_node_token(id, token)?
+            let auth = "Authorization: Bearer $token"
+            let next = "/api/agent/next-job"
+            let done = "/api/agent/complete"
+            assert http.call(.Get, next, SETTINGS_ADMIN).status == 401
+            assert http.call(.Post, done, "Authorization: Bearer invalid", "{}").status == 401
+            assert http.call(.Get, next, auth).status == 204
+            let nodes = store.list_local_nodes()?
+            let node = nodes[0].clone()
+            for row in nodes { if row.id == id { node = row.clone() } }
+            assert node.id == id
+            assert http.call(.Post, "/api/agent/heartbeat", "", std.json.encode(node)).status == 401
+            assert http.call(.Post, "/api/agent/heartbeat", auth, std.json.encode(node)).status == 200
+            assert store.enqueue_job_if_new(portal_job("self-hosted,linux,local", now))?
+            assert drain_queued_jobs(mut store, cfg, now, now, 1) == 1
+            let response = http.call(.Get, next, auth)
+            assert response.status == 200
+            let job = std.json.decode<core.AgentJobDispatch>(test_body(response))?
+            assert job.node_id == id && job.status == "claimed"
+            assert std.json.decode<providers.LocalDispatchRequest>(job.payload_json)?.job_id == 445
+            assert http.call(.Get, next, auth).status == 204
+            let completion = "{\"id\":\"${job.id}\"}"
+            assert http.call(.Post, done, auth, completion).status == 200
+            assert http.call(.Post, done, auth, completion).status == 409
+            assert store.get_runner(job.id)?.state is .Terminated
+            let second = portal_job("self-hosted,linux,local", now)
+            second.github_job_id += 1
+            assert store.enqueue_job_if_new(second)?
+            assert drain_queued_jobs(mut store, cfg, now + 1, now, 1) == 1
+            let delivery = std.json.decode<core.AgentJobDispatch>(test_body(http.call(.Get, next, auth)))?
+            let finished = "/api/runners/${delivery.id}/finished"
+            assert http.call(.Post, finished, "Authorization: Bearer invalid").status == 401
+            assert http.call(.Post, finished, auth).status == 200
+            assert store.get_runner(delivery.id)?.state is .Terminated
+            assert !store.complete_agent_job(id, delivery.id, now)?
+        }
+    }
+}
+
+layer ManagedPortalTransport(deleted: bool): netffi.Transport {
+    fn request(method: str, url: str, headers_nl: str, body: str, timeout_ms: u64) -> netffi.HttpReply fails { netffi.Error } {
+        let _ = timeout_ms
+        assert headers_nl.contains("Authorization: Bearer compute-key")
+        if method == "POST" {
+            assert url == "https://compute.example/v1/runners" && body.contains("dev/demo")
+            return netffi.HttpReply { status: 201, body: r#"{"external_id":"worker-445","target_note":"managed"}"#, headers: "" }
+        }
+        assert method == "DELETE" && url == "https://compute.example/v1/runners/worker-445"
+        netffi.HttpReply { status: if deleted { 204 } else { 202 }, body: "", headers: "" }
+    }
+}
+
+test "managed dispatch persists the launch and retries deletion until confirmed" {
+    provide { std.sys.Host, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        cfg.cloud_creds.ichor_cloud_url = "https://compute.example"
+        cfg.cloud_creds.ichor_cloud_api_key = "compute-key"
+        let store = core.Store.open(cfg.db_path)?
+        defer store.close()
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        store.upsert_pool(core.RunnerPool {
+            id: "managed", name: "Managed", provider: .Managed, os: "linux", arch: "x64", cloud_region: "auto",
+            instance_type: "small", vcpu: 4, ram_gb: 8, hourly_usd_micros: 15000, spot: true,
+            max_concurrency: 1, priority: 1, labels: "managed", enabled: true,
+        })?
+        assert store.enqueue_job_if_new(portal_job("self-hosted,linux,managed", now))?
+        let id = "br-managed-445-$now"
+        provide { ManagedPortalTransport(false) } {
+            assert drain_queued_jobs(mut store, cfg, now, now, 1) == 1
+            assert store.get_runner(id)?.external_id == "worker-445"
+            drain_and_terminate_runner(mut store, cfg, id, false, now)
+            assert store.get_runner(id)?.state is .Draining
+        }
+        provide { ManagedPortalTransport(true) } {
+            drain_and_terminate_runner(mut store, cfg, id, false, now)
+            assert store.get_runner(id)?.state is .Terminated
+        }
+    }
+}
+
+layer PortalAzureSignIn: netffi.Transport {
+    fn request(method: str, url: str, headers_nl: str, body: str, timeout_ms: u64) -> netffi.HttpReply fails { netffi.Error } {
+        let _ = timeout_ms
+        if url.ends_with("/devicecode") {
+            assert method == "POST" && body.contains("client_id=app")
+            return netffi.HttpReply { status: 200, body: r#"{"device_code":"sensitive-code","user_code":"ENTER-HERE","verification_uri":"https://login.example","interval":0}"#, headers: "" }
+        }
+        if url.ends_with("/token") {
+            assert method == "POST" && body.contains("sensitive-code")
+            return netffi.HttpReply { status: 200, body: r#"{"access_token":"temporary-access"}"#, headers: "" }
+        }
+        assert method == "GET" && headers_nl == "Authorization: Bearer temporary-access"
+        if url.contains("/usages?") { return netffi.HttpReply { status: 200, body: r#"{"value":[]}"#, headers: "" } }
+        netffi.HttpReply { status: 200, body: r#"{"value":[{"subscriptionId":"example-subscription","state":"Enabled","tenantId":"example-tenant"}]}"#, headers: "" }
+    }
+}
+
+test "onboarding Azure sign-in keeps the device code private and forgets the temporary grant" {
+    provide { std.sys.Host, netffi.RawNet, PortalAzureSignIn, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        cfg.cloud_creds.azure_client_id = "app"
+        provide { PortalApp(cfg.clone()) } {
+            let start = http.call(.Post, "/onboarding/azure/start", SETTINGS_ADMIN)
+            assert start.status == 303
+            let file = ci_file(cfg, "azure-device.json")
+            assert (std.sys.Fs.stat(file)?.mode & 0o777) == 0o600
+            let page = test_body(http.call(.Get, "/onboarding?tab=azure", SETTINGS_ADMIN))
+            assert page.contains("ENTER-HERE") && !page.contains("sensitive-code")
+            assert http.call(.Post, "/onboarding/azure/check", SETTINGS_ADMIN).status == 303
+            let saved = std.sys.Fs.read_text(file)?
+            assert saved.contains("example-subscription") && !saved.contains("sensitive-code") && !saved.contains("temporary-access")
         }
     }
 }

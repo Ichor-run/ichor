@@ -20,6 +20,12 @@ pub struct Repo {
     pub mirror_mode: str = "none"
     pub mirror_branch_filter: str = ""
     pub disable_github_actions: bool = false
+    pub ci_enabled: bool = true
+    pub fork_of_id: str = ""
+    pub pool_id: str = ""
+    pub home_node_id: str = ""
+    pub sync_mode: str = "local_only"
+    pub ref_epoch: i64 = 0
     pub merge_strategy: str = "ff"
     pub disk_path: str = ""
     pub created_at: i64 = 0

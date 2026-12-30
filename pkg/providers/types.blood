@@ -19,6 +19,9 @@ pub struct CloudCredentials {
     pub azure_ssh_public_key: str = ""
     pub aws_access_key_id: str = ""
     pub aws_secret_access_key: str = ""
+    pub aws_session_token: str = ""
+    pub ichor_cloud_url: str = ""
+    pub ichor_cloud_api_key: str = ""
     pub aws_region: str = "us-east-1"
     pub aws_subnet_id: str = ""
     pub aws_security_group_id: str = ""
@@ -27,6 +30,7 @@ pub struct CloudCredentials {
     pub cache_token: str = ""
 }
 
+@derive(std.Json)
 pub struct LaunchSpec {
     pub runner_id: str
     pub runner_name: str
@@ -37,6 +41,11 @@ pub struct LaunchSpec {
     pub job_id: i64
     pub repo: str
     pub workflow: str
+    pub forge_run_id: str = ""
+    pub forge_repo_url: str = ""
+    pub forge_commit_sha: str = ""
+    pub forge_job_token: str = ""
+    pub forge_script: str = ""
 }
 
 @derive(std.Json)
@@ -49,6 +58,7 @@ pub struct LaunchResult {
 /// Runs the GitHub runner as non-root user `ichor`, installs a job-started cache hook,
 /// sends periodic runner heartbeats, and powers off cleanly on exit.
 pub fn build_cloud_init_script(spec: LaunchSpec) -> str {
+    if !spec.forge_run_id.is_empty() { return forge_cloud_init(spec) }
     """
 #!/usr/bin/env bash
 set -euo pipefail
@@ -114,4 +124,58 @@ pub fn url_encode(s: str) -> str {
         }
     }
     out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn shell_arg(value: str) -> str {
+    "'${value.replace("'", "'\\''")}'"
+}
+
+priv fn forge_cloud_init(spec: LaunchSpec) -> str {
+    let base = spec.cache_url.strip_suffix("/") ?? spec.cache_url.clone()
+    let repo = url_encode(spec.repo).replace("%2F", "/")
+    let check = "$base/api/v1/repos/$repo/checks/${url_encode(spec.forge_commit_sha)}"
+    let runner = "$base/api/runners/${url_encode(spec.runner_id)}"
+    let script = netffi.base64_encode(std.bytes.of_str(spec.forge_script))
+    let context = std.json.encode(spec.forge_run_id)
+    let fetch_auth = if spec.forge_repo_url.starts_with("$base/") {
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0=\"Authorization: Bearer $$token\""
+    } else { "" }
+    """
+#!/usr/bin/env bash
+set -euo pipefail
+token=${shell_arg(spec.forge_job_token)}
+runner=${shell_arg(runner)}
+check=${shell_arg(check)}
+context=${shell_arg(context)}
+(
+  while true; do
+    curl -fsS --max-time 15 -X POST -H "Authorization: Bearer $$token" "$$runner/heartbeat" >/dev/null || true
+    sleep 45
+  done
+) &
+hb=$$!
+cleanup() {
+  rc=$$?
+  kill "$$hb" 2>/dev/null || true
+  state=failure
+  if [ "$$rc" = 0 ]; then state=success; fi
+  printf '{"context":%s,"state":"%s","exit_code":%d}' "$$context" "$$state" "$$rc" |
+    curl -fsS --max-time 30 -H 'Content-Type: application/json' -H "Authorization: Bearer $$token" --data-binary @- "$$check" || true
+  curl -fsS --max-time 15 -X POST -H "Authorization: Bearer $$token" "$$runner/finished" >/dev/null || true
+  shutdown -h now || poweroff -f || true
+}
+trap cleanup EXIT
+if ! command -v git >/dev/null; then
+  if command -v apt-get >/dev/null; then apt-get update && apt-get install -y git; else dnf install -y git; fi
+fi
+id -u ichor-job >/dev/null 2>&1 || useradd -m -s /bin/sh ichor-job
+work=$$(mktemp -d)
+chown ichor-job "$$work"
+cd "$$work"
+runuser -u ichor-job -- git init -q
+runuser -u ichor-job -- env GIT_TERMINAL_PROMPT=0 $fetch_auth git fetch -q --depth=1 -- ${shell_arg(spec.forge_repo_url)} ${shell_arg(spec.forge_commit_sha)}
+runuser -u ichor-job -- git checkout -q --detach FETCH_HEAD
+test "$$(runuser -u ichor-job -- git rev-parse HEAD)" = ${shell_arg(spec.forge_commit_sha)}
+printf '%s' '$script' | base64 -d | runuser -u ichor-job -- env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/ichor-job ICHOR_RUNNER_ID=${shell_arg(spec.runner_id)} /bin/sh -e
+"""
 }

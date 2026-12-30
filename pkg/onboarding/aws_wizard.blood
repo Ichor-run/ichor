@@ -1,0 +1,299 @@
+namespace onboarding
+
+priv const AWS_UBUNTU_NOBLE_SSM: str = "/aws/service/canonical/ubuntu/server/noble/stable/current/amd64/hvm/ebs-gp3/ami-id"
+
+pub fn parse_aws_profiles(config_txt: str, creds_txt: str) -> Vec<AwsProfileEntry> {
+    let entries: Vec<AwsProfileEntry> = []
+    let cur_idx: Option<u64> = .None
+
+    for raw_line in config_txt.lines() {
+        let line = trim_ini_line(raw_line)
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") {
+            let header = line[1..line.len() - 1].trim()
+            let name = if header == "default" {
+                "default"
+            } else if header.starts_with("profile ") {
+                header[8..header.len()].trim()
+            } else {
+                ""
+            }
+            if name.is_empty() {
+                cur_idx = .None
+            } else {
+                cur_idx = .Some(find_or_insert_profile(mut entries, name))
+            }
+            continue
+        }
+        if cur_idx is .Some(idx) {
+            let (k, v) = split_kv(line)
+            if k == "region" && !v.is_empty() {
+                entries[idx].r#region = v
+            }
+        }
+    }
+
+    let cred_idx: Option<u64> = .None
+    for raw_line in creds_txt.lines() {
+        let line = trim_ini_line(raw_line)
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") {
+            let name = line[1..line.len() - 1].trim()
+            if name.is_empty() {
+                cred_idx = .None
+            } else {
+                cred_idx = .Some(find_or_insert_profile(mut entries, name))
+            }
+            continue
+        }
+        if cred_idx is .Some(idx) {
+            let (k, v) = split_kv(line)
+            if (k == "aws_access_key_id" || k == "aws_session_token" || k == "role_arn") && !v.is_empty() {
+                entries[idx].has_credentials = true
+            }
+        }
+    }
+
+    entries
+}
+
+pub fn render_aws_cloudformation_template(r#region: str) -> str {
+    let target_region = if r#region.trim().is_empty() { "us-east-1" } else { r#region.trim() }
+    """
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Minimal ephemeral runner IAM user, zero-inbound security group, and Ubuntu 24.04 SSM AMI reference for ichor ($target_region).
+
+Parameters:
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: $AWS_UBUNTU_NOBLE_SSM
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC ID for the runner security group.
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Public subnet ID for ephemeral runner instances.
+
+Resources:
+  RunnerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Zero-inbound security group for ichor ephemeral runners
+      VpcId: !Ref VpcId
+      SecurityGroupIngress: []
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: ichor
+          Value: "true"
+
+  RunnerIamUser:
+    Type: AWS::IAM::User
+    Properties:
+      Tags:
+        - Key: ichor
+          Value: "true"
+
+  RunnerIamPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: ichor-ephemeral-runner-policy
+      Users:
+        - !Ref RunnerIamUser
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: LaunchRunners
+            Effect: Allow
+            Action:
+              - ec2:RunInstances
+              - ec2:CreateTags
+              - ec2:DescribeInstances
+            Resource: "*"
+          - Sid: TerminateTaggedRunnersOnly
+            Effect: Allow
+            Action:
+              - ec2:TerminateInstances
+            Resource: "*"
+            Condition:
+              StringEquals:
+                ec2:ResourceTag/ichor: "true"
+
+  RunnerAccessKey:
+    Type: AWS::IAM::AccessKey
+    Properties:
+      UserName: !Ref RunnerIamUser
+
+Outputs:
+  AccessKeyId:
+    Value: !Ref RunnerAccessKey
+  SecretAccessKey:
+    Value: !GetAtt RunnerAccessKey.SecretAccessKey
+  SubnetId:
+    Value: !Ref SubnetId
+  SecurityGroupId:
+    Value: !Ref RunnerSecurityGroup
+  AmiId:
+    Value: !Ref AmiId
+  Region:
+    Value: !Ref AWS::Region
+"""
+}
+
+pub fn build_aws_quick_create_url(r#region: str, template_url: str, stack_name: str) -> str {
+    let clean_region = if r#region.trim().is_empty() { "us-east-1" } else { r#region.trim() }
+    let clean_stack = if stack_name.trim().is_empty() { "ichor-runners" } else { stack_name.trim() }
+    let enc_region = providers.url_encode(clean_region)
+    let enc_tpl = providers.url_encode(template_url.trim())
+    let enc_stack = providers.url_encode(clean_stack)
+    "https://$clean_region.console.aws.amazon.com/cloudformation/home?region=$enc_region#/stacks/create/review?templateURL=$enc_tpl&stackName=$enc_stack"
+}
+
+pub fn parse_aws_stack_outputs_json(raw_json: str) -> AwsOutputsParseResult {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        return AwsOutputsParseResult {
+            ok: false,
+            error: "empty AWS stack outputs JSON",
+        }
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let kind = root.kind() catch {
+        _ => return AwsOutputsParseResult {
+            ok: false,
+            error: "malformed JSON in AWS stack outputs",
+        }
+    }
+
+    let res = AwsOutputsParseResult { ok: false }
+    if kind is .Array {
+        apply_outputs_array(mut res, mut root)
+    } else if kind is .Object {
+        let stacks_opt = root.get_field("Stacks") catch { _ => .None }
+        let outputs_opt = root.get_field("Outputs") catch { _ => .None }
+        if stacks_opt is .Some(stacks_arr) {
+            if (try stacks_arr.index(0)) is .Ok(first_stack) {
+                let s_outs = first_stack.get_field("Outputs") catch { _ => .None }
+                if s_outs is .Some(arr) {
+                    apply_outputs_array(mut res, mut arr)
+                }
+            }
+        } else if outputs_opt is .Some(arr) {
+            apply_outputs_array(mut res, mut arr)
+        } else {
+            apply_flat_object(mut res, mut root)
+        }
+    } else {
+        return AwsOutputsParseResult {
+            ok: false,
+            error: "expected JSON object or Outputs array",
+        }
+    }
+
+    validate_aws_outputs(mut res)
+    res
+}
+
+priv fn apply_outputs_array(mut res: AwsOutputsParseResult, mut arr: std.json.Cursor) {
+    loop {
+        let elem_opt = arr.next_elem() catch { _ => break }
+        let .Some(item) = elem_opt else { break }
+        let k = item.str_or("OutputKey", "") catch { _ => "" }
+        let v = item.str_or("OutputValue", "") catch { _ => "" }
+        if !k.is_empty() {
+            assign_aws_field(mut res, k, v.trim())
+        }
+    }
+}
+
+priv fn apply_flat_object(mut res: AwsOutputsParseResult, mut obj: std.json.Cursor) {
+    loop {
+        let field_opt = obj.next_field() catch { _ => break }
+        let .Some(f) = field_opt else { break }
+        let k = f.key_str() catch { _ => continue }
+        let v = f.value.as_str() catch { _ => continue }
+        assign_aws_field(mut res, k, v.trim())
+    }
+}
+
+priv fn assign_aws_field(mut res: AwsOutputsParseResult, key: str, val: str) {
+    let norm = std.text.ascii_lower_str(key.trim()).replace("_", "")
+    if norm == "accesskeyid" {
+        res.access_key_id = val.clone()
+    } else if norm == "secretaccesskey" {
+        res.secret_access_key = val.clone()
+    } else if norm == "subnetid" {
+        res.subnet_id = val.clone()
+    } else if norm == "securitygroupid" {
+        res.security_group_id = val.clone()
+    } else if norm == "amiid" {
+        res.ami_id = val.clone()
+    } else if norm == "region" || norm == "awsregion" {
+        res.r#region = val.clone()
+    } else if norm == "rolearn" {
+        res.role_arn = val.clone()
+    }
+}
+
+priv fn validate_aws_outputs(mut res: AwsOutputsParseResult) {
+    if res.access_key_id.is_empty() {
+        res.error = "missing AccessKeyId in AWS outputs"
+        return
+    }
+    if res.secret_access_key.is_empty() {
+        res.error = "missing SecretAccessKey in AWS outputs"
+        return
+    }
+    if !res.subnet_id.is_empty() && !res.subnet_id.starts_with("subnet-") {
+        res.error = "invalid SubnetId format (expected subnet-...)"
+        return
+    }
+    if !res.security_group_id.is_empty() && !res.security_group_id.starts_with("sg-") {
+        res.error = "invalid SecurityGroupId format (expected sg-...)"
+        return
+    }
+    if !res.ami_id.is_empty() && !res.ami_id.starts_with("ami-") {
+        res.error = "invalid AmiId format (expected ami-...)"
+        return
+    }
+    res.ok = true
+}
+
+priv fn find_or_insert_profile(mut entries: Vec<AwsProfileEntry>, name: str) -> u64 {
+    for i in 0..entries.len() {
+        if entries[i].name == name {
+            return i
+        }
+    }
+    let idx = entries.len()
+    entries.push(AwsProfileEntry {
+        name: name.clone(),
+        is_default: name == "default",
+    })
+    idx
+}
+
+priv fn trim_ini_line(raw: str) -> str {
+    let s = raw.clone()
+    if s.ends_with("\r") && s.len() > 0 {
+        s = s[0..s.len() - 1].clone()
+    }
+    let t = s.trim()
+    if t.starts_with("#") || t.starts_with(";") {
+        return ""
+    }
+    t
+}
+
+priv fn split_kv(line: str) -> (str, str) {
+    let eq_pos = std.text.find(line, "=") catch { _ => return ("", "") }
+    let k = std.text.ascii_lower_str(line[0..eq_pos].trim())
+    let v = if eq_pos + 1 < line.len() { line[eq_pos + 1..line.len()].trim() } else { "" }
+    (k, v)
+}

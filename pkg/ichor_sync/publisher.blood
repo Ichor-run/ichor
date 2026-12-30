@@ -1,0 +1,196 @@
+namespace ichor_sync
+
+pub struct SyncLocalStore {
+    priv db: bsqlite.Database
+}
+
+pub fn SyncLocalStore.open_and_migrate(file: str) -> SyncLocalStore needs { std.sys.Fs } fails { forge.Error } {
+    let db = db_open(file, """
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS sync_repository (
+    repo_id TEXT PRIMARY KEY, bare_repo_path TEXT NOT NULL UNIQUE, epoch INTEGER NOT NULL,
+    published_seq INTEGER NOT NULL, published_root TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sync_outbox (
+    id TEXT PRIMARY KEY, repo_id TEXT NOT NULL UNIQUE, proposal_json TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sync_object (
+    digest TEXT PRIMARY KEY, disk_path TEXT NOT NULL, size_bytes INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sync_conflict (
+    bare_repo_path TEXT NOT NULL, ref_name TEXT NOT NULL, local_oid TEXT NOT NULL, remote_oid TEXT NOT NULL,
+    PRIMARY KEY (bare_repo_path,ref_name,local_oid,remote_oid)
+);
+COMMIT;
+""")?
+    SyncLocalStore { db }
+}
+
+pub fn SyncLocalStore.close(move s: SyncLocalStore) needs { std.sys.Fs } { s.db.close() }
+
+pub fn SyncLocalStore.conflict_count(mut s: SyncLocalStore) -> i64 needs { std.sys.Fs } fails { forge.Error } {
+    number(query(mut s.db, "SELECT COUNT(*) FROM sync_conflict", [])?, 0)
+}
+
+priv fn scan_tip(repo: str, tip: str) -> Vec<str> needs { netffi.RawNet } fails { forge.Error } {
+    let hits: Vec<str> = []
+    let pattern = "BEGIN ([A-Z0-9 -]+ )?PRIVATE KEY|AKIA[A-Z0-9]{16}|(ghp_|github_pat_|sk-)[A-Za-z0-9_-]{8,}"
+    let names = git(repo, ["ls-tree", "-rz", "--name-only", tip.clone()])?
+    for name in names.split("\x00") {
+        if name == ".env" || name.ends_with("/.env") { hits.push(name.clone()) }
+    }
+    let r = run_git(repo, ["grep", "-l", "-z", "-E", "-e", pattern.clone(), tip.clone(), "--"])?
+    if r.exit_code != 0 && r.exit_code != 1 { fail invalid("secret scan failed") }
+    let matches = std.text.from_utf8(r.stdout) catch { _ => fail invalid("invalid tracked filename") }
+    for item in matches.split("\x00") {
+        if item.is_empty() { continue }
+        let name = item.strip_prefix("$tip:") ?? fail invalid("invalid grep output")
+        hits.push(name.clone())
+    }
+    if hits.is_empty() {
+        let prior = git(repo, ["log", "-1", "--format=%H", "--no-ext-diff", "--no-textconv", "-G", pattern, tip.clone(), "--"])?
+        let env = git(repo, ["log", "-1", "--format=%H", tip.clone(), "--", ":(glob)**/.env"])?
+        if !prior.is_empty() || !env.is_empty() { hits.push("history") }
+    }
+    hits
+}
+
+pub fn scan_pre_publish_secrets(bare_repo_path: str, ref_name: str) -> Vec<str> needs { netffi.RawNet } fails { forge.Error } {
+    scan_tip(bare_repo_path, checked_tip(bare_repo_path, ref_name)?)?
+}
+
+priv fn split_bundle(file: str, dir: str, chunk_bytes: u64, prereqs: [str]) -> sync_protocol.BundleManifest needs { std.sys.Fs, netffi.RawNet } fails { forge.Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(file, .Read)?
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let total = std.sys.Fs.size(fd)?
+    let bundle = sync_protocol.BundleManifest {
+        kind: if prereqs.is_empty() { .Full } else { .Delta },
+        prereq_oids: std.slice.to_vec(prereqs), total_bytes: total.to_i64(), bundle_sha256: file_hash(file)?,
+    }
+    let offset = 0u64
+    while offset < total {
+        let size = std.num.min(chunk_bytes, total - offset)
+        let data = std.bytes.Bytes.with_capacity(size)
+        while data.len() < size {
+            let n = std.sys.Fs.read_at(fd, offset + data.len(), size - data.len(), mut data)?
+            if n == 0 { fail invalid("truncated bundle") }
+        }
+        let digest = netffi.hex_encode(std.crypto.sha256(data))
+        std.sys.Fs.write_atomic("$dir/$digest", data)?
+        bundle.chunks.push(sync_protocol.BundleChunkRef { sha256: digest, offset: offset.to_i64(), length: size.to_i64() })
+        offset += size
+    }
+    bundle
+}
+
+pub fn export_snapshot_bundle(bare_repo_path: str, exported_refs: [str], prereq_oids: [str], out_dir: str, chunk_bytes: u64 = 8_388_608) -> sync_protocol.BundleManifest needs { std.sys.Fs, netffi.RawNet } fails { forge.Error } {
+    if exported_refs.is_empty() || chunk_bytes == 0 || chunk_bytes > 104_857_600 { fail invalid("invalid export") }
+    let tips: Map<str, str> = Map.new()
+    for name in exported_refs {
+        if tips.contains(name) { fail invalid("duplicate export") }
+        let tip = checked_tip(bare_repo_path, name)?
+        if !scan_tip(bare_repo_path, tip)?.is_empty() { fail invalid("secret or environment file in export") }
+        tips.insert(name.clone(), tip)
+    }
+    std.sys.Fs.make_dir_all(out_dir) catch { _ => fail invalid("cannot create chunk directory") }
+    let dir = std.sys.Fs.resolve(out_dir) ?? fail invalid("invalid chunk directory")
+    let file = "$dir/${random_id()?}.bundle"
+    defer { let _ = try std.sys.Fs.remove(file) }
+    let args: Vec<str> = ["bundle", "create", "-q", file.clone()]
+    for name in exported_refs { args.push(name.clone()) }
+    for oid in prereq_oids {
+        if !valid_git_oid(oid) { fail invalid("invalid prerequisite") }
+        args.push("^$oid")
+    }
+    let _ = git(bare_repo_path, args)?
+    let actual = advertised_refs(git(bare_repo_path, ["bundle", "list-heads", file.clone()])?)?
+    if actual.len() != tips.len() { fail invalid("incomplete export") }
+    for name in exported_refs {
+        if (actual.get(name) ?? "") != (tips.get(name) ?? "") { fail invalid("ref changed during export") }
+    }
+    split_bundle(file, dir, chunk_bytes, prereq_oids) catch {
+        std.sys.IoError { .. } => fail invalid("cannot write snapshot chunks"), _ => ?
+    }
+}
+
+pub fn generate_browser_projection(bare_repo_path: str, default_branch: str, max_files: u64 = 64) -> sync_protocol.BrowserProjection needs { netffi.RawNet } fails { forge.Error } {
+    let tip = checked_tip(bare_repo_path, "refs/heads/$default_branch")?
+    let result = sync_protocol.BrowserProjection { default_branch: default_branch.clone(), head_oid: tip.clone() }
+    for c in forge.list_commits(bare_repo_path, tip, 50)? {
+        result.commits.push(sync_protocol.BrowserCommitEntry {
+            oid: c.sha.clone(), parents: c.parents.clone(), author: c.author_name.clone(), timestamp: c.timestamp, subject: c.subject.clone(),
+        })
+    }
+    let budget = 1_048_576u64
+    for entry in forge.list_tree(bare_repo_path, tip, "")? {
+        result.root_tree.push(sync_protocol.BrowserFileEntry {
+            path: entry.name.clone(), mode: entry.mode.clone(), kind: entry.kind.clone(), oid: entry.sha.clone(), size_bytes: entry.size,
+        })
+        if entry.kind != "blob" || entry.size < 0 || entry.size > 131_072 { continue }
+        let lower = std.text.ascii_lower_str(entry.name)
+        let readme = lower == "readme.md" || lower == "readme" || lower == "readme.txt" || lower == "readme.markdown"
+        let include = result.file_blobs.len() < max_files && entry.size.to_u64() <= budget
+        if !include && !readme { continue }
+        let .Some(text) = forge.read_blob(bare_repo_path, tip, entry.name)? else { continue }
+        if text.contains("\x00") { continue }
+        if readme && (result.readme_md.is_empty() || lower == "readme.md") { result.readme_md = text.clone() }
+        if include {
+            budget -= text.len()
+            result.file_blobs.insert(entry.name.clone(), text)
+        }
+    }
+    result
+}
+
+pub struct ReconcileResult {
+    pub advanced: u64 = 0
+    pub conflicts: u64 = 0
+}
+
+priv fn import_bundles(repo: str, paths: [str]) -> Map<str, str> needs { std.sys.Fs, netffi.RawNet } fails { forge.Error } {
+    let tips: Map<str, str> = Map.new()
+    for file in paths {
+        let absolute = std.sys.Fs.resolve(file) ?? fail invalid("missing bundle")
+        let _ = git(repo, ["bundle", "verify", absolute.clone()])?
+        let advertised = advertised_refs(git(repo, ["bundle", "unbundle", absolute])?)?
+        for name in advertised.keys_view() {
+            tips.insert(name.clone(), advertised.get(name) ?? fail invalid("invalid bundle"))
+        }
+    }
+    tips
+}
+
+pub fn reconcile_hub_snapshot(bare_repo_path: str, bundle_paths: [str], remote_refs: [sync_protocol.RefEntry]) -> ReconcileResult needs { std.sys.Fs, netffi.RawNet } fails { forge.Error } {
+    let tips = import_bundles(bare_repo_path, bundle_paths)?
+    let seen: Set<str> = Set.new()
+    for ref in remote_refs {
+        if !exported_name(ref.name) || !seen.insert(ref.name.clone()) { fail invalid("invalid remote ref") }
+        let _ = git(bare_repo_path, ["check-ref-format", ref.name.clone()])?
+        if !ref.tombstone && (!valid_git_oid(ref.oid) || (tips.get(ref.name) ?? "") != ref.oid) {
+            fail invalid("remote ref does not match bundle")
+        }
+    }
+    let s = SyncLocalStore.open_and_migrate("$bare_repo_path/ichor-sync.db")?
+    defer s.close()
+    let result = ReconcileResult {}
+    for ref in remote_refs {
+        let name = ref.name
+        let branch = name.starts_with("refs/heads/")
+        let short = name.strip_prefix("refs/heads/") ?? name.strip_prefix("refs/") ?? fail invalid("invalid ref")
+        let tracking = "refs/ichor/hub/$short"
+        let local = (git(bare_repo_path, ["show-ref", "--verify", "--hash", name.clone()]) ?? "").trim()
+        if !ref.tombstone {
+            let _ = git(bare_repo_path, ["update-ref", "--no-deref", tracking, ref.oid.clone()])?
+            if local == ref.oid { continue }
+            if local.is_empty() || (branch && is_ancestor(bare_repo_path, local, ref.oid)?) {
+                let cas = run_git(bare_repo_path, ["update-ref", "--no-deref", name.clone(), ref.oid.clone(), local.clone()])?
+                if cas.exit_code == 0 { result.advanced += 1; continue }
+            } else if branch && is_ancestor(bare_repo_path, ref.oid, local)? { continue }
+        } else if local.is_empty() { continue }
+        let current = checked_tip(bare_repo_path, name) ?? local.clone()
+        let _ = write(mut s.db, "INSERT OR IGNORE INTO sync_conflict VALUES (?,?,?,?)",
+            [txt(bare_repo_path), txt(name), txt(current), txt(if ref.tombstone { "" } else { ref.oid.clone() })])?
+        result.conflicts += 1
+    }
+    result
+}

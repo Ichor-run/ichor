@@ -30,7 +30,7 @@ test "ANSI CSI and OSC removal, bounded lines and raw log fallback" {
         let d = std.r#test.TempDir.new()?
         defer d.close_quiet()
         assert strip_ansi("a\x1b[2K\x1b[1;31mred\x1b[0m\x1b]0;hidden\x07b\x1b]8;;url\x1b\\link\x1b]8;;\x1b\\") == "aredblink"
-        assert strip_ansi("café\x1b[0m") == "café"
+        assert strip_ansi("caf\u{e9}\x1b[0m") == "caf\u{e9}"
         assert tail_lines("a\nb\nc\n", 2) == "b\nc\n"
         assert tail_lines("a\nb\nc", 1) == "c"
         assert tail_lines("", 0) == ""
@@ -73,6 +73,34 @@ test "dispatch from a bare SHA queues the job once and binds its ephemeral token
         assert std.json.decode<Vec<str>>(tokens[0].repos_json)? == [repo.id.clone()]
         assert std.json.decode<Vec<str>>(tokens[0].scopes_json)? == ["git:read", "cache:rw", "check:write"]
         assert !std.json.encode(jobs).contains("ich_agt_")
+    }
+}
+
+test "fork push dispatch waits for explicit CI enablement before creating jobs or tokens" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("forge.db")?)?
+        defer s.close()
+        let c = core.Store.open_memory()?
+        defer c.close()
+        let source = forge.create_bare_repo(mut s, storage(d.path()), "team", "open", "", "public", "main")?
+        let sha = seed(source)?
+        let disk = d.join("fork.git")?
+        let _ = git(d.path(), ["clone", "--bare", "--", source.disk_path.clone(), disk.clone()], "")?
+        let forked = s.create_fork_repository(forge.Repo { id: "fork", owner: "other", name: "open", disk_path: disk }, source.id)?
+        assert !forked.ci_enabled
+        let skipped = dispatch_repo_event_to_ci(mut s, mut c, forked, "push", "main", sha, 0, "full")
+        assert skipped.workflows_matched == 0 && skipped.jobs_enqueued == 0
+        assert skipped.check_runs_created == 0 && skipped.job_tokens_minted == 0
+        assert c.list_queued_jobs(1)?.is_empty() && s.list_tokens()?.is_empty()
+        assert s.list_check_runs(forked.id, sha)?.is_empty()
+        forked.ci_enabled = true
+        s.update_repo(forked)?
+        let enabled = s.get_repo_by_id(forked.id)? ?? fail forge.Error.Invalid { detail: "missing fork" }
+        let result = dispatch_repo_event_to_ci(mut s, mut c, enabled, "push", "main", sha, 0, "full")
+        assert result.workflows_matched == 1 && result.jobs_enqueued == 1 && result.job_tokens_minted == 1
+        assert c.list_queued_jobs(2)?.len() == 1 && s.list_tokens()?.len() == 1
     }
 }
 
