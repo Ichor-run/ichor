@@ -1,0 +1,320 @@
+namespace ci_graph
+
+pub struct GraphStore {
+    priv db: bsqlite.Database
+}
+
+priv fn graph_script(mut s: GraphStore, sql: str) needs { std.sys.Fs } fails { Error } {
+    let _ = s.db.exec(sql) catch { e => fail Error.Db { detail: "script: $e" } }
+}
+
+priv fn graph_query(mut s: GraphStore, sql: str, args: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { Error } {
+    s.db.query_params(sql, args) catch { e => fail Error.Db { detail: "query: $e" } }
+}
+
+priv fn GraphStore.write(mut s: GraphStore, sql: str, args: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { Error } {
+    let _ = s.db.exec_params(sql, args) catch { e => fail Error.Db { detail: "write: $e" } }
+}
+
+priv fn GraphStore.return_int(mut s: GraphStore, sql: str, args: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { Error } {
+    let rows = s.db.returning_params(sql, args) catch { e => fail Error.Db { detail: "returning: $e" } }
+    let .Some(.Int(id)) = rows.cell(0, 0) else { fail Error.Db { detail: "missing result" } }
+    id
+}
+
+priv fn txt(v: str) -> bsqlite.OwnedVal {
+    .Text(std.bytes.of_str(v))
+}
+
+priv fn bit(v: bool) -> bsqlite.OwnedVal {
+    .Int(if v { 1 } else { 0 })
+}
+
+priv fn num(rows: bsqlite.RowSet, i: u64, j: u64) -> i64 {
+    let .Some(.Int(n)) = rows.cell(i, j) else { return 0 }
+    n
+}
+
+priv fn string(rows: bsqlite.RowSet, i: u64, j: u64) -> str {
+    let .Some(.Text(bytes)) = rows.cell(i, j) else { return "" }
+    std.text.from_utf8(bytes) ?? ""
+}
+
+pub fn GraphStore.close(move s: GraphStore) needs { std.sys.Fs } {
+    bsqlite.Database.close(move s.db)
+}
+
+pub fn GraphStore.open_and_migrate(db_path: str) -> GraphStore needs { std.sys.Fs } fails { Error } {
+    let db = bsqlite.Database.open_rw(db_path) catch { e => fail Error.Db { detail: "open: $e" } }
+    let s = GraphStore { db }
+    errdefer s.close()
+    graph_script(mut s, """
+PRAGMA busy_timeout=5000;
+PRAGMA foreign_keys=ON;
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=NORMAL;
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS graph_nodes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id TEXT NOT NULL,
+    lang_tier INTEGER NOT NULL CHECK (lang_tier IN (1,2)),
+    adapter TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('symbol','module','test','schema','spec')),
+    name TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    content_digest TEXT NOT NULL,
+    is_pure INTEGER NOT NULL,
+    sig64 TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    unresolved INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(repo_id, file_path, adapter, kind, name),
+    UNIQUE(repo_id, id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS graph_test_target ON graph_nodes(repo_id, name) WHERE kind='test';
+CREATE TABLE IF NOT EXISTS graph_edges (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id TEXT NOT NULL,
+    from_node_id INTEGER NOT NULL,
+    to_node_id INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('calls','imports','tests','reads_schema','models')),
+    UNIQUE(repo_id, from_node_id, to_node_id, kind),
+    FOREIGN KEY(repo_id, from_node_id) REFERENCES graph_nodes(repo_id, id) ON DELETE CASCADE,
+    FOREIGN KEY(repo_id, to_node_id) REFERENCES graph_nodes(repo_id, id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS graph_reverse ON graph_edges(repo_id, to_node_id);
+CREATE TABLE IF NOT EXISTS verdict_certs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id TEXT NOT NULL,
+    check_id INTEGER NOT NULL,
+    target_id TEXT NOT NULL,
+    env_hash TEXT NOT NULL,
+    input_digest TEXT NOT NULL,
+    policy_version INTEGER NOT NULL,
+    epsilon INTEGER NOT NULL,
+    outcome TEXT NOT NULL CHECK (outcome IN ('pass','fail')),
+    duration_ms INTEGER NOT NULL,
+    tree_sha TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE(repo_id, check_id, target_id, env_hash, input_digest, policy_version, epsilon)
+);
+CREATE TABLE IF NOT EXISTS graph_epochs (
+    repo_id TEXT PRIMARY KEY,
+    epsilon INTEGER NOT NULL DEFAULT 0,
+    reuse_disabled INTEGER NOT NULL DEFAULT 0,
+    disabled_reason TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS canary_reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id TEXT NOT NULL,
+    tree_sha TEXT NOT NULL,
+    total_checked INTEGER NOT NULL,
+    mismatches INTEGER NOT NULL,
+    disabled_adapters_json TEXT NOT NULL,
+    details_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS canary_by_repo ON canary_reports(repo_id, id);
+COMMIT;
+""")?
+    s
+}
+
+pub fn GraphStore.upsert_node(mut s: GraphStore, node: GraphNode) -> i64 needs { std.sys.Fs } fails { Error } {
+    if node.repo_id.is_empty() || node.file_path.is_empty() || node.name.is_empty() || node.adapter.is_empty() {
+        fail Error.Invalid { detail: "incomplete graph node" }
+    }
+    let sig = if node.sig64 == 0 { ci_lang.compute_tango_sig64(node.name) } else { node.sig64 }
+    s.return_int("""
+INSERT INTO graph_nodes (repo_id,lang_tier,adapter,kind,name,file_path,content_digest,is_pure,sig64,updated_at)
+VALUES (?,?,?,?,?,?,?,?,?,?)
+ON CONFLICT(repo_id,file_path,adapter,kind,name) DO UPDATE SET
+lang_tier=excluded.lang_tier,content_digest=excluded.content_digest,is_pure=excluded.is_pure,
+sig64=excluded.sig64,updated_at=excluded.updated_at,unresolved=0 RETURNING id
+""", [txt(node.repo_id), .Int(node.lang_tier), txt(node.adapter), txt(node.kind), txt(node.name), txt(node.file_path),
+        txt(node.content_digest), bit(node.is_pure), txt("$sig"), .Int(node.updated_at)])?
+}
+
+pub fn GraphStore.upsert_edge(mut s: GraphStore, edge: GraphEdge) -> i64 needs { std.sys.Fs } fails { Error } {
+    s.return_int("""
+INSERT INTO graph_edges (repo_id,from_node_id,to_node_id,kind) VALUES (?,?,?,?)
+ON CONFLICT(repo_id,from_node_id,to_node_id,kind) DO UPDATE SET kind=excluded.kind RETURNING id
+""", [txt(edge.repo_id), .Int(edge.from_node_id), .Int(edge.to_node_id), txt(edge.kind)])?
+}
+
+priv fn read_node(rows: bsqlite.RowSet, i: u64) -> GraphNode {
+    GraphNode {
+        id: num(rows, i, 0), repo_id: string(rows, i, 1), lang_tier: num(rows, i, 2),
+        adapter: string(rows, i, 3), kind: string(rows, i, 4), name: string(rows, i, 5),
+        file_path: string(rows, i, 6), content_digest: string(rows, i, 7), is_pure: num(rows, i, 8) == 1,
+        sig64: std.num.parse_u64(string(rows, i, 9)) ?? 0, updated_at: num(rows, i, 10),
+    }
+}
+
+pub fn GraphStore.reverse_edges(mut s: GraphStore, repo_id: str, to_node_id: i64) -> Vec<GraphEdge> needs { std.sys.Fs } fails { Error } {
+    let rows = graph_query(mut s, "SELECT id,from_node_id,kind FROM graph_edges WHERE repo_id=? AND to_node_id=? ORDER BY id", [txt(repo_id), .Int(to_node_id)])?
+    let out: Vec<GraphEdge> = []
+    for i in 0..rows.len() {
+        out.push(GraphEdge { id: num(rows, i, 0), repo_id: repo_id.clone(), from_node_id: num(rows, i, 1), to_node_id, kind: string(rows, i, 2) })
+    }
+    out
+}
+
+priv fn graph_epoch(mut s: GraphStore, repo_id: str) -> (i64, bool) needs { std.sys.Fs } fails { Error } {
+    let rows = graph_query(mut s, "SELECT epsilon,reuse_disabled FROM graph_epochs WHERE repo_id=?", [txt(repo_id)])?
+    if rows.len() == 0 { return (0, false) }
+    (num(rows, 0, 0), num(rows, 0, 1) != 0)
+}
+
+pub fn GraphStore.bump_epoch(mut s: GraphStore, repo_id: str, now_ts: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    s.return_int("""
+INSERT INTO graph_epochs (repo_id,epsilon,updated_at) VALUES (?,1,?)
+ON CONFLICT(repo_id) DO UPDATE SET epsilon=epsilon+1,updated_at=excluded.updated_at RETURNING epsilon
+""", [txt(repo_id), .Int(now_ts)])?
+}
+
+pub fn GraphStore.set_reuse_disabled(mut s: GraphStore, repo_id: str, disabled: bool, reason: str, now_ts: i64) needs { std.sys.Fs } fails { Error } {
+    s.write("""
+INSERT INTO graph_epochs (repo_id,reuse_disabled,disabled_reason,updated_at) VALUES (?,?,?,?)
+ON CONFLICT(repo_id) DO UPDATE SET reuse_disabled=excluded.reuse_disabled,
+disabled_reason=excluded.disabled_reason,updated_at=excluded.updated_at
+""", [txt(repo_id), bit(disabled), txt(reason), .Int(now_ts)])?
+}
+
+pub fn GraphStore.store_cert(mut s: GraphStore, cert: VerdictCert) -> i64 needs { std.sys.Fs } fails { Error } {
+    if cert.repo_id.is_empty() || cert.target_id.is_empty() || cert.input_digest.is_empty() || cert.env_hash.is_empty() {
+        fail Error.Invalid { detail: "incomplete certificate key" }
+    }
+    s.return_int("""
+INSERT INTO verdict_certs (repo_id,check_id,target_id,env_hash,input_digest,policy_version,epsilon,outcome,duration_ms,tree_sha,created_at)
+VALUES (?,?,?,?,?,?,?,?,?,?,?)
+ON CONFLICT(repo_id,check_id,target_id,env_hash,input_digest,policy_version,epsilon) DO UPDATE SET
+outcome=excluded.outcome,duration_ms=excluded.duration_ms,tree_sha=excluded.tree_sha,created_at=excluded.created_at RETURNING id
+""", [txt(cert.repo_id), .Int(cert.check_id), txt(cert.target_id), txt(cert.env_hash), txt(cert.input_digest),
+        .Int(cert.policy_version), .Int(cert.epsilon), txt(cert.outcome), .Int(cert.duration_ms), txt(cert.tree_sha), .Int(cert.created_at)])?
+}
+
+pub fn GraphStore.lookup_cert(mut s: GraphStore, repo_id: str, check_id: i64, target_id: str, env_hash: str, input_digest: str, policy_version: i64, epsilon: i64) -> Option<VerdictCert> needs { std.sys.Fs } fails { Error } {
+    let rows = graph_query(mut s, """
+SELECT c.id,c.duration_ms,c.tree_sha,c.created_at FROM verdict_certs c
+JOIN graph_nodes n ON n.repo_id=c.repo_id AND n.name=c.target_id AND n.kind='test'
+LEFT JOIN graph_epochs e ON e.repo_id=c.repo_id
+WHERE c.repo_id=? AND c.check_id=? AND c.target_id=? AND c.env_hash=? AND c.input_digest=?
+AND c.policy_version=? AND c.epsilon=? AND c.outcome='pass'
+AND n.is_pure=1 AND n.lang_tier=1 AND n.unresolved=0 AND coalesce(e.epsilon,0)=c.epsilon AND coalesce(e.reuse_disabled,0)=0
+""", [txt(repo_id), .Int(check_id), txt(target_id), txt(env_hash), txt(input_digest), .Int(policy_version), .Int(epsilon)])?
+    if rows.len() == 0 { return .None }
+    .Some(VerdictCert {
+        id: num(rows, 0, 0), repo_id: repo_id.clone(), check_id, target_id: target_id.clone(),
+        env_hash: env_hash.clone(), input_digest: input_digest.clone(), policy_version, epsilon, outcome: "pass",
+        duration_ms: num(rows, 0, 1), tree_sha: string(rows, 0, 2), created_at: num(rows, 0, 3),
+    })
+}
+
+pub fn GraphStore.revalidate_cert(mut s: GraphStore, cert: VerdictCert) -> bool needs { std.sys.Fs, netffi.RawNet } fails { Error } {
+    if cert.outcome != "pass" { return false }
+    graph_script(mut s, "BEGIN")?
+    errdefer { let _ = try graph_script(mut s, "ROLLBACK") }
+    let found = s.lookup_cert(cert.repo_id, cert.check_id, cert.target_id, cert.env_hash, cert.input_digest, cert.policy_version, cert.epsilon)?
+    let valid = if found is .Some(current) && current.id == cert.id {
+        let input = current_input(mut s, cert.repo_id, cert.target_id)?
+        (input ?? "") == cert.input_digest
+    } else { false }
+    graph_script(mut s, "COMMIT")?
+    valid
+}
+
+pub fn GraphStore.record_canary_report(mut s: GraphStore, report: CanaryReport) -> i64 needs { std.sys.Fs } fails { Error } {
+    s.return_int("""
+INSERT INTO canary_reports (repo_id,tree_sha,total_checked,mismatches,disabled_adapters_json,details_json,created_at)
+VALUES (?,?,?,?,?,?,?) RETURNING id
+""", [txt(report.repo_id), txt(report.tree_sha), .Int(report.total_checked), .Int(report.mismatches),
+        txt(report.disabled_adapters_json), txt(report.details_json), .Int(report.created_at)])?
+}
+
+pub fn GraphStore.get_graph_stats(mut s: GraphStore, repo_id: str) -> GraphStats needs { std.sys.Fs } fails { Error } {
+    let rows = graph_query(mut s, """
+SELECT (SELECT COUNT(*) FROM graph_nodes WHERE repo_id=?),
+       (SELECT COUNT(*) FROM graph_edges WHERE repo_id=?),
+       (SELECT COUNT(*) FROM verdict_certs WHERE repo_id=?),
+       (SELECT epsilon FROM graph_epochs WHERE repo_id=?),
+       (SELECT reuse_disabled FROM graph_epochs WHERE repo_id=?),
+       (SELECT mismatches FROM canary_reports WHERE repo_id=? ORDER BY id DESC LIMIT 1)
+""", [txt(repo_id), txt(repo_id), txt(repo_id), txt(repo_id), txt(repo_id), txt(repo_id)])?
+    GraphStats {
+        repo_id: repo_id.clone(), node_count: num(rows, 0, 0), edge_count: num(rows, 0, 1),
+        cert_count: num(rows, 0, 2), active_epsilon: num(rows, 0, 3), reuse_disabled: num(rows, 0, 4) != 0,
+        last_canary_mismatches: num(rows, 0, 5),
+    }
+}
+
+priv fn graph_mark_unknown(mut s: GraphStore, repo_id: str, id: i64) needs { std.sys.Fs } fails { Error } {
+    s.write("UPDATE graph_nodes SET unresolved=1 WHERE repo_id=? AND id=?", [txt(repo_id), .Int(id)])?
+}
+
+priv fn graph_replace_nodes(mut s: GraphStore, repo_id: str, files: Set<str>, nodes: [GraphNode]) -> Map<i64, i64> needs { std.sys.Fs } fails { Error } {
+    let old: Vec<i64> = []
+    for file in files.items_view() {
+        let rows = graph_query(mut s, "SELECT id,name FROM graph_nodes WHERE repo_id=? AND file_path=?", [txt(repo_id), txt(file)])?
+        for i in 0..rows.len() {
+            let id = num(rows, i, 0)
+            if (try string(rows, i, 1).strip_prefix("blood_pkg:")) is .Ok(pkg) {
+                s.write("""
+DELETE FROM graph_edges WHERE repo_id=? AND kind='imports' AND from_node_id IN
+    (SELECT id FROM graph_nodes WHERE repo_id=? AND adapter='blood' AND file_path=? AND kind='module' AND name=file_path)
+""", [txt(repo_id), txt(repo_id), txt("blood_ns:$pkg")])?
+            }
+            old.push(id)
+            s.write("DELETE FROM graph_edges WHERE repo_id=? AND from_node_id=?", [txt(repo_id), .Int(id)])?
+        }
+    }
+    let ids: Map<i64, i64> = Map.new()
+    let kept: Set<i64> = Set.new()
+    for node in nodes {
+        if node.repo_id != repo_id || !files.contains(node.file_path) || (node.id != 0 && ids.contains(node.id)) {
+            fail Error.Invalid { detail: "invalid replacement node" }
+        }
+        let id = s.upsert_node(node)?
+        if !kept.insert(id) { fail Error.Invalid { detail: "duplicate replacement node" } }
+        if node.id != 0 { ids.insert(node.id, id) }
+    }
+    for id in old {
+        if kept.contains(id) { continue }
+        s.write("""
+UPDATE graph_nodes SET unresolved=1 WHERE repo_id=? AND id IN
+    (SELECT from_node_id FROM graph_edges WHERE repo_id=? AND to_node_id=?)
+AND NOT (adapter='blood' AND kind='module' AND substr(name,1,9)='blood_ns:')
+""", [txt(repo_id), txt(repo_id), .Int(id)])?
+        s.write("DELETE FROM graph_nodes WHERE repo_id=? AND id=?", [txt(repo_id), .Int(id)])?
+    }
+    ids
+}
+
+priv fn replace_graph(mut s: GraphStore, repo_id: str, scope: Option<str>, nodes: [GraphNode], edges: [GraphEdge]) needs { std.sys.Fs } fails { Error } {
+    let files: Set<str> = Set.new()
+    graph_script(mut s, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try graph_script(mut s, "ROLLBACK") }
+    if scope is .Some(file) {
+        let _ = files.insert(file.clone())
+    } else {
+        s.write("DELETE FROM graph_nodes WHERE repo_id=?", [txt(repo_id)])?
+        for node in nodes { let _ = files.insert(node.file_path.clone()) }
+    }
+    let ids = graph_replace_nodes(mut s, repo_id, files, nodes)?
+    for edge in edges {
+        if edge.repo_id != repo_id { fail Error.Invalid { detail: "edge repository mismatch" } }
+        let .Some(a) = ids.lookup(edge.from_node_id) else { fail Error.Invalid { detail: "edge outside replacement" } }
+        if scope.is_none() && !ids.contains(edge.to_node_id) { fail Error.Invalid { detail: "unknown dependency" } }
+        let b = ids.lookup(edge.to_node_id) ?? edge.to_node_id
+        let _ = s.upsert_edge(GraphEdge { repo_id: repo_id.clone(), from_node_id: a, to_node_id: b, kind: edge.kind.clone() })?
+    }
+    graph_script(mut s, "COMMIT")?
+}
+
+pub fn GraphStore.replace_file(mut s: GraphStore, repo_id: str, file_path: str, nodes: [GraphNode], edges: [GraphEdge]) needs { std.sys.Fs } fails { Error } {
+    replace_graph(mut s, repo_id, .Some(file_path.clone()), nodes, edges)?
+}
+
+pub fn GraphStore.replace_repo(mut s: GraphStore, repo_id: str, nodes: [GraphNode], edges: [GraphEdge]) needs { std.sys.Fs } fails { Error } {
+    replace_graph(mut s, repo_id, .None, nodes, edges)?
+}

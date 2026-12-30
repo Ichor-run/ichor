@@ -1,0 +1,66 @@
+namespace netffi
+
+test "base64url and base64 encode known vectors" {
+    let hello = std.bytes.of_str("hello")
+    assert base64url_encode(hello.view_of()) == "aGVsbG8"
+    assert base64_encode(hello.view_of()) == "aGVsbG8="
+    let raw: Vec<u8> = [0x0au8, 0xffu8, 0x00u8]
+    assert hex_encode(raw.view_of()) == "0aff00"
+}
+
+test "rs256 keygen sign and verify roundtrip" {
+    provide { RawNet, Rs256Live } {
+        let pem = generate_test_rsa_pem()?
+        assert pem.contains("PRIVATE KEY")
+        let msg = std.bytes.of_str("eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiIxMjM0NSJ9")
+        let sig = Rs256.sign(pem, msg.view_of())?
+        assert sig.len() == 256
+        let ok = Rs256.verify(pem, msg.view_of(), sig.view_of())?
+        assert ok
+        let tampered = std.bytes.of_str("tampered")
+        let bad = Rs256.verify(pem, tampered.view_of(), sig.view_of())?
+        assert !bad
+    }
+}
+
+test "exec handles binary input and simultaneous full pipes, cwd, env and exit status" {
+    provide { std.sys.Host, RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let bytes = Vec.zeroed_u8(1_048_576)
+        bytes[123] = 255
+        let cmd = "test -f marker && test \"$$LABEL\" = 'x y' || exit 3; head -c 262144 /dev/zero >&2; cat; exit 7"
+        std.sys.Fs.write(d.join("marker")?, bytes)?
+        let r = exec_pipe(["sh", "-c", cmd], ["LABEL=x y"], d.path(), bytes)?
+        assert r.exit_code == 7 && r.stdout == bytes && r.stderr.len() == 262144
+        let small = exec_pipe(["true"], [], "", bytes)?
+        assert small.exit_code == 0 && small.stdout.is_empty()
+        let dest = d.join("out")?
+        let f = exec_pipe_files(["sh", "-c", "cat; printf err >&2"], [], d.path(), d.join("marker")?, dest)?
+        assert f.exit_code == 0 && f.stdout.is_empty() && f.stderr == std.bytes.of_str("err")
+        assert std.sys.Fs.read(dest)? == bytes
+        let bad = try exec_pipe(["echo", "a\x00b"], [], "", [])
+        assert bad.is_err()
+    }
+}
+
+test "gzip and SHA256 preserve binary bytes" {
+    provide { std.sys.Host, RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let gz: Vec<u8> = [31,139,8,0,0,0,0,0,2,255,75,76,98,248,15,0,185,191,143,196,4,0,0,0]
+        let data = gunzip(gz)?
+        let expected: Vec<u8> = [97,98,0,255]
+        assert data == expected
+        let bad = try gunzip(gz.view_of()[0..22])
+        assert bad.is_err()
+        let digest = "abcbd96d81157b8aac09b7c04ddd829a26a67c083233961a058d4c7fb57591b2"
+        assert sha256_hex(data)? == digest
+        assert sha256_hex([])? == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        let file = d.join("bin")?
+        std.sys.Fs.write(file, data)?
+        assert sha256_file(file)? == digest
+        let id = random_hex(16)?
+        assert id.len() == 32 && id != random_hex(16)?
+    }
+}

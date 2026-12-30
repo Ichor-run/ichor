@@ -1,0 +1,1443 @@
+namespace core
+
+pub struct Store {
+    priv db: bsqlite.Database
+}
+
+/// Opens an existing migrated database with a 5-second SQLite busy timeout (fast per-request path).
+pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { StoreError } {
+    let db = bsqlite.Database.open_rw(path) catch {
+        _ => fail StoreError.Db { detail: "failed to open sqlite database" }
+    }
+    db.set_busy_timeout(std.time.millis(5_000))
+    Store { db }
+}
+
+/// Opens the database and runs schema migrations (call once at process startup).
+pub fn Store.open_and_migrate(path: str) -> Store needs { std.sys.Fs } fails { StoreError } {
+    let s = Store.open(path)?
+    errdefer s.close()
+    s.migrate()?
+    s
+}
+
+pub fn Store.open_memory() -> Store needs { std.sys.Fs } fails { StoreError } {
+    let db = bsqlite.Database.open_memory_rw() catch {
+        _ => fail StoreError.Db { detail: "failed to open in-memory sqlite database" }
+    }
+    db.set_busy_timeout(std.time.millis(5_000))
+    let s = Store { db }
+    errdefer s.close()
+    s.migrate()?
+    s
+}
+
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    bsqlite.Database.close(move s.db)
+}
+
+pub fn Store.migrate(mut s: Store) needs { std.sys.Fs } fails { StoreError } {
+    let ddl = """
+CREATE TABLE IF NOT EXISTS policy (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    mode TEXT NOT NULL,
+    local_max_concurrent INTEGER NOT NULL,
+    mac_max_concurrent INTEGER NOT NULL,
+    daily_budget_cents INTEGER NOT NULL,
+    monthly_budget_cents INTEGER NOT NULL,
+    idle_reap_secs INTEGER NOT NULL,
+    boot_timeout_secs INTEGER NOT NULL,
+    max_job_secs INTEGER NOT NULL DEFAULT 5400,
+    azure_region TEXT NOT NULL,
+    aws_region TEXT NOT NULL,
+    allow_ondemand_fallback INTEGER NOT NULL,
+    cache_max_gb INTEGER NOT NULL,
+    cache_ttl_days INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pools (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    os TEXT NOT NULL,
+    arch TEXT NOT NULL,
+    cloud_region TEXT NOT NULL,
+    instance_type TEXT NOT NULL,
+    vcpu INTEGER NOT NULL,
+    ram_gb INTEGER NOT NULL,
+    hourly_usd_micros INTEGER NOT NULL,
+    spot INTEGER NOT NULL,
+    max_concurrency INTEGER NOT NULL,
+    priority INTEGER NOT NULL,
+    labels TEXT NOT NULL,
+    enabled INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS local_nodes (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    os TEXT NOT NULL,
+    arch TEXT NOT NULL,
+    endpoint TEXT NOT NULL,
+    max_slots INTEGER NOT NULL,
+    active_slots INTEGER NOT NULL,
+    cpu_pct INTEGER NOT NULL,
+    mem_used_gb INTEGER NOT NULL,
+    mem_total_gb INTEGER NOT NULL,
+    load_1m_x100 INTEGER NOT NULL,
+    last_heartbeat_s INTEGER NOT NULL,
+    online INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS runners (
+    id TEXT PRIMARY KEY,
+    pool_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    cloud_region TEXT NOT NULL DEFAULT '',
+    external_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    instance_type TEXT NOT NULL,
+    state TEXT NOT NULL,
+    github_job_id INTEGER NOT NULL,
+    repo TEXT NOT NULL,
+    workflow TEXT NOT NULL,
+    created_at_s INTEGER NOT NULL,
+    started_at_s INTEGER NOT NULL,
+    finished_at_s INTEGER NOT NULL,
+    last_heartbeat_s INTEGER NOT NULL,
+    hourly_usd_micros INTEGER NOT NULL,
+    billed_usd_micros INTEGER NOT NULL,
+    spot_evicted INTEGER NOT NULL,
+    simulated INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS jobs (
+    github_job_id INTEGER PRIMARY KEY,
+    run_id INTEGER NOT NULL,
+    repo TEXT NOT NULL,
+    workflow TEXT NOT NULL,
+    job_name TEXT NOT NULL,
+    labels_csv TEXT NOT NULL,
+    status TEXT NOT NULL,
+    pool_id TEXT NOT NULL,
+    runner_id TEXT NOT NULL,
+    queued_at_s INTEGER NOT NULL,
+    started_at_s INTEGER NOT NULL,
+    completed_at_s INTEGER NOT NULL,
+    cost_usd_micros INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS caches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo TEXT NOT NULL,
+    cache_key TEXT NOT NULL,
+    version TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    backend TEXT NOT NULL,
+    object_path TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    hit_count INTEGER NOT NULL,
+    created_at_s INTEGER NOT NULL,
+    last_hit_at_s INTEGER NOT NULL,
+    UNIQUE(repo, scope, cache_key, version)
+);
+CREATE TABLE IF NOT EXISTS images (
+    id TEXT PRIMARY KEY,
+    target TEXT NOT NULL,
+    name TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    status TEXT NOT NULL,
+    artifact_ref TEXT NOT NULL,
+    active INTEGER NOT NULL,
+    started_at_s INTEGER NOT NULL,
+    finished_at_s INTEGER NOT NULL,
+    log_tail TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS github_plan (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    plan_name TEXT NOT NULL,
+    included_linux_min INTEGER NOT NULL,
+    included_credit_cents INTEGER NOT NULL,
+    reserve_pct INTEGER NOT NULL,
+    linux_rate_micros_per_min INTEGER NOT NULL,
+    windows_rate_micros_per_min INTEGER NOT NULL,
+    macos_rate_micros_per_min INTEGER NOT NULL,
+    auto_spill_to_ichor INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS allocation_rules (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    repo_pattern TEXT NOT NULL,
+    workflow_pattern TEXT NOT NULL,
+    job_pattern TEXT NOT NULL,
+    os_filter TEXT NOT NULL,
+    max_monthly_runs INTEGER NOT NULL,
+    target TEXT NOT NULL,
+    runs_on_label TEXT NOT NULL,
+    priority INTEGER NOT NULL,
+    enabled INTEGER NOT NULL,
+    notes TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS github_hosted_usage (
+    github_job_id INTEGER PRIMARY KEY,
+    repo TEXT NOT NULL,
+    workflow TEXT NOT NULL,
+    job_name TEXT NOT NULL,
+    runner_os TEXT NOT NULL,
+    runner_label TEXT NOT NULL,
+    billed_minutes INTEGER NOT NULL,
+    cost_usd_micros INTEGER NOT NULL,
+    completed_at_s INTEGER NOT NULL
+);
+"""
+    exec_sql(mut s.db, ddl)?
+}
+
+/// Seeds starter pools, policy, and offline local node placeholders (no fabricated ready images).
+pub fn Store.seed_defaults(mut s: Store, now_s: i64) needs { std.sys.Fs } fails { StoreError } {
+    let _ = now_s
+    let pol_rows = query_sql(mut s.db, "SELECT COUNT(*) FROM policy")?
+    if cell_i64(pol_rows, 0, 0) == 0 {
+        s.save_policy(default_policy())?
+    }
+
+    let pool_rows = query_sql(mut s.db, "SELECT COUNT(*) FROM pools")?
+    if cell_i64(pool_rows, 0, 0) == 0 {
+        s.upsert_pool(RunnerPool {
+            id: "local-macos-arm64",
+            name: "Local macOS",
+            provider: .Local,
+            os: "macos",
+            arch: "arm64",
+            cloud_region: "local",
+            instance_type: "macos-arm64",
+            vcpu: 10,
+            ram_gb: 16,
+            hourly_usd_micros: 0,
+            spot: false,
+            max_concurrency: 2,
+            priority: 10,
+            labels: "self-hosted,macos,arm64,local-mac,macos-arm64",
+            enabled: true,
+        })?
+        s.upsert_pool(RunnerPool {
+            id: "local-linux-std",
+            name: "Local Linux (Capped)",
+            provider: .Local,
+            os: "linux",
+            arch: "x64",
+            cloud_region: "local",
+            instance_type: "local-linux-docker",
+            vcpu: 4,
+            ram_gb: 8,
+            hourly_usd_micros: 0,
+            spot: false,
+            max_concurrency: 6,
+            priority: 10,
+            labels: "self-hosted,linux,x64,coolify,dependabot,ci-heavy",
+            enabled: true,
+        })?
+        s.upsert_pool(RunnerPool {
+            id: "azure-eus2-2vcpu-spot",
+            name: "Azure East US 2 Light Spot",
+            provider: .Azure,
+            os: "linux",
+            arch: "x64",
+            cloud_region: "eastus2",
+            instance_type: "Standard_D2alds_v6",
+            vcpu: 2,
+            ram_gb: 4,
+            hourly_usd_micros: 17_600,
+            spot: true,
+            max_concurrency: 40,
+            priority: 20,
+            labels: "self-hosted,linux,x64,ichor,azure,coolify,dependabot",
+            enabled: true,
+        })?
+        s.upsert_pool(RunnerPool {
+            id: "azure-eus2-4vcpu-spot",
+            name: "Azure East US 2 Heavy Spot",
+            provider: .Azure,
+            os: "linux",
+            arch: "x64",
+            cloud_region: "eastus2",
+            instance_type: "Standard_D4alds_v6",
+            vcpu: 4,
+            ram_gb: 8,
+            hourly_usd_micros: 35_100,
+            spot: true,
+            max_concurrency: 40,
+            priority: 20,
+            labels: "self-hosted,linux,x64,ichor,azure,ci-heavy",
+            enabled: true,
+        })?
+        s.upsert_pool(RunnerPool {
+            id: "azure-eus2-4vcpu-16g-spot",
+            name: "Azure East US 2 High-RAM Spot",
+            provider: .Azure,
+            os: "linux",
+            arch: "x64",
+            cloud_region: "eastus2",
+            instance_type: "Standard_D4ads_v6",
+            vcpu: 4,
+            ram_gb: 16,
+            hourly_usd_micros: 42_100,
+            spot: true,
+            max_concurrency: 20,
+            priority: 22,
+            labels: "self-hosted,linux,x64,ichor,azure,ci-heavy,ram16",
+            enabled: true,
+        })?
+        s.upsert_pool(RunnerPool {
+            id: "aws-use1-2vcpu-spot",
+            name: "AWS us-east-1 Light Spot",
+            provider: .Aws,
+            os: "linux",
+            arch: "x64",
+            cloud_region: "us-east-1",
+            instance_type: "c7i.large",
+            vcpu: 2,
+            ram_gb: 4,
+            hourly_usd_micros: 28_000,
+            spot: true,
+            max_concurrency: 40,
+            priority: 30,
+            labels: "self-hosted,linux,x64,ichor,aws,coolify,dependabot",
+            enabled: true,
+        })?
+        s.upsert_pool(RunnerPool {
+            id: "aws-use1-4vcpu-spot",
+            name: "AWS us-east-1 Heavy Spot",
+            provider: .Aws,
+            os: "linux",
+            arch: "x64",
+            cloud_region: "us-east-1",
+            instance_type: "c7i.xlarge",
+            vcpu: 4,
+            ram_gb: 8,
+            hourly_usd_micros: 62_000,
+            spot: true,
+            max_concurrency: 40,
+            priority: 30,
+            labels: "self-hosted,linux,x64,ichor,aws,ci-heavy",
+            enabled: true,
+        })?
+        s.upsert_pool(RunnerPool {
+            id: "aws-use1-4vcpu-od",
+            name: "AWS us-east-1 Heavy On-Demand",
+            provider: .Aws,
+            os: "linux",
+            arch: "x64",
+            cloud_region: "us-east-1",
+            instance_type: "c7i.xlarge",
+            vcpu: 4,
+            ram_gb: 8,
+            hourly_usd_micros: 178_500,
+            spot: false,
+            max_concurrency: 20,
+            priority: 50,
+            labels: "self-hosted,linux,x64,ichor,aws,ci-heavy,ondemand",
+            enabled: true,
+        })?
+    }
+
+    // Seed local nodes offline until a real `ichor-agent` heartbeat arrives.
+    let node_rows = query_sql(mut s.db, "SELECT COUNT(*) FROM local_nodes")?
+    if cell_i64(node_rows, 0, 0) == 0 {
+        s.upsert_local_node(LocalNode {
+            id: "node-local-macos",
+            name: "Local macOS Host",
+            os: "macos",
+            arch: "arm64",
+            endpoint: "http://macos-runner.local:9410",
+            max_slots: 2,
+            active_slots: 0,
+            cpu_pct: 0,
+            mem_used_gb: 0,
+            mem_total_gb: 16,
+            load_1m_x100: 0,
+            last_heartbeat_s: 0,
+            online: false,
+        })?
+        s.upsert_local_node(LocalNode {
+            id: "node-local-linux",
+            name: "Local Linux Host",
+            os: "linux",
+            arch: "x64",
+            endpoint: "http://linux-runner.local:9410",
+            max_slots: 6,
+            active_slots: 0,
+            cpu_pct: 0,
+            mem_used_gb: 0,
+            mem_total_gb: 64,
+            load_1m_x100: 0,
+            last_heartbeat_s: 0,
+            online: false,
+        })?
+    }
+
+    let gh_plan_rows = query_sql(mut s.db, "SELECT COUNT(*) FROM github_plan")?
+    if cell_i64(gh_plan_rows, 0, 0) == 0 {
+        s.save_github_plan(default_github_plan())?
+    }
+
+    let rule_rows = query_sql(mut s.db, "SELECT COUNT(*) FROM allocation_rules")?
+    if cell_i64(rule_rows, 0, 0) == 0 {
+        s.upsert_allocation_rule(AllocationRule {
+            id: "rule-win-github",
+            name: "Niche Windows CI on GitHub",
+            repo_pattern: "*",
+            workflow_pattern: "*",
+            job_pattern: "*",
+            os_filter: "windows",
+            max_monthly_runs: 150,
+            target: .GithubHosted,
+            runs_on_label: "windows-latest",
+            priority: 10,
+            enabled: true,
+            notes: "Uses included GitHub credit for low-volume Windows jobs.",
+        })?
+        s.upsert_allocation_rule(AllocationRule {
+            id: "rule-mac-local",
+            name: "Signing on a local macOS runner",
+            repo_pattern: "*",
+            workflow_pattern: "*",
+            job_pattern: "*",
+            os_filter: "macos",
+            max_monthly_runs: 0,
+            target: .Ichor,
+            runs_on_label: "self-hosted,macos,local-mac",
+            priority: 15,
+            enabled: true,
+            notes: "Keeps Apple signing local and avoids $0.062/min GitHub macOS rates.",
+        })?
+        s.upsert_allocation_rule(AllocationRule {
+            id: "rule-rare-release-gh",
+            name: "Rare Release Flows on GitHub",
+            repo_pattern: "*",
+            workflow_pattern: "release",
+            job_pattern: "*",
+            os_filter: "linux",
+            max_monthly_runs: 25,
+            target: .GithubHosted,
+            runs_on_label: "ubuntu-latest",
+            priority: 20,
+            enabled: true,
+            notes: "Uses leftover free GitHub minutes for infrequent release/packaging workflows.",
+        })?
+        s.upsert_allocation_rule(AllocationRule {
+            id: "rule-linux-ichor",
+            name: "Frequent & Heavy Linux on Ichor",
+            repo_pattern: "*",
+            workflow_pattern: "*",
+            job_pattern: "*",
+            os_filter: "linux",
+            max_monthly_runs: 0,
+            target: .Ichor,
+            runs_on_label: "self-hosted,linux,ci-heavy",
+            priority: 30,
+            enabled: true,
+            notes: "Runs frequent PR and main branch jobs on local Linux runners and Azure or AWS Spot.",
+        })?
+    }
+}
+
+pub fn Store.load_policy(mut s: Store) -> PolicyConfig needs { std.sys.Fs } fails { StoreError } {
+    let rs = query_sql(
+        mut s.db,
+        "SELECT mode, local_max_concurrent, mac_max_concurrent, daily_budget_cents, monthly_budget_cents, idle_reap_secs, boot_timeout_secs, max_job_secs, azure_region, aws_region, allow_ondemand_fallback, cache_max_gb, cache_ttl_days FROM policy WHERE id = 1",
+    )?
+    if rs.is_empty() {
+        return default_policy()
+    }
+    PolicyConfig {
+        mode: parse_routing_mode(cell_str(rs, 0, 0)),
+        local_max_concurrent: cell_u64(rs, 0, 1),
+        mac_max_concurrent: cell_u64(rs, 0, 2),
+        daily_budget_cents: cell_u64(rs, 0, 3),
+        monthly_budget_cents: cell_u64(rs, 0, 4),
+        idle_reap_secs: cell_u64(rs, 0, 5),
+        boot_timeout_secs: cell_u64(rs, 0, 6),
+        max_job_secs: cell_u64(rs, 0, 7),
+        azure_region: cell_str(rs, 0, 8),
+        aws_region: cell_str(rs, 0, 9),
+        allow_ondemand_fallback: cell_i64(rs, 0, 10) != 0,
+        cache_max_gb: cell_u64(rs, 0, 11),
+        cache_ttl_days: cell_u64(rs, 0, 12),
+    }
+}
+
+pub fn Store.save_policy(mut s: Store, p: PolicyConfig) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_text(p.mode.as_str()),
+        val_int(p.local_max_concurrent.to_i64()),
+        val_int(p.mac_max_concurrent.to_i64()),
+        val_int(p.daily_budget_cents.to_i64()),
+        val_int(p.monthly_budget_cents.to_i64()),
+        val_int(p.idle_reap_secs.to_i64()),
+        val_int(p.boot_timeout_secs.to_i64()),
+        val_int(p.max_job_secs.to_i64()),
+        val_text(p.azure_region),
+        val_text(p.aws_region),
+        val_int(if p.allow_ondemand_fallback { 1 } else { 0 }),
+        val_int(p.cache_max_gb.to_i64()),
+        val_int(p.cache_ttl_days.to_i64()),
+    ]
+    exec_params_sql(
+        mut s.db,
+        "INSERT OR REPLACE INTO policy (id, mode, local_max_concurrent, mac_max_concurrent, daily_budget_cents, monthly_budget_cents, idle_reap_secs, boot_timeout_secs, max_job_secs, azure_region, aws_region, allow_ondemand_fallback, cache_max_gb, cache_ttl_days) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.upsert_pool(mut s: Store, pool: RunnerPool) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_text(pool.id),
+        val_text(pool.name),
+        val_text(pool.provider.as_str()),
+        val_text(pool.os),
+        val_text(pool.arch),
+        val_text(pool.cloud_region),
+        val_text(pool.instance_type),
+        val_int(pool.vcpu.to_i64()),
+        val_int(pool.ram_gb.to_i64()),
+        val_int(pool.hourly_usd_micros.to_i64()),
+        val_int(if pool.spot { 1 } else { 0 }),
+        val_int(pool.max_concurrency.to_i64()),
+        val_int(pool.priority.to_i64()),
+        val_text(pool.labels),
+        val_int(if pool.enabled { 1 } else { 0 }),
+    ]
+    exec_params_sql(
+        mut s.db,
+        "INSERT OR REPLACE INTO pools (id, name, provider, os, arch, cloud_region, instance_type, vcpu, ram_gb, hourly_usd_micros, spot, max_concurrency, priority, labels, enabled) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.set_pool_enabled(mut s: Store, id: str, enabled: bool) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_int(if enabled { 1 } else { 0 }),
+        val_text(id),
+    ]
+    exec_params_sql(mut s.db, "UPDATE pools SET enabled = ? WHERE id = ?", params.view_of())?
+}
+
+pub fn Store.update_pool_price(mut s: Store, instance_type: str, cloud_region: str, hourly_usd_micros: u64) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_int(hourly_usd_micros.to_i64()),
+        val_text(instance_type),
+        val_text(cloud_region),
+    ]
+    exec_params_sql(
+        mut s.db,
+        "UPDATE pools SET hourly_usd_micros = ? WHERE instance_type = ? AND cloud_region = ?",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.update_provider_region(mut s: Store, provider: ProviderKind, new_region: str) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_text(new_region), val_text(provider.as_str())]
+    exec_params_sql(
+        mut s.db,
+        "UPDATE pools SET cloud_region = ? WHERE provider = ?",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.list_pools(mut s: Store) -> Vec<RunnerPool> needs { std.sys.Fs } fails { StoreError } {
+    let rs = query_sql(
+        mut s.db,
+        "SELECT p.id, p.name, p.provider, p.os, p.arch, p.cloud_region, p.instance_type, p.vcpu, p.ram_gb, p.hourly_usd_micros, p.spot, p.max_concurrency, p.priority, p.labels, p.enabled, (SELECT COUNT(*) FROM runners r WHERE r.pool_id = p.id AND r.simulated = 0 AND r.state IN ('queued','provisioning','booting','running','draining')) FROM pools p ORDER BY p.priority ASC, p.hourly_usd_micros ASC",
+    )?
+    let out: Vec<RunnerPool> = Vec.with_capacity(rs.len())
+    for i in 0..rs.len() {
+        out.push(RunnerPool {
+            id: cell_str(rs, i, 0),
+            name: cell_str(rs, i, 1),
+            provider: parse_provider_kind(cell_str(rs, i, 2)),
+            os: cell_str(rs, i, 3),
+            arch: cell_str(rs, i, 4),
+            cloud_region: cell_str(rs, i, 5),
+            instance_type: cell_str(rs, i, 6),
+            vcpu: cell_u64(rs, i, 7),
+            ram_gb: cell_u64(rs, i, 8),
+            hourly_usd_micros: cell_u64(rs, i, 9),
+            spot: cell_i64(rs, i, 10) != 0,
+            max_concurrency: cell_u64(rs, i, 11),
+            priority: cell_u64(rs, i, 12),
+            labels: cell_str(rs, i, 13),
+            enabled: cell_i64(rs, i, 14) != 0,
+            active_count: cell_u64(rs, i, 15),
+        })
+    }
+    out
+}
+
+pub fn Store.upsert_local_node(mut s: Store, n: LocalNode) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_text(n.id),
+        val_text(n.name),
+        val_text(n.os),
+        val_text(n.arch),
+        val_text(n.endpoint),
+        val_int(n.max_slots.to_i64()),
+        val_int(n.active_slots.to_i64()),
+        val_int(n.cpu_pct.to_i64()),
+        val_int(n.mem_used_gb.to_i64()),
+        val_int(n.mem_total_gb.to_i64()),
+        val_int(n.load_1m_x100.to_i64()),
+        val_int(n.last_heartbeat_s),
+        val_int(if n.online { 1 } else { 0 }),
+    ]
+    exec_params_sql(
+        mut s.db,
+        "INSERT OR REPLACE INTO local_nodes (id, name, os, arch, endpoint, max_slots, active_slots, cpu_pct, mem_used_gb, mem_total_gb, load_1m_x100, last_heartbeat_s, online) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+/// Marks any local node offline if it has not reported a heartbeat within `stale_secs`.
+pub fn Store.expire_stale_nodes(mut s: Store, now_s: i64, stale_secs: i64) needs { std.sys.Fs } fails { StoreError } {
+    let cutoff = now_s - stale_secs
+    let params: Vec<bsqlite.OwnedVal> = [val_int(cutoff)]
+    exec_params_sql(
+        mut s.db,
+        "UPDATE local_nodes SET online = 0 WHERE online = 1 AND last_heartbeat_s < ?",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.list_local_nodes(mut s: Store) -> Vec<LocalNode> needs { std.sys.Fs } fails { StoreError } {
+    let rs = query_sql(
+        mut s.db,
+        "SELECT id, name, os, arch, endpoint, max_slots, active_slots, cpu_pct, mem_used_gb, mem_total_gb, load_1m_x100, last_heartbeat_s, online FROM local_nodes ORDER BY id ASC",
+    )?
+    let out: Vec<LocalNode> = Vec.with_capacity(rs.len())
+    for i in 0..rs.len() {
+        out.push(LocalNode {
+            id: cell_str(rs, i, 0),
+            name: cell_str(rs, i, 1),
+            os: cell_str(rs, i, 2),
+            arch: cell_str(rs, i, 3),
+            endpoint: cell_str(rs, i, 4),
+            max_slots: cell_u64(rs, i, 5),
+            active_slots: cell_u64(rs, i, 6),
+            cpu_pct: cell_u64(rs, i, 7),
+            mem_used_gb: cell_u64(rs, i, 8),
+            mem_total_gb: cell_u64(rs, i, 9),
+            load_1m_x100: cell_u64(rs, i, 10),
+            last_heartbeat_s: cell_i64(rs, i, 11),
+            online: cell_i64(rs, i, 12) != 0,
+        })
+    }
+    out
+}
+
+pub fn Store.upsert_runner(mut s: Store, r: RunnerInstance) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_text(r.id),
+        val_text(r.pool_id),
+        val_text(r.provider.as_str()),
+        val_text(r.cloud_region),
+        val_text(r.external_id),
+        val_text(r.name),
+        val_text(r.instance_type),
+        val_text(r.state.as_str()),
+        val_int(r.github_job_id),
+        val_text(r.repo),
+        val_text(r.workflow),
+        val_int(r.created_at_s),
+        val_int(r.started_at_s),
+        val_int(r.finished_at_s),
+        val_int(r.last_heartbeat_s),
+        val_int(r.hourly_usd_micros.to_i64()),
+        val_int(r.billed_usd_micros.to_i64()),
+        val_int(if r.spot_evicted { 1 } else { 0 }),
+        val_int(if r.simulated { 1 } else { 0 }),
+    ]
+    exec_params_sql(
+        mut s.db,
+        "INSERT OR REPLACE INTO runners (id, pool_id, provider, cloud_region, external_id, name, instance_type, state, github_job_id, repo, workflow, created_at_s, started_at_s, finished_at_s, last_heartbeat_s, hourly_usd_micros, billed_usd_micros, spot_evicted, simulated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.list_runners(mut s: Store, limit: u64) -> Vec<RunnerInstance> needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_int(limit.to_i64())]
+    let rs = query_params_sql(
+        mut s.db,
+        "SELECT id, pool_id, provider, cloud_region, external_id, name, instance_type, state, github_job_id, repo, workflow, created_at_s, started_at_s, finished_at_s, last_heartbeat_s, hourly_usd_micros, billed_usd_micros, spot_evicted, simulated FROM runners ORDER BY created_at_s DESC LIMIT ?",
+        params.view_of(),
+    )?
+    read_runners(rs)
+}
+
+pub fn Store.list_active_runners(mut s: Store) -> Vec<RunnerInstance> needs { std.sys.Fs } fails { StoreError } {
+    let rs = query_sql(
+        mut s.db,
+        "SELECT id, pool_id, provider, cloud_region, external_id, name, instance_type, state, github_job_id, repo, workflow, created_at_s, started_at_s, finished_at_s, last_heartbeat_s, hourly_usd_micros, billed_usd_micros, spot_evicted, simulated FROM runners WHERE state IN ('queued','provisioning','booting','running','draining') ORDER BY created_at_s DESC",
+    )?
+    read_runners(rs)
+}
+
+pub fn Store.get_runner(mut s: Store, id: str) -> RunnerInstance needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_text(id)]
+    let rs = query_params_sql(
+        mut s.db,
+        "SELECT id, pool_id, provider, cloud_region, external_id, name, instance_type, state, github_job_id, repo, workflow, created_at_s, started_at_s, finished_at_s, last_heartbeat_s, hourly_usd_micros, billed_usd_micros, spot_evicted, simulated FROM runners WHERE id = ?",
+        params.view_of(),
+    )?
+    let list = read_runners(rs)
+    list.pop() catch {
+        std.NotFound { .. } => fail StoreError.NotFound { entity: id.clone() }
+    }
+}
+
+pub fn Store.find_runner_for_job(mut s: Store, github_job_id: i64, runner_name: str) -> Option<RunnerInstance> needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_int(github_job_id), val_text(runner_name)]
+    let rs = query_params_sql(
+        mut s.db,
+        "SELECT id, pool_id, provider, cloud_region, external_id, name, instance_type, state, github_job_id, repo, workflow, created_at_s, started_at_s, finished_at_s, last_heartbeat_s, hourly_usd_micros, billed_usd_micros, spot_evicted, simulated FROM runners WHERE (github_job_id = ? AND github_job_id > 0) OR (name = ? AND name != '') ORDER BY created_at_s DESC LIMIT 1",
+        params.view_of(),
+    )?
+    let list = read_runners(rs)
+    (try list.pop()).ok()
+}
+
+pub fn Store.touch_runner_heartbeat(mut s: Store, id: str, now_s: i64) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_int(now_s), val_int(now_s), val_text(id)]
+    exec_params_sql(
+        mut s.db,
+        "UPDATE runners SET last_heartbeat_s = ?, state = CASE WHEN state IN ('provisioning','booting') THEN 'running' ELSE state END, started_at_s = CASE WHEN started_at_s = 0 THEN ? ELSE started_at_s END WHERE id = ?",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.mark_runner_state(mut s: Store, id: str, state: RunnerState, now_s: i64) needs { std.sys.Fs } fails { StoreError } {
+    let r = s.get_runner(id)?
+    let finished = if state is .Terminated | .Failed {
+        if r.finished_at_s > 0 { r.finished_at_s } else { now_s }
+    } else {
+        r.finished_at_s
+    }
+    let elapsed_s = if finished > r.created_at_s { (finished - r.created_at_s).to_u64() } else { 0u64 }
+    let billed = if r.simulated {
+        0u64
+    } else if state is .Terminated | .Failed {
+        (elapsed_s * r.hourly_usd_micros) / 3600
+    } else {
+        r.billed_usd_micros
+    }
+    let updated = RunnerInstance {
+        state,
+        finished_at_s: finished,
+        last_heartbeat_s: now_s,
+        billed_usd_micros: billed,
+        ..r
+    }
+    s.upsert_runner(updated)?
+}
+
+pub fn Store.upsert_job(mut s: Store, j: JobRecord) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_int(j.github_job_id),
+        val_int(j.run_id),
+        val_text(j.repo),
+        val_text(j.workflow),
+        val_text(j.job_name),
+        val_text(j.labels_csv),
+        val_text(j.status),
+        val_text(j.pool_id),
+        val_text(j.runner_id),
+        val_int(j.queued_at_s),
+        val_int(j.started_at_s),
+        val_int(j.completed_at_s),
+        val_int(j.cost_usd_micros.to_i64()),
+    ]
+    exec_params_sql(
+        mut s.db,
+        "INSERT OR REPLACE INTO jobs (github_job_id, run_id, repo, workflow, job_name, labels_csv, status, pool_id, runner_id, queued_at_s, started_at_s, completed_at_s, cost_usd_micros) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+/// Inserts a queued job only if not already recorded (deduplicates repeated GitHub webhook deliveries).
+pub fn Store.enqueue_job_if_new(mut s: Store, j: JobRecord) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_int(j.github_job_id),
+        val_int(j.run_id),
+        val_text(j.repo),
+        val_text(j.workflow),
+        val_text(j.job_name),
+        val_text(j.labels_csv),
+        val_text(j.status),
+        val_text(j.pool_id),
+        val_text(j.runner_id),
+        val_int(j.queued_at_s),
+        val_int(j.started_at_s),
+        val_int(j.completed_at_s),
+        val_int(j.cost_usd_micros.to_i64()),
+    ]
+    exec_params_sql(
+        mut s.db,
+        "INSERT OR IGNORE INTO jobs (github_job_id, run_id, repo, workflow, job_name, labels_csv, status, pool_id, runner_id, queued_at_s, started_at_s, completed_at_s, cost_usd_micros) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+    s.db.changes() > 0
+}
+
+pub fn Store.list_queued_jobs(mut s: Store, limit: u64) -> Vec<JobRecord> needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_int(limit.to_i64())]
+    let rs = query_params_sql(
+        mut s.db,
+        "SELECT github_job_id, run_id, repo, workflow, job_name, labels_csv, status, pool_id, runner_id, queued_at_s, started_at_s, completed_at_s, cost_usd_micros FROM jobs WHERE status IN ('queued','queued_local') ORDER BY queued_at_s ASC LIMIT ?",
+        params.view_of(),
+    )?
+    read_jobs(rs)
+}
+
+pub fn Store.mark_job_started(mut s: Store, github_job_id: i64, now_s: i64) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_int(now_s), val_int(github_job_id)]
+    exec_params_sql(
+        mut s.db,
+        "UPDATE jobs SET status = 'in_progress', started_at_s = CASE WHEN started_at_s = 0 THEN ? ELSE started_at_s END WHERE github_job_id = ? AND status NOT IN ('completed','failed')",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.mark_job_completed(mut s: Store, github_job_id: i64, status: str, now_s: i64, cost_micros: u64) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_text(status), val_int(now_s), val_int(cost_micros.to_i64()), val_int(github_job_id)]
+    exec_params_sql(
+        mut s.db,
+        "UPDATE jobs SET status = ?, completed_at_s = CASE WHEN completed_at_s = 0 THEN ? ELSE completed_at_s END, cost_usd_micros = CASE WHEN cost_usd_micros = 0 THEN ? ELSE cost_usd_micros END WHERE github_job_id = ?",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.list_jobs(mut s: Store, limit: u64) -> Vec<JobRecord> needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_int(limit.to_i64())]
+    let rs = query_params_sql(
+        mut s.db,
+        "SELECT github_job_id, run_id, repo, workflow, job_name, labels_csv, status, pool_id, runner_id, queued_at_s, started_at_s, completed_at_s, cost_usd_micros FROM jobs ORDER BY queued_at_s DESC LIMIT ?",
+        params.view_of(),
+    )?
+    read_jobs(rs)
+}
+
+/// Inserts or replaces a cache entry and returns the persisted row ID.
+pub fn Store.upsert_cache(mut s: Store, c: CacheEntry) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_text(c.repo),
+        val_text(c.cache_key),
+        val_text(c.version),
+        val_text(c.scope),
+        val_text(c.backend),
+        val_text(c.object_path),
+        val_int(c.size_bytes.to_i64()),
+        val_int(c.hit_count.to_i64()),
+        val_int(c.created_at_s),
+        val_int(c.last_hit_at_s),
+    ]
+    exec_params_sql(
+        mut s.db,
+        "INSERT OR REPLACE INTO caches (repo, cache_key, version, scope, backend, object_path, size_bytes, hit_count, created_at_s, last_hit_at_s) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+    s.db.last_insert_rowid()
+}
+
+/// Exact-match cache lookup (preferred over prefix match to avoid `foo` returning `foo-newer`).
+pub fn Store.find_cache_exact(mut s: Store, repo: str, scope: str, cache_key: str, version: str) -> Option<CacheEntry> needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_text(repo), val_text(cache_key), val_text(version), val_text(scope), val_text(scope)]
+    let rs = query_params_sql(
+        mut s.db,
+        "SELECT id, repo, cache_key, version, scope, backend, object_path, size_bytes, hit_count, created_at_s, last_hit_at_s FROM caches WHERE repo = ? AND cache_key = ? AND version = ? AND (scope = ? OR ? = '') ORDER BY created_at_s DESC LIMIT 1",
+        params.view_of(),
+    )?
+    if rs.is_empty() { return .None }
+    .Some(read_cache_row(rs, 0))
+}
+
+/// Prefix-match cache lookup for `restore_keys`, escaping SQL LIKE wildcards.
+pub fn Store.find_cache_prefix(mut s: Store, repo: str, scope: str, key_prefix: str, version: str) -> Option<CacheEntry> needs { std.sys.Fs } fails { StoreError } {
+    let escaped = escape_like(key_prefix)
+    let like_pat = "$escaped%"
+    let params: Vec<bsqlite.OwnedVal> = [val_text(repo), val_text(like_pat), val_text(version), val_text(scope), val_text(scope)]
+    let rs = query_params_sql(
+        mut s.db,
+        "SELECT id, repo, cache_key, version, scope, backend, object_path, size_bytes, hit_count, created_at_s, last_hit_at_s FROM caches WHERE repo = ? AND cache_key LIKE ? ESCAPE '\\' AND version = ? AND (scope = ? OR ? = '') ORDER BY created_at_s DESC LIMIT 1",
+        params.view_of(),
+    )?
+    if rs.is_empty() { return .None }
+    .Some(read_cache_row(rs, 0))
+}
+
+pub fn Store.touch_cache_hit(mut s: Store, id: i64, now_s: i64) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_int(now_s), val_int(id)]
+    exec_params_sql(
+        mut s.db,
+        "UPDATE caches SET hit_count = hit_count + 1, last_hit_at_s = ? WHERE id = ?",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.delete_cache(mut s: Store, id: i64) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_int(id)]
+    exec_params_sql(mut s.db, "DELETE FROM caches WHERE id = ?", params.view_of())?
+}
+
+pub fn Store.list_caches(mut s: Store, limit: u64) -> Vec<CacheEntry> needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_int(limit.to_i64())]
+    let rs = query_params_sql(
+        mut s.db,
+        "SELECT id, repo, cache_key, version, scope, backend, object_path, size_bytes, hit_count, created_at_s, last_hit_at_s FROM caches ORDER BY last_hit_at_s DESC LIMIT ?",
+        params.view_of(),
+    )?
+    let out: Vec<CacheEntry> = Vec.with_capacity(rs.len())
+    for i in 0..rs.len() {
+        out.push(read_cache_row(rs, i))
+    }
+    out
+}
+
+pub fn Store.list_all_caches(mut s: Store) -> Vec<CacheEntry> needs { std.sys.Fs } fails { StoreError } {
+    let rs = query_sql(
+        mut s.db,
+        "SELECT id, repo, cache_key, version, scope, backend, object_path, size_bytes, hit_count, created_at_s, last_hit_at_s FROM caches ORDER BY last_hit_at_s DESC",
+    )?
+    let out: Vec<CacheEntry> = Vec.with_capacity(rs.len())
+    for i in 0..rs.len() {
+        out.push(read_cache_row(rs, i))
+    }
+    out
+}
+
+pub fn Store.upsert_image(mut s: Store, img: ImageBuild) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_text(img.id),
+        val_text(img.target.as_str()),
+        val_text(img.name),
+        val_text(img.tag),
+        val_text(img.status),
+        val_text(img.artifact_ref),
+        val_int(if img.active { 1 } else { 0 }),
+        val_int(img.started_at_s),
+        val_int(img.finished_at_s),
+        val_text(img.log_tail),
+    ]
+    exec_params_sql(
+        mut s.db,
+        "INSERT OR REPLACE INTO images (id, target, name, tag, status, artifact_ref, active, started_at_s, finished_at_s, log_tail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.list_images(mut s: Store) -> Vec<ImageBuild> needs { std.sys.Fs } fails { StoreError } {
+    let rs = query_sql(
+        mut s.db,
+        "SELECT id, target, name, tag, status, artifact_ref, active, started_at_s, finished_at_s, log_tail FROM images ORDER BY started_at_s DESC",
+    )?
+    let out: Vec<ImageBuild> = Vec.with_capacity(rs.len())
+    for i in 0..rs.len() {
+        out.push(ImageBuild {
+            id: cell_str(rs, i, 0),
+            target: parse_image_target(cell_str(rs, i, 1)),
+            name: cell_str(rs, i, 2),
+            tag: cell_str(rs, i, 3),
+            status: cell_str(rs, i, 4),
+            artifact_ref: cell_str(rs, i, 5),
+            active: cell_i64(rs, i, 6) != 0,
+            started_at_s: cell_i64(rs, i, 7),
+            finished_at_s: cell_i64(rs, i, 8),
+            log_tail: cell_str(rs, i, 9),
+        })
+    }
+    out
+}
+
+pub fn Store.cost_summary(mut s: Store, now_s: i64) -> CostSummary needs { std.sys.Fs } fails { StoreError } {
+    let policy = s.load_policy()?
+    let active = s.list_active_runners()?
+    let day_start = utc_day_start_s(now_s)
+    let month_start = utc_month_start_s(now_s)
+
+    let active_local: u64 = 0
+    let active_azure: u64 = 0
+    let active_aws: u64 = 0
+    let burn_hr: u64 = 0
+    let live_today: u64 = 0
+    let live_month: u64 = 0
+
+    for r in active {
+        if r.simulated { continue }
+        match r.provider {
+            .Local => active_local += 1
+            .Azure => active_azure += 1
+            .Aws => active_aws += 1
+        }
+        burn_hr += r.hourly_usd_micros
+        let start_day = if r.created_at_s > day_start { r.created_at_s } else { day_start }
+        if now_s > start_day {
+            live_today += ((now_s - start_day).to_u64() * r.hourly_usd_micros) / 3600
+        }
+        let start_mo = if r.created_at_s > month_start { r.created_at_s } else { month_start }
+        if now_s > start_mo {
+            live_month += ((now_s - start_mo).to_u64() * r.hourly_usd_micros) / 3600
+        }
+    }
+
+    let day_p: Vec<bsqlite.OwnedVal> = [val_int(day_start)]
+    let day_rs = query_params_sql(
+        mut s.db,
+        "SELECT COALESCE(SUM(billed_usd_micros), 0) FROM runners WHERE simulated = 0 AND finished_at_s >= ? AND state IN ('terminated','failed')",
+        day_p.view_of(),
+    )?
+    let month_p: Vec<bsqlite.OwnedVal> = [val_int(month_start)]
+    let month_rs = query_params_sql(
+        mut s.db,
+        "SELECT COALESCE(SUM(billed_usd_micros), 0) FROM runners WHERE simulated = 0 AND finished_at_s >= ? AND state IN ('terminated','failed')",
+        month_p.view_of(),
+    )?
+    let cache_rs = query_sql(
+        mut s.db,
+        "SELECT COALESCE(SUM(size_bytes), 0), COALESCE(SUM(hit_count), 0), COUNT(*) FROM caches",
+    )?
+
+    let today_micros = cell_u64(day_rs, 0, 0) + live_today
+    let mtd_micros = cell_u64(month_rs, 0, 0) + live_month
+    let daily_cap_micros = policy.daily_budget_cents * 10_000
+    let monthly_cap_micros = policy.monthly_budget_cents * 10_000
+    let over = (daily_cap_micros > 0 && today_micros >= daily_cap_micros)
+        || (monthly_cap_micros > 0 && mtd_micros >= monthly_cap_micros)
+
+    CostSummary {
+        active_local_runners: active_local,
+        active_azure_runners: active_azure,
+        active_aws_runners: active_aws,
+        current_burn_usd_micros_per_hr: burn_hr,
+        today_spend_usd_micros: today_micros,
+        mtd_spend_usd_micros: mtd_micros,
+        daily_budget_cents: policy.daily_budget_cents,
+        monthly_budget_cents: policy.monthly_budget_cents,
+        budget_exceeded: over,
+        total_cache_bytes: cell_u64(cache_rs, 0, 0),
+        total_cache_hits: cell_u64(cache_rs, 0, 1),
+        total_cache_entries: cell_u64(cache_rs, 0, 2),
+    }
+}
+
+pub fn Store.load_github_plan(mut s: Store) -> GithubPlanConfig needs { std.sys.Fs } fails { StoreError } {
+    let rs = query_sql(
+        mut s.db,
+        "SELECT plan_name, included_linux_min, included_credit_cents, reserve_pct, linux_rate_micros_per_min, windows_rate_micros_per_min, macos_rate_micros_per_min, auto_spill_to_ichor FROM github_plan WHERE id = 1",
+    )?
+    if rs.is_empty() {
+        return default_github_plan()
+    }
+    GithubPlanConfig {
+        plan_name: cell_str(rs, 0, 0),
+        included_linux_min: cell_u64(rs, 0, 1),
+        included_credit_cents: cell_u64(rs, 0, 2),
+        reserve_pct: cell_u64(rs, 0, 3),
+        linux_rate_micros_per_min: cell_u64(rs, 0, 4),
+        windows_rate_micros_per_min: cell_u64(rs, 0, 5),
+        macos_rate_micros_per_min: cell_u64(rs, 0, 6),
+        auto_spill_to_ichor: cell_i64(rs, 0, 7) != 0,
+    }
+}
+
+pub fn Store.save_github_plan(mut s: Store, p: GithubPlanConfig) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_text(p.plan_name),
+        val_int(p.included_linux_min.to_i64()),
+        val_int(p.included_credit_cents.to_i64()),
+        val_int(p.reserve_pct.to_i64()),
+        val_int(p.linux_rate_micros_per_min.to_i64()),
+        val_int(p.windows_rate_micros_per_min.to_i64()),
+        val_int(p.macos_rate_micros_per_min.to_i64()),
+        val_int(if p.auto_spill_to_ichor { 1 } else { 0 }),
+    ]
+    exec_params_sql(
+        mut s.db,
+        "INSERT OR REPLACE INTO github_plan (id, plan_name, included_linux_min, included_credit_cents, reserve_pct, linux_rate_micros_per_min, windows_rate_micros_per_min, macos_rate_micros_per_min, auto_spill_to_ichor) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.upsert_allocation_rule(mut s: Store, r: AllocationRule) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_text(r.id),
+        val_text(r.name),
+        val_text(r.repo_pattern),
+        val_text(r.workflow_pattern),
+        val_text(r.job_pattern),
+        val_text(r.os_filter),
+        val_int(r.max_monthly_runs.to_i64()),
+        val_text(r.target.as_str()),
+        val_text(r.runs_on_label),
+        val_int(r.priority.to_i64()),
+        val_int(if r.enabled { 1 } else { 0 }),
+        val_text(r.notes),
+    ]
+    exec_params_sql(
+        mut s.db,
+        "INSERT OR REPLACE INTO allocation_rules (id, name, repo_pattern, workflow_pattern, job_pattern, os_filter, max_monthly_runs, target, runs_on_label, priority, enabled, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.set_allocation_rule_enabled(mut s: Store, id: str, enabled: bool) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_int(if enabled { 1 } else { 0 }), val_text(id)]
+    exec_params_sql(mut s.db, "UPDATE allocation_rules SET enabled = ? WHERE id = ?", params.view_of())?
+}
+
+pub fn Store.delete_allocation_rule(mut s: Store, id: str) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_text(id)]
+    exec_params_sql(mut s.db, "DELETE FROM allocation_rules WHERE id = ?", params.view_of())?
+}
+
+pub fn Store.list_allocation_rules(mut s: Store) -> Vec<AllocationRule> needs { std.sys.Fs } fails { StoreError } {
+    let rs = query_sql(
+        mut s.db,
+        "SELECT id, name, repo_pattern, workflow_pattern, job_pattern, os_filter, max_monthly_runs, target, runs_on_label, priority, enabled, notes FROM allocation_rules ORDER BY priority ASC, id ASC",
+    )?
+    let out: Vec<AllocationRule> = Vec.with_capacity(rs.len())
+    for i in 0..rs.len() {
+        out.push(AllocationRule {
+            id: cell_str(rs, i, 0),
+            name: cell_str(rs, i, 1),
+            repo_pattern: cell_str(rs, i, 2),
+            workflow_pattern: cell_str(rs, i, 3),
+            job_pattern: cell_str(rs, i, 4),
+            os_filter: cell_str(rs, i, 5),
+            max_monthly_runs: cell_u64(rs, i, 6),
+            target: parse_allocation_target(cell_str(rs, i, 7)),
+            runs_on_label: cell_str(rs, i, 8),
+            priority: cell_u64(rs, i, 9),
+            enabled: cell_i64(rs, i, 10) != 0,
+            notes: cell_str(rs, i, 11),
+        })
+    }
+    out
+}
+
+pub fn Store.record_github_usage(mut s: Store, u: GithubUsageRecord) needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        val_int(u.github_job_id),
+        val_text(u.repo),
+        val_text(u.workflow),
+        val_text(u.job_name),
+        val_text(u.runner_os),
+        val_text(u.runner_label),
+        val_int(u.billed_minutes.to_i64()),
+        val_int(u.cost_usd_micros.to_i64()),
+        val_int(u.completed_at_s),
+    ]
+    exec_params_sql(
+        mut s.db,
+        "INSERT OR REPLACE INTO github_hosted_usage (github_job_id, repo, workflow, job_name, runner_os, runner_label, billed_minutes, cost_usd_micros, completed_at_s) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn Store.list_github_usage(mut s: Store, limit: u64) -> Vec<GithubUsageRecord> needs { std.sys.Fs } fails { StoreError } {
+    let params: Vec<bsqlite.OwnedVal> = [val_int(limit.to_i64())]
+    let rs = query_params_sql(
+        mut s.db,
+        "SELECT github_job_id, repo, workflow, job_name, runner_os, runner_label, billed_minutes, cost_usd_micros, completed_at_s FROM github_hosted_usage ORDER BY completed_at_s DESC LIMIT ?",
+        params.view_of(),
+    )?
+    let out: Vec<GithubUsageRecord> = Vec.with_capacity(rs.len())
+    for i in 0..rs.len() {
+        out.push(GithubUsageRecord {
+            github_job_id: cell_i64(rs, i, 0),
+            repo: cell_str(rs, i, 1),
+            workflow: cell_str(rs, i, 2),
+            job_name: cell_str(rs, i, 3),
+            runner_os: cell_str(rs, i, 4),
+            runner_label: cell_str(rs, i, 5),
+            billed_minutes: cell_u64(rs, i, 6),
+            cost_usd_micros: cell_u64(rs, i, 7),
+            completed_at_s: cell_i64(rs, i, 8),
+        })
+    }
+    out
+}
+
+pub fn Store.count_mtd_flow_runs(mut s: Store, repo: str, workflow: str, now_s: i64) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    let month_start = utc_month_start_s(now_s)
+    let p1: Vec<bsqlite.OwnedVal> = [val_text(repo), val_text(workflow), val_int(month_start)]
+    let r1 = query_params_sql(
+        mut s.db,
+        "SELECT COUNT(*) FROM github_hosted_usage WHERE repo = ? AND workflow = ? AND completed_at_s >= ?",
+        p1.view_of(),
+    )?
+    let p2: Vec<bsqlite.OwnedVal> = [val_text(repo), val_text(workflow), val_int(month_start)]
+    let r2 = query_params_sql(
+        mut s.db,
+        "SELECT COUNT(*) FROM jobs WHERE repo = ? AND workflow = ? AND queued_at_s >= ?",
+        p2.view_of(),
+    )?
+    cell_u64(r1, 0, 0) + cell_u64(r2, 0, 0)
+}
+
+pub fn Store.github_allowance_summary(mut s: Store, now_s: i64) -> GithubAllowanceSummary needs { std.sys.Fs } fails { StoreError } {
+    let plan = s.load_github_plan()?
+    let month_start = utc_month_start_s(now_s)
+    let params: Vec<bsqlite.OwnedVal> = [val_int(month_start)]
+    let rs = query_params_sql(
+        mut s.db,
+        "SELECT runner_os, COALESCE(SUM(billed_minutes), 0), COALESCE(SUM(cost_usd_micros), 0) FROM github_hosted_usage WHERE completed_at_s >= ? GROUP BY runner_os",
+        params.view_of(),
+    )?
+    let linux_min: u64 = 0
+    let win_min: u64 = 0
+    let mac_min: u64 = 0
+    let used_micros: u64 = 0
+    for i in 0..rs.len() {
+        let os = cell_str(rs, i, 0)
+        let mins = cell_u64(rs, i, 1)
+        let cost = cell_u64(rs, i, 2)
+        if os == "windows" {
+            win_min += mins
+        } else if os == "macos" {
+            mac_min += mins
+        } else {
+            linux_min += mins
+        }
+        used_micros += cost
+    }
+    let included_micros = plan.included_credit_cents * 10_000
+    let remaining = if included_micros > used_micros { included_micros - used_micros } else { 0u64 }
+    let overage = if used_micros > included_micros { used_micros - included_micros } else { 0u64 }
+    let used_pct = if included_micros > 0 { (used_micros * 100) / included_micros } else { 0u64 }
+    let reserve_reached = included_micros > 0 && used_pct >= plan.reserve_pct
+
+    GithubAllowanceSummary {
+        plan,
+        mtd_linux_min: linux_min,
+        mtd_windows_min: win_min,
+        mtd_macos_min: mac_min,
+        mtd_total_min: linux_min + win_min + mac_min,
+        mtd_used_usd_micros: used_micros,
+        included_usd_micros: included_micros,
+        remaining_usd_micros: remaining,
+        used_pct,
+        reserve_reached,
+        overage_usd_micros: overage,
+    }
+}
+
+/// Aggregates observed MTD workflows across both GitHub-hosted and Ichor runs to advise allocation.
+pub fn Store.workflow_mix(mut s: Store, now_s: i64) -> Vec<WorkflowMixRow> needs { std.sys.Fs } fails { StoreError } {
+    let allowance = s.github_allowance_summary(now_s)?
+    let pools = s.list_pools()?
+    let month_start = utc_month_start_s(now_s)
+    let out: Vec<WorkflowMixRow> = []
+
+    let gh_p: Vec<bsqlite.OwnedVal> = [val_int(month_start)]
+    let gh_rs = query_params_sql(
+        mut s.db,
+        "SELECT repo, workflow, runner_os, COUNT(*), COALESCE(SUM(billed_minutes), 0), COALESCE(SUM(cost_usd_micros), 0) FROM github_hosted_usage WHERE completed_at_s >= ? GROUP BY repo, workflow, runner_os ORDER BY SUM(billed_minutes) DESC LIMIT 25",
+        gh_p.view_of(),
+    )?
+    for i in 0..gh_rs.len() {
+        let repo = cell_str(gh_rs, i, 0)
+        let wf = cell_str(gh_rs, i, 1)
+        let os = cell_str(gh_rs, i, 2)
+        let runs = cell_u64(gh_rs, i, 3)
+        let mins = cell_u64(gh_rs, i, 4)
+        let gh_cost = cell_u64(gh_rs, i, 5)
+        let br_cost = if os == "macos" { 0u64 } else { mins * 590 }
+        let (rec_target, rec_reason) = advise_workflow_target(os, runs, mins, allowance, pools)
+        out.push(WorkflowMixRow {
+            repo,
+            workflow: wf,
+            os,
+            mtd_runs: runs,
+            mtd_minutes: mins,
+            current_host: "github_hosted",
+            est_github_usd_micros: gh_cost,
+            est_ichor_usd_micros: br_cost,
+            recommended_target: rec_target,
+            recommendation_reason: rec_reason,
+        })
+    }
+
+    let br_p: Vec<bsqlite.OwnedVal> = [val_int(month_start)]
+    let br_rs = query_params_sql(
+        mut s.db,
+        "SELECT repo, workflow, CASE WHEN LOWER(labels_csv) LIKE '%mac%' THEN 'macos' WHEN LOWER(labels_csv) LIKE '%win%' THEN 'windows' ELSE 'linux' END AS job_os, COUNT(*), COALESCE(SUM(CASE WHEN completed_at_s > started_at_s AND started_at_s > 0 THEN ((completed_at_s - started_at_s + 59) / 60) ELSE 2 END), 0), COALESCE(SUM(cost_usd_micros), 0) FROM jobs WHERE queued_at_s >= ? GROUP BY repo, workflow, job_os ORDER BY COUNT(*) DESC LIMIT 25",
+        br_p.view_of(),
+    )?
+    for i in 0..br_rs.len() {
+        let repo = cell_str(br_rs, i, 0)
+        let wf = cell_str(br_rs, i, 1)
+        let os = cell_str(br_rs, i, 2)
+        let runs = cell_u64(br_rs, i, 3)
+        let mins = cell_u64(br_rs, i, 4)
+        let br_cost = cell_u64(br_rs, i, 5)
+        let gh_cost = mins * github_rate_for_os(allowance.plan, os)
+        let (rec_target, rec_reason) = advise_workflow_target(os, runs, mins, allowance, pools)
+        out.push(WorkflowMixRow {
+            repo,
+            workflow: wf,
+            os,
+            mtd_runs: runs,
+            mtd_minutes: mins,
+            current_host: "ichor",
+            est_github_usd_micros: gh_cost,
+            est_ichor_usd_micros: br_cost,
+            recommended_target: rec_target,
+            recommendation_reason: rec_reason,
+        })
+    }
+    out
+}
+
+pub fn Store.snapshot(mut s: Store, now_s: i64) -> DashboardSnapshot needs { std.sys.Fs } fails { StoreError } {
+    DashboardSnapshot {
+        policy: s.load_policy()?,
+        costs: s.cost_summary(now_s)?,
+        pools: s.list_pools()?,
+        nodes: s.list_local_nodes()?,
+        runners: s.list_runners(50)?,
+        jobs: s.list_jobs(50)?,
+        caches: s.list_caches(50)?,
+        images: s.list_images()?,
+        github_allowance: s.github_allowance_summary(now_s)?,
+        allocation_rules: s.list_allocation_rules()?,
+        github_usage: s.list_github_usage(50)?,
+        workflow_mix: s.workflow_mix(now_s)?,
+    }
+}
+
+priv fn read_runners(rs: bsqlite.RowSet) -> Vec<RunnerInstance> {
+    let out: Vec<RunnerInstance> = Vec.with_capacity(rs.len())
+    for i in 0..rs.len() {
+        out.push(RunnerInstance {
+            id: cell_str(rs, i, 0),
+            pool_id: cell_str(rs, i, 1),
+            provider: parse_provider_kind(cell_str(rs, i, 2)),
+            cloud_region: cell_str(rs, i, 3),
+            external_id: cell_str(rs, i, 4),
+            name: cell_str(rs, i, 5),
+            instance_type: cell_str(rs, i, 6),
+            state: parse_runner_state(cell_str(rs, i, 7)),
+            github_job_id: cell_i64(rs, i, 8),
+            repo: cell_str(rs, i, 9),
+            workflow: cell_str(rs, i, 10),
+            created_at_s: cell_i64(rs, i, 11),
+            started_at_s: cell_i64(rs, i, 12),
+            finished_at_s: cell_i64(rs, i, 13),
+            last_heartbeat_s: cell_i64(rs, i, 14),
+            hourly_usd_micros: cell_u64(rs, i, 15),
+            billed_usd_micros: cell_u64(rs, i, 16),
+            spot_evicted: cell_i64(rs, i, 17) != 0,
+            simulated: cell_i64(rs, i, 18) != 0,
+        })
+    }
+    out
+}
+
+priv fn read_jobs(rs: bsqlite.RowSet) -> Vec<JobRecord> {
+    let out: Vec<JobRecord> = Vec.with_capacity(rs.len())
+    for i in 0..rs.len() {
+        out.push(JobRecord {
+            github_job_id: cell_i64(rs, i, 0),
+            run_id: cell_i64(rs, i, 1),
+            repo: cell_str(rs, i, 2),
+            workflow: cell_str(rs, i, 3),
+            job_name: cell_str(rs, i, 4),
+            labels_csv: cell_str(rs, i, 5),
+            status: cell_str(rs, i, 6),
+            pool_id: cell_str(rs, i, 7),
+            runner_id: cell_str(rs, i, 8),
+            queued_at_s: cell_i64(rs, i, 9),
+            started_at_s: cell_i64(rs, i, 10),
+            completed_at_s: cell_i64(rs, i, 11),
+            cost_usd_micros: cell_u64(rs, i, 12),
+        })
+    }
+    out
+}
+
+priv fn read_cache_row(rs: bsqlite.RowSet, row: u64) -> CacheEntry {
+    CacheEntry {
+        id: cell_i64(rs, row, 0),
+        repo: cell_str(rs, row, 1),
+        cache_key: cell_str(rs, row, 2),
+        version: cell_str(rs, row, 3),
+        scope: cell_str(rs, row, 4),
+        backend: cell_str(rs, row, 5),
+        object_path: cell_str(rs, row, 6),
+        size_bytes: cell_u64(rs, row, 7),
+        hit_count: cell_u64(rs, row, 8),
+        created_at_s: cell_i64(rs, row, 9),
+        last_hit_at_s: cell_i64(rs, row, 10),
+    }
+}
+
+priv fn escape_like(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 4)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '%' || b == '_' || b == '\\' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn val_text(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+priv fn val_int(n: i64) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Int(n)
+}
+
+priv fn exec_sql(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { StoreError } {
+    let _ = db.exec(sql) catch {
+        _ => fail StoreError.Db { detail: "sqlite exec failed" }
+    }
+}
+
+priv fn exec_params_sql(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { StoreError } {
+    let _ = db.exec_params(sql, params) catch {
+        _ => fail StoreError.Db { detail: "sqlite exec_params failed" }
+    }
+}
+
+priv fn query_sql(mut db: bsqlite.Database, sql: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { StoreError } {
+    db.query(sql) catch {
+        _ => fail StoreError.Db { detail: "sqlite query failed" }
+    }
+}
+
+priv fn query_params_sql(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { StoreError } {
+    db.query_params(sql, params) catch {
+        _ => fail StoreError.Db { detail: "sqlite query_params failed" }
+    }
+}
+
+priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    let .Some(cell) = rs.cell(row, col) else { return 0 }
+    match cell {
+        .Int(v) => v
+        _ => 0
+    }
+}
+
+priv fn cell_u64(rs: bsqlite.RowSet, row: u64, col: u64) -> u64 {
+    let v = cell_i64(rs, row, col)
+    if v <= 0 { 0 } else { v.to_u64() }
+}
+
+priv fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    let .Some(cell) = rs.cell(row, col) else { return "" }
+    match cell {
+        .Text(bytes) => std.text.from_utf8_slice(bytes.view_of()) catch {
+            std.Malformed { .. } => ""
+        }
+        _ => ""
+    }
+}

@@ -1,0 +1,25 @@
+namespace images
+
+test "packer templates and build queue write real template files" {
+    let az = render_packer_template(.AzureGallery, "1.0.2", "eastus2")
+    assert az.contains("Standard_D4alds_v6")
+    assert az.contains("eastus2")
+    assert az.contains("ichor")
+
+    let aws = render_packer_template(.AwsAmi, "1.0.2", "us-east-1")
+    assert aws.contains("c7i.xlarge")
+    assert aws.contains("ichor-ubuntu24-1.0.2")
+
+    let dk = render_packer_template(.LocalDocker, "1.0.2", "local")
+    assert dk.contains("USER ichor")
+
+    provide { std.sys.MemFs } {
+        let store = core.Store.open_memory()?
+        defer store.close()
+        let b = queue_image_build(mut store, .AzureGallery, "1.0.2", "eastus2", "/img-work", 1_700_000_000)?
+        assert b.status == "queued"
+        assert std.sys.Fs.exists(b.artifact_ref)?
+        let list = store.list_images()?
+        assert list.len() == 1
+    }
+}

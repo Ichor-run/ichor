@@ -1,0 +1,235 @@
+namespace ci_control
+
+priv struct DiffLine {
+    kind: u8
+    number: i64
+    text: str
+}
+
+priv struct DiffFile {
+    path: str = ""
+    is_test: bool = false
+    lost_test: bool = false
+    hash_comments: bool = false
+    javascript: bool = false
+    lines: Vec<DiffLine> = []
+}
+
+priv fn discovered_test_name(filename: str) -> bool {
+    let parts = std.text.ascii_lower_str(filename).split("/")
+    let base = parts[parts.len() - 1]
+    let dot = std.text.rfind(base, ".") ?? return false
+    let stem = base[0..dot]
+    (base.starts_with("test_") && base.ends_with(".py")) || stem.ends_with("_test") ||
+        stem.ends_with("_tests") || stem.ends_with(".spec") || stem.ends_with(".test") ||
+        base.ends_with("tests.swift")
+}
+
+priv fn test_path(filename: str) -> bool {
+    let lower = std.text.ascii_lower_str(filename)
+    let parts = lower.split("/")
+    let base = parts[parts.len() - 1]
+    let full = "/$lower"
+    full.contains("/test/") || full.contains("/tests/") || full.contains("/__tests__/") ||
+        full.contains("/spec/") || full.contains("/specs/") || filename.contains("Tests/") ||
+        base.starts_with("test_") || base.starts_with("test.") || base.starts_with("tests.") || base.starts_with("spec_") ||
+        base.contains("_test.") || base.contains("_tests.") || base.contains("_spec.") ||
+        base.contains(".test.") || base.contains(".spec.") || base.ends_with("tests.swift") ||
+        base.ends_with("test.swift") || base.ends_with("test.java") || base.ends_with("tests.cs")
+}
+
+priv fn unquote_name(name: str) -> str {
+    let raw = name.trim()
+    if raw.starts_with("\"") && raw.ends_with("\"") && raw.len() >= 2 { return raw[1..raw.len() - 1].clone() }
+    raw
+}
+
+priv fn diff_name(line: str) -> str {
+    let raw = unquote_name(line[4..line.len()].clone().split("\t")[0])
+    raw.strip_prefix("a/") ?? raw.strip_prefix("b/") ?? raw.clone()
+}
+
+priv fn hunk_range(part: str) -> (i64, i64) {
+    if part.len() < 2 || (!part.starts_with("+") && !part.starts_with("-")) { return (0, 0) }
+    let fields = part[1..part.len()].clone().split(",")
+    let start = std.num.parse_i64(fields[0]) ?? 0
+    let count = if fields.len() > 1 { std.num.parse_i64(fields[1]) ?? 0 } else { 1 }
+    (start, count)
+}
+
+priv fn diff_files(diff: str) -> Vec<DiffFile> {
+    let files: Vec<DiffFile> = []
+    let file = DiffFile {}
+    let old_name = ""
+    let old_line: i64 = 0
+    let new_line: i64 = 0
+    let old_left: i64 = 0
+    let new_left: i64 = 0
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            old_left = 0
+            new_left = 0
+            old_name = ""
+            continue
+        }
+        if old_left <= 0 && new_left <= 0 {
+            if line.starts_with("rename from ") {
+                old_name = unquote_name(line[12..line.len()])
+                continue
+            }
+            if line.starts_with("rename to ") {
+                let name = unquote_name(line[10..line.len()])
+                let changed_extension = (std.path.extension(old_name) ?? "") != (std.path.extension(name) ?? "")
+                if (test_path(old_name) && (!test_path(name) || changed_extension)) ||
+                    (discovered_test_name(old_name) && !discovered_test_name(name)) {
+                    files.push(DiffFile { path: old_name.clone(), lost_test: true })
+                }
+                continue
+            }
+            if line.starts_with("--- ") {
+                old_name = diff_name(line)
+                continue
+            }
+            if line.starts_with("+++ ") {
+                if !file.lines.is_empty() { files.push(move file) }
+                let name = diff_name(line)
+                if name == "/dev/null" { name = old_name.clone() }
+                let parts = std.text.ascii_lower_str(name).split(".")
+                file = DiffFile { path: name.clone(), is_test: test_path(name) }
+                match parts[parts.len() - 1] {
+                    "py" | "pyi" | "sh" | "bash" | "zsh" | "yml" | "yaml" | "toml" => { file.hash_comments = true }
+                    "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" | "vue" | "svelte" => { file.javascript = true }
+                    _ => {}
+                }
+                continue
+            }
+        }
+        if line.starts_with("@@ ") {
+            let fields = line.split(" ")
+            if fields.len() < 3 { continue }
+            let old = hunk_range(fields[1])
+            let added = hunk_range(fields[2])
+            old_line = old.0
+            old_left = old.1
+            new_line = added.0
+            new_left = added.1
+            file.lines.push(DiffLine { kind: '@', number: new_line, text: "" })
+            continue
+        }
+        if line.is_empty() || (new_left <= 0 && old_left <= 0) { continue }
+        let kind = line.byte(0)
+        if kind != '+' && kind != '-' && kind != ' ' { continue }
+        let number = if kind == '-' { old_line } else { new_line }
+        if kind != '-' {
+            new_line += 1
+            new_left -= 1
+        }
+        if kind != '+' {
+            old_line += 1
+            old_left -= 1
+        }
+        file.lines.push(DiffLine { kind, number, text: line[1..line.len()].clone() })
+    }
+    if !file.lines.is_empty() { files.push(move file) }
+    files
+}
+
+priv struct SourceLine {
+    code: str = ""
+    comment: str = ""
+}
+
+priv fn source_line(text: str, file: DiffFile, mut delimiter: str) -> SourceLine {
+    let out = SourceLine {}
+    let literals: Map<str, u64> = Map.new()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if delimiter == "*/" {
+            let end = text.find_from("*/", i) ?? text.len()
+            out.comment.push(text[i..end])
+            if end == text.len() { return out }
+            delimiter = ""
+            i = end + 2
+            start = i
+            continue
+        }
+        if !delimiter.is_empty() {
+            if b == '\\' && i + 1 < text.len() {
+                i += 2
+            } else if b == delimiter.byte(0) && text[i..text.len()].starts_with(delimiter) {
+                i += delimiter.len()
+                let literal = text[start..i]
+                let id = literals.lookup(literal) ?? literals.len()
+                literals.insert(literal.clone(), id)
+                out.code.push("\"$id\"")
+                delimiter = ""
+                start = i
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if b == '"' || b == '\'' || b == '`' {
+            out.code.push(text[start..i])
+            if b == '`' && file.javascript {
+                let tag = out.code.trim()
+                if !tag.is_empty() && ident_byte(tag.byte(tag.len() - 1)) { out.code.push("()") }
+            }
+            start = i
+            let triple = b != '`' && i + 2 < text.len() && text.byte(i + 1) == b && text.byte(i + 2) == b
+            let width: u64 = if triple { 3 } else { 1 }
+            delimiter = text[i..i + width].clone()
+            i += width
+            continue
+        }
+        if b == '/' && i + 1 < text.len() && text.byte(i + 1) == '*' {
+            out.code.push(text[start..i])
+            out.code.push(" ")
+            out.comment.push("/*")
+            delimiter = "*/"
+            i += 2
+            continue
+        }
+        if (b == '/' && i + 1 < text.len() && text.byte(i + 1) == '/') || (b == '#' && file.hash_comments) {
+            out.comment.push(text[i..text.len()])
+            break
+        }
+        i += 1
+    }
+    if delimiter.is_empty() { out.code.push(text[start..i]) }
+    if delimiter.len() == 1 && delimiter != "`" && !text.ends_with("\\") { delimiter = "" }
+    out
+}
+
+priv fn ident_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '$' || b >= 128
+}
+
+priv fn last_segment(name: str) -> str {
+    let dot = std.text.rfind(name, ".") ?? return name.clone()
+    name[dot + 1..name.len()].clone()
+}
+
+priv struct Call {
+    name: str
+    open: u64
+}
+
+priv fn calls(code: str) -> Vec<Call> {
+    let result: Vec<Call> = []
+    let i: u64 = 0
+    while i < code.len() {
+        let open = code.find_from("(", i) ?? break
+        let end = open
+        while end > 0 && std.text.is_ascii_space(code.byte(end - 1)) { end -= 1 }
+        let start = end
+        if start > 0 && code.byte(start - 1) == '!' { start -= 1 }
+        while start > 0 && (ident_byte(code.byte(start - 1)) || code.byte(start - 1) == '.') { start -= 1 }
+        if start > 0 && code.byte(start - 1) == '#' { start -= 1 }
+        if start < end { result.push(Call { name: code[start..end].clone(), open }) }
+        i = open + 1
+    }
+    result
+}

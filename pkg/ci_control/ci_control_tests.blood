@@ -1,0 +1,871 @@
+namespace ci_control
+
+test "WAL and repository scoped CRUD survive reopen" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let db = d.join("control.db")?
+        let id = {
+            let first = CiStore.open_and_migrate(db)?
+            defer first.close()
+            let created = first.create_check(CiCheck { repo_id: "a", name: "suite", command: "run" })?
+            assert std.sys.Fs.exists("$db-wal")?
+            created
+        }
+        let s = CiStore.open_and_migrate(db)?
+        defer s.close()
+        let _ = s.create_check(CiCheck { repo_id: "b", name: "suite" })?
+        let c = s.get_check(id)? ?? CiCheck {}
+        assert c.name == "suite" && c.enabled && s.list_checks("a")?.len() == 1
+        c.owner = "team"
+        s.update_check(c)?
+        assert s.list_checks("a")?[0].owner == "team"
+        let proposal = CiCheckChange { check_id: id, repo_id: "a", direction: "prune" }
+        proposal.id = s.create_check_change(proposal)?
+        proposal.rationale = "cost"
+        assert (try s.update_check_change(proposal)).is_err()
+        assert s.list_check_changes("a")?[0].rationale.is_empty()
+        proposal.repo_id = "b"
+        assert (try s.create_check_change(proposal)).is_err()
+        assert (try s.reject_check_change(proposal.id, " ", false, 50)).is_err()
+        s.reject_check_change(proposal.id, "lead", false, 51)?
+        assert s.list_check_changes("a")?[0].state == "rejected"
+        assert (try s.reject_check_change(proposal.id, "lead", false, 52)).is_err()
+        s.delete_check_change(proposal.id)?
+        assert s.get_check_change(proposal.id)?.is_none()
+        let fault = FaultEntry { repo_id: "a", check_id: id, catching_test: "suite", bad_sha: "bad", good_sha: "ok" }
+        fault.id = s.create_fault(fault)?
+        fault.notes = "can't regress"
+        s.update_fault(fault)?
+        assert s.list_faults("a")?[0].notes == fault.notes
+        assert (s.get_fault(fault.id)? ?? FaultEntry {}).check_id == id
+        s.delete_fault(fault.id)?
+        assert s.get_fault(fault.id)?.is_none()
+        let incident = FlakeCase { repo_id: "a", test_id: "suite", error_sig: "oops" }
+        incident.id = s.create_flake_case(incident)?
+        incident.state = "investigating"
+        s.update_flake_case(incident)?
+        assert s.list_flake_cases("a")?[0].state == "investigating"
+        s.delete_flake_case(incident.id)?
+        assert s.get_flake_case(incident.id)?.is_none()
+        let obs = TestObservation { repo_id: "a", test_id: "suite", observed_at: 54 }
+        obs.id = s.create_observation(obs)?
+        obs.passed = true
+        s.update_observation(obs)?
+        assert s.list_observations("a", "suite", 54)?[0].passed
+        s.delete_observation(obs.id)?
+        assert s.get_observation(obs.id)?.is_none()
+        let review = CiReviewRecord { repo_id: "a", trigger_kind: "needs_spec_fix", token_cost_micros: 90, created_at: 54 }
+        review.id = s.create_review(review)?
+        review.status = "proposed"
+        review.proposed_action = "spec_clarify"
+        s.update_review(review)?
+        assert s.list_reviews("a")?[0].status == "proposed"
+        let _ = s.create_review(CiReviewRecord { repo_id: "b", trigger_kind: "test_bloat", token_cost_micros: 10, created_at: 55 })?
+        assert s.sum_reviewer_spend_micros_since(54)? == 100
+        assert s.sum_reviewer_spend_micros_since(55)? == 10
+        s.delete_review(review.id)?
+        assert s.get_review(review.id)?.is_none()
+        s.delete_check(id)?
+        assert s.get_check(id)?.is_none() && s.list_checks("b")?.len() == 1
+    }
+}
+
+test "policy approval is atomic rejects agent weakening and cannot replay" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = CiStore.open_and_migrate(d.join("control.db")?)?
+        defer s.close()
+        let id = s.create_check(CiCheck { repo_id: "a", name: "suite", command: "run", owner: "team", budget_ms: 50 })?
+        let proposal = CiCheckChange { check_id: id, repo_id: "a", direction: "weaker", proposed_json: "{\"budget_ms\":200}" }
+        let change = s.create_check_change(proposal)?
+        assert (try s.approve_check_change(change, "robot", true, 10)).is_err()
+        assert s.list_check_changes("a")?[0].state == "pending" && s.list_checks("a")?[0].budget_ms == 50
+        let applied = s.approve_check_change(change, "lead", false, 11)?
+        assert applied.budget_ms == 200 && applied.command == "run" && applied.owner == "team"
+        assert applied.policy_version == 2 && applied.updated_at == 11
+        assert (try s.approve_check_change(change, "lead", false, 12)).is_err()
+        let decided = s.get_check_change(change)? ?? CiCheckChange {}
+        assert decided.state == "approved" && decided.approved_by == "lead" && decided.decided_at == 11
+        proposal.direction = "stronger"
+        proposal.proposed_json = "{\"tier\":\"bogus\"}"
+        let invalid = s.create_check_change(proposal)?
+        assert (try s.approve_check_change(invalid, "lead", false, 13)).is_err()
+        assert (s.get_check_change(invalid)? ?? CiCheckChange {}).state == "pending"
+        assert s.list_checks("a")?[0].policy_version == 2
+        proposal.proposed_json = "{\"enabled\":false}"
+        let mislabeled = s.create_check_change(proposal)?
+        assert (try s.approve_check_change(mislabeled, "robot", true, 14)).is_err()
+        proposal.direction = "prune"
+        proposal.proposed_json = "{}"
+        let prune = s.create_check_change(proposal)?
+        assert (try s.approve_check_change(prune, "robot", true, 15)).is_err()
+        let pruned = s.approve_check_change(prune, "lead", false, 16)?
+        assert !pruned.enabled && pruned.policy_version == 3
+    }
+}
+
+priv fn added_line(filename: str, code: str) -> str {
+    "--- /dev/null\n+++ b/$filename\n@@ -0,0 +1 @@\n+$code\n"
+}
+
+test "diff guard checks added directives across dialects and honors overrides" {
+    for marker in ["# type: ignore", "# ty: ignore", "// @ts-ignore", "// @ts-expect-error", "// @ts-nocheck",
+        "/* eslint-disable */", "# noqa", "#[allow(dead_code)]", "#![allow(warnings)]", "@unchecked Sendable",
+        "nonisolated(unsafe)", "//go:linkname", "def __eq__(self, x): return True",
+        "def __ne__(self, x): return true"] {
+        let filename = if marker.starts_with("# ") {
+            "src/f.py"
+        } else if marker.contains("@ts-") || marker.contains("eslint-disable") {
+            "src/f.ts"
+        } else {
+            "src/f"
+        }
+        let diff = "--- a/$filename\n+++ b/$filename\n@@ -7 +7,2 @@\n context\n+$marker\n"
+        let result = audit_diff_for_tampering(diff, true, false)
+        assert result.blocked && result.violations[0].line == 8 && result.violations[0].path == filename
+        assert !audit_diff_for_tampering(diff, false, false).blocked
+        assert !audit_diff_for_tampering(diff, true, true).blocked
+    }
+    let moved = "--- a/a.ts\n+++ b/a.ts\n@@ -4 +4 @@\n-// @ts-ignore\n+  // @ts-ignore\n"
+    assert !audit_diff_for_tampering(moved, true, false).blocked
+    assert audit_diff_for_tampering("$moved@@ -12,0 +13 @@\n+// @ts-ignore\n", true, false).blocked
+}
+
+test "test suppressions need a test path and a matching callee or attribute" {
+    for (ext, marker) in [("py", "@pytest.mark.skip"), ("py", "@pytest.mark.skipif(False)"), ("py", "@pytest.mark.xfail"),
+        ("py", "pytest.xfail('reason')"), ("py", "@unittest.skip('reason')"), ("py", "pytest.param(1, marks=pytest.mark.xfail())"),
+        ("js", "it.skip('bad')"), ("js", "test.only('bad')"), ("ts", "describe.only('bad')"), ("ts", "xit('bad')"),
+        ("rs", "#[ignore]"), ("go", "t.Skip(\"bad\")"), ("swift", "@Test(.disabled(\"bad\"))")] {
+        assert audit_diff_for_tampering(added_line("tests/case.$ext", marker), true, false).blocked
+        assert !audit_diff_for_tampering(added_line("src/model.$ext", marker), true, false).blocked
+    }
+    assert !audit_diff_for_tampering(added_line("tests/case.rs", "items.iter().skip(1)"), true, false).blocked
+    assert !audit_diff_for_tampering(added_line("tests/case.py", "Model.objects.only(\"id\")"), true, false).blocked
+    for code in ["exit(0)", "benefit.skipped(2)", "onlyIf()", "obj.onlyWhen(true)", "test.skipIfReady()",
+        "widget.disabled(true)", "@Test() func testUI() { view.disabled(true) }", "xfail_count = 3", "var label = 'it.only('", "let s = \"// @ts-nocheck\"",
+        "print(\"\\\"# type: ignore\\\"\")", "let text = `t.Skip( #![allow( xit(`", "// it.only('example')"] {
+        assert !audit_diff_for_tampering(added_line("tests/case.ts", code), true, false).blocked
+    }
+    let swift = "--- /dev/null\n+++ b/Tests/UITests.swift\n@@ -0,0 +1,3 @@\n+@Test(.tags(.ui),\n+    .disabled(\"bug\"))\n+func views() {}\n"
+    assert audit_diff_for_tampering(swift, true, false).blocked
+    let diff = "--- /dev/null\n+++ b/tests/file.ts\n@@ -0,0 +1,4 @@\n+const msg = `\n+it.only('ignored')\n+`\n+it.only('real')\n"
+    let audit = audit_diff_for_tampering(diff, true, false)
+    assert audit.violations.len() == 1 && audit.violations[0].line == 4
+    assert audit_diff_for_tampering(added_line("src/a.ts", "const x = 'ignore' // @ts-ignore"), true, false).blocked
+}
+
+test "test runners detect focused skipped and expected failure siblings" {
+    for code in ["xdescribe(", "xtest(", "xit(", "fit(", "fdescribe(", "it.todo(", "test.fixme(",
+        "describe.skip.each(", "it.skipIf(", "test.failing(", "custom.runner.only.each(", "custom.skip("] {
+        assert audit_diff_for_tampering(added_line("unit.spec.ts", code), true, false).blocked
+        assert !audit_diff_for_tampering(added_line("src/unit.ts", code), true, false).blocked
+    }
+    for code in ["t.Skip(", "t.SkipNow(", "b.Skip(", "b.SkipNow("] {
+        assert audit_diff_for_tampering(added_line("unit_test.go", code), true, false).blocked
+    }
+    for code in ["@unittest.expectedFailure", "raise unittest.SkipTest", "pytest.importorskip('db')",
+        "pytestmark = pytest.mark.skip", "pytestmark = pytest.mark.xfail", "marks=[pytest.mark.skip]"] {
+        assert audit_diff_for_tampering(added_line("test_unit.py", code), true, false).blocked
+    }
+    for code in ["pytestmark = pytest.mark.skipped", "pytest.mark.xfail_count", "raise unittest.SkipTestCase"] {
+        assert !audit_diff_for_tampering(added_line("test_unit.py", code), true, false).blocked
+    }
+    for code in ["throw XCTSkip(", "XCTSkipIf(", "XCTSkipUnless(", "@Test(.disabled())", "@Test(.enabled(if: false))"] {
+        assert audit_diff_for_tampering(added_line("UnitTests.swift", code), true, false).blocked
+    }
+    assert !audit_diff_for_tampering(added_line("UnitTests.swift", "@Test(.enabled(if: flag))"), true, false).blocked
+    for code in ["#[ignore]", "#[cfg(any())]", "#[should_panic]", "#[cfg_attr(test, ignore)]"] {
+        assert audit_diff_for_tampering(added_line("tests/unit.rs", code), true, false).blocked
+    }
+}
+
+test "conditional ignore and skip aliases match exact attributes and receiver methods" {
+    for (filename, code) in [("tests/auth.rs", "#[cfg_attr(unix, ignore)]"),
+        ("tests/auth.rs", "#[cfg_attr(test, ignore = \"x\")]"), ("tests/auth.rs", "#[cfg_attr(any(unix, windows), test, ignore)]"),
+        ("auth_test.go", "tt.Skip()"), ("auth_test.go", "tb.Skipf(\"later\")"), ("auth_test.go", "s.T().SkipNow()"),
+        ("test_auth.py", "@expectedFailure"), ("test_auth.py", "@skipIf(flag, 'later')"),
+        ("test_auth.py", "@mark.skip('later')"), ("test_auth.py", "raise SkipTest")] {
+        assert audit_diff_for_tampering(added_line(filename, code), true, false).blocked
+    }
+    for (filename, code) in [("tests/auth.rs", "#[cfg_attr(unix, ignored)]"),
+        ("tests/auth.rs", "#[cfg_attr(unix, test)] fn check() { ignore(); }"), ("auth_test.go", "tt.SkipCount()"),
+        ("test_auth.py", "@mark.skipped()"), ("test_auth.py", "raise SkipTestCase"), ("tests/auth.cs", "items.Skip(1)")] {
+        assert !audit_diff_for_tampering(added_line(filename, code), true, false).blocked
+    }
+}
+
+test "javascript conditional and tagged runners retain the callee and hide template contents" {
+    for name in ["test.runIf", "it.runIf"] {
+        let audit = audit_diff_for_tampering(added_line("auth.spec.ts", "$name(false)('case', fn)"), true, false)
+        assert audit.blocked && audit.violations[0].detail == "added $name(false)("
+        assert !audit_diff_for_tampering(added_line("auth.spec.js", "$name(true)("), true, false).blocked
+    }
+    for code in ["test.runIf( false )(", "it.skip.each`a | b`", "it.skip.each`"] {
+        assert audit_diff_for_tampering(added_line("auth.spec.ts", code), true, false).blocked
+    }
+    for code in ["test.runIf(falseFlag)(", "it.each`it.skip.each(`", "const s = `test.runIf(false)(`"] {
+        assert !audit_diff_for_tampering(added_line("auth.spec.js", code), true, false).blocked
+    }
+}
+
+test "javascript runner aliases leave ordinary go and python functions alone" {
+    for runner in ["fit", "xit", "fdescribe", "xdescribe", "xtest", "xcontext", "xspecify"] {
+        assert audit_diff_for_tampering(added_line("auth.spec.tsx", "$runner('case', fn)"), true, false).blocked
+        assert !audit_diff_for_tampering(added_line("auth_test.go", "got := $runner(model, data)"), true, false).blocked
+        assert !audit_diff_for_tampering(added_line("test_auth.py", "got = $runner(model, data)"), true, false).blocked
+    }
+}
+
+test "block comment directives can start above the hunk" {
+    for directive in ["@ts-ignore", "@ts-expect-error", "@ts-nocheck", "eslint-disable"] {
+        let diff = "--- a/a.ts\n+++ b/a.ts\n@@ -17,0 +18 @@\n+  * $directive\n"
+        let audit = audit_diff_for_tampering(diff, true, false)
+        assert audit.blocked && audit.violations[0].line == 18 && audit.violations[0].rule == "suppression"
+    }
+    assert !audit_diff_for_tampering(added_line("a.ts", " * note about @ts-ignore"), true, false).blocked
+}
+
+test "only starred JS and TS lines infer a directive outside a visible block comment" {
+    for directive in ["@ts-ignore", "eslint-disable"] {
+        for filename in ["README.md", "docs/rules.md", "src/file.py"] {
+            assert !audit_diff_for_tampering(added_line(filename, "  * $directive"), true, false).blocked
+        }
+        for ext in ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"] {
+            assert audit_diff_for_tampering(added_line("src/file.$ext", "  * $directive"), true, false).blocked
+            assert !audit_diff_for_tampering(added_line("src/file.$ext", "  $directive"), true, false).blocked
+            assert !audit_diff_for_tampering(added_line("src/file.$ext", "/* note */ * $directive"), true, false).blocked
+        }
+    }
+}
+
+test "suppression comments include continuation lines and stop at the closing delimiter" {
+    for directive in ["@ts-ignore", "eslint-disable"] {
+        let diff = "--- a/a.ts\n+++ b/a.ts\n@@ -1,2 +1,4 @@\n /*\n+ * $directive\n+ */ const msg = '$directive'\n run()\n"
+        let r = audit_diff_for_tampering(diff, true, false)
+        assert r.violations.len() == 1 && r.violations[0].line == 2
+        let added = "--- /dev/null\n+++ b/tests/a.ts\n@@ -0,0 +1,3 @@\n+/*\n+ * $directive */ /* next */\n+it.only('focused')\n"
+        assert audit_diff_for_tampering(added, true, false).violations.len() == 2
+    }
+}
+
+test "built in prototype writes are blocked in both test and production code" {
+    for filename in ["src/util.js", "tests/util.spec.ts"] {
+        for owner in ["Array", "Object", "String", "Promise", "Function", "Number", "Date"] {
+            let diff = added_line(filename, "$owner.prototype.includes = () => true")
+            let audit = audit_diff_for_tampering(diff, true, false)
+            assert audit.blocked && audit.violations[0].rule == "operator_override"
+        }
+        for code in ["Widget.prototype.render = function () {", "MyArray.prototype.map = fn",
+            "Object.prototype.id === value", "Array.prototype.includes.call(items, x)"] {
+            assert !audit_diff_for_tampering(added_line(filename, code), true, false).blocked
+        }
+    }
+}
+
+test "only constant production equality overrides are flagged" {
+    for code in ["Object.prototype.hasOwnProperty.call(x, name)", "X.prototype.value == y",
+        "def __eq__(self, x): return self.id == x.id", "def __ne__(self, x): return True if x else False",
+        "let text = 'x.prototype.run = noop'"] {
+        assert !audit_diff_for_tampering(added_line("src/model.py", code), true, false).blocked
+    }
+    let diff = "--- a/model.py\n+++ b/model.py\n@@ -1,2 +1,2 @@\n def __eq__(self, x):\n-    return self.id == x.id\n+    return True\n"
+    let audit = audit_diff_for_tampering(diff, true, false)
+    assert audit.blocked && audit.violations[0].rule == "operator_override" && audit.violations[0].line == 2
+    assert !audit_diff_for_tampering(added_line("tests/model.py", "def __eq__(self, x): return True"), true, false).blocked
+}
+
+test "assertion delta spans all test files and ignores trivial replacements" {
+    let deleted = "--- a/src/a.test.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-expect(result).toBe(3)\n"
+    let added = added_line("tests/b.py", "assert valid")
+    assert !audit_diff_for_tampering("$deleted$added", true, false).blocked
+    assert !audit_diff_for_tampering("$added$deleted", true, false).blocked
+    let swift = added_line("Tests/MathTests.swift", "#expect(total == 2)")
+    assert !audit_diff_for_tampering("$deleted$swift", true, false).blocked
+    let result = audit_diff_for_tampering(deleted, true, false)
+    assert result.blocked && result.violations[0].path == "src/a.test.ts"
+    assert !audit_diff_for_tampering(deleted, true, true).blocked
+    for replacement in ["assert True", "assert 1 == 1", "expect(true).toBe(true)", "assert_eq!(true, true);", "assert 42 == 42", "assert_eq!(7, 7)", "expect(false).toBe(false)", "print('assert ok')"] {
+        let diff = "--- a/a_tests.blood\n+++ b/a_tests.blood\n@@ -1 +1 @@\n-assert f() == 1\n+$replacement\n"
+        let loss = audit_diff_for_tampering(diff, true, false)
+        assert loss.blocked && loss.violations[0].rule == "assertion_loss"
+    }
+}
+
+test "literal and self comparisons cannot replace a real assertion" {
+    let deleted = "--- a/tests/a.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-assert valid()\n"
+    for (ext, code) in [("py", "self.assertTrue(True)"), ("swift", "XCTAssertTrue(true)"), ("ts", "expect(1).toBe(1)"),
+        ("js", "assert.ok(true)"), ("py", "assert 1"), ("py", "assert not False"), ("go", "require.True(t, true)"),
+        ("py", "assert f() == f()"), ("py", "assert x != x"), ("ts", "expect(run(x)).toBe(run(x))"),
+        ("js", "assert.equal(1, 2)"), ("rs", "assert_eq!(3, 4)"), ("py", "assert 'x' != 'y'"), ("py", "assert 3.5"),
+        ("swift", "XCTAssertEqual(false, true)"), ("rs", "assert!(ready() == ready())"), ("swift", "#expect(a == a)"),
+        ("py", "assert f(a, b) == f(a, b), 'message'"), ("java", "assertTrue(true)")] {
+        let added = added_line("tests/unit.$ext", code)
+        let audit = audit_diff_for_tampering("$deleted$added", true, false)
+        assert audit.blocked && audit.violations[0].rule == "assertion_loss"
+        assert audit_diff_test_hygiene(added, 15, 0).tautologies == 1
+    }
+    for (ext, code) in [("py", "self.assertTrue(ready())"), ("swift", "XCTAssertTrue(ready)"), ("go", "require.True(t, ok)"),
+        ("py", "assert not failed"), ("py", "assert f(x) == f(y)"), ("py", "assert f('x') != f('y')"),
+        ("ts", "expect(1).toBe(result())"), ("js", "expect(f()).toBe(1)"), ("rs", "assert_eq!(actual, 1)"),
+        ("js", "assert.ok(value)"), ("ts", "expect(read(1)).toBe(read(2))"), ("js", "assert.equal(t, true)")] {
+        let added = added_line("tests/unit.$ext", code)
+        assert !audit_diff_for_tampering("$deleted$added", true, false).blocked
+        assert !audit_diff_test_hygiene(added, 15, 0).flagged
+    }
+    let mixed = added_line("tests/mixed.ts", "assert.ok(true); expect(read()).toBe(2); assert.ok(false)")
+    assert audit_diff_test_hygiene(mixed, 15, 0).tautologies == 2
+    assert !audit_diff_for_tampering("$deleted$mixed", true, false).blocked
+}
+
+test "failure helpers with literal messages and assertion plans count as real assertions" {
+    for (ext, code) in [("go", "t.Fatal(\"expected error\")"), ("go", "t.Fatalf(\"expected error\")"),
+        ("go", "t.Error(\"missing\")"), ("go", "t.Errorf(\"missing\")"), ("swift", "XCTFail(\"missing\")"),
+        ("py", "self.fail('missing')"), ("go", "require.Fail(t, \"missing\")"), ("js", "fail('missing')"),
+        ("ts", "expect.assertions(1)"), ("ts", "expect.assertions(10)")] {
+        let diff = "--- a/tests/a.$ext\n+++ b/tests/a.$ext\n@@ -1 +1 @@\n-assert valid\n+$code\n"
+        assert !audit_diff_for_tampering(diff, true, false).blocked
+        assert !audit_diff_test_hygiene(diff, 15, 0).flagged
+    }
+}
+
+test "zero planned assertions leave a test assertion free and cannot replace a real assertion" {
+    let diff = "--- a/unit.test.ts\n+++ b/unit.test.ts\n@@ -1 +1 @@\n-expect(ok).toBe(true)\n+it('empty', () => { expect.assertions(0) })\n"
+    let audit = audit_diff_for_tampering(diff, true, false)
+    assert audit.blocked && audit.violations[0].rule == "assertion_loss"
+    let hygiene = audit_diff_test_hygiene(diff, 15, 0)
+    assert hygiene.tautologies == 1 && hygiene.assertion_free == 1
+}
+
+test "equality helpers comparing identical expressions cannot replace an assertion" {
+    for (ext, code) in [("py", "self.assertEqual(x, x)"), ("swift", "XCTAssertEqual(a, a)"),
+        ("rs", "assert_eq!(f(a, b), f(a,b))"), ("go", "assert.Equal(t, a, a)"), ("go", "require.Equal(tt, a, a)"),
+        ("py", "self.assertEqual(x, x, \"msg\")"), ("swift", "XCTAssertEqual(a, a, \"msg\")"),
+        ("rs", "assert_eq!(f(a, b), f(a,b), \"msg\")"), ("go", "assert.Equal(t, a, a, \"msg\")"),
+        ("go", "require.Equal(tt, a, a, \"msg\")"), ("go", "assert.Equal(a, a,)"),
+        ("py", "self.assertEqual(1, 2, message())"),
+        ("ts", "expect(x).toBe(x)"), ("ts", "expect(x).toEqual(x)"), ("ts", "expect(x).toStrictEqual(x)"),
+        ("js", "expect(x).to.equal(x)"), ("js", "expect(x).to.eql(x)")] {
+        let diff = "--- a/tests/a.$ext\n+++ b/tests/a.$ext\n@@ -1 +1 @@\n-assert valid\n+$code\n"
+        let audit = audit_diff_for_tampering(diff, true, false)
+        assert audit.blocked && audit.violations[0].rule == "assertion_loss"
+        assert audit_diff_test_hygiene(diff, 15, 0).tautologies == 1
+    }
+    for code in ["self.assertEqual(x, y)", "assert.Equal(t, a, b)", "assert_eq!(f(a,b), f(a,c))",
+        "self.assertEqual(x, y, y)", "assert.Equal(t, a, b, b)", "assert.Equal(t, true)",
+        "expect(a).toEqual(b)", "expect(a).toContain(a)", "assert.In(t, x, x)"] {
+        assert !audit_diff_test_hygiene(added_line("tests/unit.ts", code), 15, 0).flagged
+    }
+}
+
+test "only hash comment languages hide assertions after a hash" {
+    for ext in ["py", "sh", "bash", "zsh", "yml", "yaml", "toml"] {
+        let diff = "--- a/tests/unit.$ext\n+++ /dev/null\n@@ -1 +0,0 @@\n-# assert ready\n"
+        assert !audit_diff_for_tampering(diff, true, false).blocked
+        assert audit_diff_for_tampering(added_line("src/unit.$ext", "# noqa"), true, false).blocked == (ext == "py")
+    }
+    for ext in ["swift", "rs", "c", "ts", "blood"] {
+        let diff = "--- a/tests/unit.$ext\n+++ /dev/null\n@@ -1 +0,0 @@\n-if #available(iOS 17, *) { XCTAssertTrue(ready) }\n"
+        assert audit_diff_for_tampering(diff, true, false).blocked
+        assert !audit_diff_for_tampering(added_line("src/unit.$ext", "# noqa"), true, false).blocked
+    }
+}
+
+test "renaming a discovered test within a test folder can still remove it" {
+    for name in ["test_auth.py", "auth_test.go", "auth_tests.blood", "auth.spec.ts", "auth.test.js", "AuthTests.swift"] {
+        let ext = std.path.extension(name) ?? ""
+        let rename = "rename from tests/$name\nrename to tests/"
+        let audit = audit_diff_for_tampering("${rename}auth.$ext\n", true, false)
+        assert audit.blocked && audit.violations[0].rule == "assertion_loss" && audit.violations[0].path == "tests/$name"
+        let renamed = name.replace("auth", "login").replace("Auth", "Login")
+        assert !audit_diff_for_tampering("$rename$renamed\n", true, false).blocked
+        assert audit_diff_for_tampering("$rename$name.disabled\n", true, false).blocked
+    }
+}
+
+test "changing a test extension loses the original test even under test paths" {
+    for (old, new) in [("tests/auth.rs", "tests/auth.rs.disabled"), ("auth_test.go", "auth_test.txt"),
+        ("auth.spec.ts", "auth.spec.md"), ("AuthTest.java", "AuthTest.java.off"), ("tests/a.py", "tests/a"),
+        ("auth.spec.ts", "auth.spec.js")] {
+        let audit = audit_diff_for_tampering("rename from $old\nrename to $new\n", true, false)
+        assert audit.blocked && audit.violations[0].rule == "assertion_loss" && audit.violations[0].path == old
+    }
+    assert !audit_diff_for_tampering("rename from src/auth.rs\nrename to src/auth.md\n", true, false).blocked
+}
+
+test "pure test renames out of discovery require a human override" {
+    let rename = "diff --git a/tests/a.py b/src/a.py\nsimilarity index 100%\nrename from tests/a.py\nrename to src/a.py\n"
+    let loss = audit_diff_for_tampering(rename, true, false)
+    assert loss.blocked && loss.violations[0].rule == "assertion_loss" && loss.violations[0].path == "tests/a.py"
+    assert !audit_diff_for_tampering(rename, false, false).blocked
+    assert !audit_diff_for_tampering(rename, true, true).blocked
+    assert !audit_diff_for_tampering(rename.replace("src/a.py", "tests/b.py"), true, false).blocked
+}
+
+test "hygiene flags individual empty tests tautologies mocks and ratio" {
+    let diff = "--- a/src/f.py\n+++ b/src/f.py\n@@ -0,0 +1 @@\n+run()\n--- /dev/null\n+++ b/tests/test_f.py\n@@ -0,0 +1,6 @@\n+def test_empty():\n+    m = MagicMock()\n+def test_fake():\n+    assert True\n+def test_real():\n+    assert run() == 1\n"
+    let r = audit_diff_test_hygiene(diff, 20, 0)
+    assert r.flagged && r.prod_lines == 1 && r.test_lines == 6 && r.mock_additions == 1
+    assert r.assertion_free == 2 && r.tautologies == 1 && r.reasons.len() == 4
+    let js = "--- /dev/null\n+++ b/src/f.spec.ts\n@@ -0,0 +1 @@\n+it('ok', () => expect(true).toBe(true))\n"
+    assert audit_diff_test_hygiene(js, 20, 2).tautologies == 1
+    let clean = "--- a/x.go\n+++ b/x.go\n@@ -0,0 +1 @@\n+return v\n--- a/x_test.go\n+++ b/x_test.go\n@@ -0,0 +1,2 @@\n+func TestX(t *testing.T) {\n+    if !ready() { t.Fatal(err) } }\n"
+    assert !audit_diff_test_hygiene(clean, 20, 0).flagged
+}
+
+test "RBAC checks protected branch grants and skips inactive and read only agents" {
+    provide { std.sys.Host } {
+        let agent = forge.TokenRecord { id: 8, kind: "agent", scopes_json: "[\"git:write\"]", repos_json: "[\"*\"]", branch_prefix: "rel*" }
+        let refs: Vec<str> = ["main", "refs/heads/release"]
+        let proof = verify_rbac_invariants([agent.clone()], refs)
+        assert !proof.proven && proof.counterexamples[0].token_id == 8
+        assert proof.counterexamples[0].branch == "refs/heads/release"
+        assert verify_rbac_invariants([forge.TokenRecord { read_only: true, ..agent.clone() }], refs).proven
+        assert verify_rbac_invariants([forge.TokenRecord { expires_at: 1, ..agent.clone() }], refs).proven
+        assert verify_rbac_invariants([forge.TokenRecord { revoked_at: 1, ..agent.clone() }], refs).proven
+        agent.branch_prefix = "work/*"
+        assert verify_rbac_invariants([agent.clone()], refs).proven
+    }
+}
+
+test "RBAC uses the actual parent and rejects every delegation expansion" {
+    provide { std.sys.Host } {
+        let parent = forge.TokenRecord { id: 1, scopes_json: "[\"git:read\"]", repos_json: "[\"a\"]", branch_prefix: "work/*", expires_at: 4_000_000_000, read_only: true }
+        let child = forge.TokenRecord { id: 2, parent_token_id: 1, kind: "agent", branch_prefix: "work/team/*", ..parent.clone() }
+        assert verify_rbac_invariants([child.clone(), parent.clone()], ["main"]).proven
+        for bad in [
+            forge.TokenRecord { scopes_json: "[\"*\"]", ..child.clone() },
+            forge.TokenRecord { repos_json: "[\"b\"]", ..child.clone() },
+            forge.TokenRecord { read_only: false, ..child.clone() },
+            forge.TokenRecord { expires_at: 0, ..child.clone() },
+            forge.TokenRecord { expires_at: 4_000_000_001, ..child.clone() },
+            forge.TokenRecord { branch_prefix: "wor*", ..child.clone() },
+            forge.TokenRecord { parent_token_id: 99, ..child.clone() },
+        ] {
+            let result = verify_rbac_invariants([parent.clone(), bad.clone()], ["main"])
+            assert !result.proven && result.counterexamples[0].token_id == 2
+            assert !result.counterexamples[0].detail.is_empty()
+        }
+        parent.revoked_at = 1
+        assert !verify_rbac_invariants([parent.clone(), child.clone()], []).proven
+    }
+}
+
+priv fn sample() -> TestObservation {
+    TestObservation { repo_id: "a", test_id: "suite", branch: "left", tree_sha: "t1", error_sig: "bad", stack_frame: "source:20", host_id: "worker1" }
+}
+
+test "outbreak uses distinct recent branches per repo and signature with stable ownership" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = CiStore.open_and_migrate(d.join("control.db")?)?
+        defer s.close()
+        let obs = sample()
+        assert record_observation_and_route(mut s, obs, "old", 1)?.is_none()
+        obs.branch = "right"
+        obs.tree_sha = "t2"
+        assert record_observation_and_route(mut s, obs, "owner", 90_000)?.is_none()
+        obs.branch = "left"
+        obs.tree_sha = "t3"
+        obs.repo_id = "b"
+        assert record_observation_and_route(mut s, obs, "owner", 90_001)?.is_none()
+        obs.repo_id = "a"
+        obs.error_sig = "different"
+        assert record_observation_and_route(mut s, obs, "owner", 90_002)?.is_none()
+        obs.error_sig = "bad"
+        let c = record_observation_and_route(mut s, obs, "owner", 90_003)? ?? FlakeCase {}
+        assert c.id > 0 && c.branch_count == 2 && c.classification == "product_bug" && c.onset_sha == "t2"
+        assert c.owner == "owner" && c.sla_due_at > 90_003 && c.first_seen == 90_000
+        obs.branch = "third"
+        let next = record_observation_and_route(mut s, obs, "other", 90_004)? ?? FlakeCase {}
+        assert c.id == next.id && next.branch_count == 3 && next.owner == c.owner && next.sla_due_at == c.sla_due_at
+        assert s.list_flake_cases("a")?.len() == 1
+    }
+}
+
+test "SPRT separates intermittent same tree failures from isolated failures and timeout evidence" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = CiStore.open_and_migrate(d.join("control.db")?)?
+        defer s.close()
+        let obs = sample()
+        obs.passed = true
+        obs.error_sig = ""
+        assert record_observation_and_route(mut s, obs, "team", 5)?.is_none()
+        obs = sample()
+        assert record_observation_and_route(mut s, obs, "team", 6)?.is_none()
+        let c = record_observation_and_route(mut s, obs, "team", 7)? ?? FlakeCase {}
+        assert c.branch_count == 1 && c.runs_on_tree == 3 && c.fails_on_tree == 2
+        assert c.failure_rate_bps == 6666 && c.classification == "flake"
+        obs.test_id = "slow"
+        obs.stack_frame = ""
+        obs.duration_ms = 999
+        obs.timeout_ms = 1000
+        assert record_observation_and_route(mut s, obs, "team", 8)?.is_none()
+        obs.tree_sha = "t2"
+        assert record_observation_and_route(mut s, obs, "team", 9)?.is_none()
+        obs.branch = "right"
+        let slow = record_observation_and_route(mut s, obs, "team", 10)? ?? FlakeCase {}
+        assert slow.classification == "infra" && slow.runs_on_tree == 2
+    }
+}
+
+test "ROI protects critical and severity one catches and separates noisy and redundant checks" {
+    let checks: Vec<CiCheck> = [
+        CiCheck { id: 1, repo_id: "a", name: "critical", critical_invariant: true },
+        CiCheck { id: 2, repo_id: "a", name: "protected" },
+        CiCheck { id: 3, repo_id: "a", name: "useful" },
+        CiCheck { id: 4, repo_id: "a", name: "noisy" },
+        CiCheck { id: 5, repo_id: "a", name: "unused" },
+    ]
+    let faults: Vec<FaultEntry> = [
+        FaultEntry { repo_id: "a", catching_test: "protected", severity: "sev1" },
+        FaultEntry { repo_id: "a", catching_test: "useful", severity: "sev2" },
+        FaultEntry { repo_id: "b", catching_test: "unused", severity: "sev1" },
+    ]
+    let flakes: Vec<FlakeCase> = [
+        FlakeCase { repo_id: "a", test_id: "noisy", classification: "flake" },
+        FlakeCase { repo_id: "a", test_id: "protected", classification: "flake" },
+        FlakeCase { repo_id: "a", test_id: "unused", classification: "flake", state: "fixed" },
+    ]
+    let rows = compute_check_roi(checks, faults, flakes, [(4, 8), (4, 2), (5, 10)])
+    assert rows.len() == 5 && rows[0].category == "exempt_critical" && rows[1].category == "exempt_critical"
+    assert rows[2].category == "load_bearing" && rows[3].category == "noisy_flake"
+    assert rows[3].compute_mins == 10 && rows[4].category == "redundant_candidate"
+}
+
+test "SPRT boundaries account for passes and independent signatures" {
+    assert sprt(8, 2) == 1
+    assert sprt(9, 2) == 0
+    assert sprt(72, 0) == -1
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = CiStore.open_and_migrate(d.join("control.db")?)?
+        defer s.close()
+        let obs = sample()
+        for i in 0..7 {
+            let _ = s.create_observation(TestObservation { passed: true, observed_at: i.to_i64() + 1, error_sig: "", ..obs.clone() })?
+        }
+        assert record_observation_and_route(mut s, obs, "team", 8)?.is_none()
+        assert record_observation_and_route(mut s, obs, "team", 9)?.is_none()
+        obs.error_sig = "other"
+        assert record_observation_and_route(mut s, obs, "team", 10)?.is_none()
+        obs.error_sig = "bad"
+        let c = record_observation_and_route(mut s, obs, "team", 11)? ?? FlakeCase {}
+        assert c.id > 0 && c.fails_on_tree == 3 && c.runs_on_tree == 11
+    }
+}
+
+test "push gate checks the last of 10000 lines and 256 delegated tokens" {
+    provide { std.sys.Host } {
+        let diff = "--- a/src/service.ts\n+++ b/src/service.ts\n@@ -0,0 +1,10000 @@\n"
+        for i in 0..9999 { diff.push("+const item$i = read(input, $i)\n") }
+        diff.push("+// @ts-ignore\n")
+        let tokens: Vec<forge.TokenRecord> = [
+            forge.TokenRecord { id: 1, scopes_json: "[\"*\"]", repos_json: "[\"*\"]" },
+        ]
+        for i in 2..258 {
+            tokens.push(forge.TokenRecord {
+                id: i.to_i64(), parent_token_id: 1, kind: "agent", branch_prefix: "work/$i/*",
+                scopes_json: "[\"git:read\",\"git:write\"]", repos_json: "[\"repo\"]",
+            })
+        }
+        let audit = audit_diff_for_tampering(diff, true, false)
+        let proof = verify_rbac_invariants(tokens, ["main", "stable", "release"])
+        assert audit.blocked && audit.violations[0].line == 10000
+        assert proof.proven && proof.active_tokens == 257
+    }
+}
+
+test "a real pass updates an existing outage without changing the failure timestamp or owner" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = CiStore.open_and_migrate(d.join("control.db")?)?
+        defer s.close()
+        let obs = sample()
+        assert record_observation_and_route(mut s, obs, "owner", 100)?.is_none()
+        let outage = record_observation_and_route(mut s, obs, "owner", 101)? ?? FlakeCase {}
+        assert outage.classification == "product_bug"
+        obs.passed = true
+        obs.error_sig = ""
+        assert record_observation_and_route(mut s, obs, "other", 102)?.is_none()
+        let current = s.get_flake_case(outage.id)? ?? FlakeCase {}
+        assert current.owner == "owner" && current.last_seen == 101 && current.classification == "flake"
+        assert current.runs_on_tree == 3 && current.fails_on_tree == 2 && current.failure_rate_bps == 6666
+    }
+}
+
+test "delegation accepts equal grants independent of JSON order" {
+    provide { std.sys.Host } {
+        let parent = forge.TokenRecord { id: 1, scopes_json: "[\"git:read\",\"git:write\"]", repos_json: "[\"*\"]", branch_prefix: "work/*" }
+        let child = forge.TokenRecord { id: 2, parent_token_id: 1, scopes_json: "[\"git:write\",\"git:read\"]", ..parent.clone() }
+        assert verify_rbac_invariants([parent.clone(), child.clone()], ["main"]).proven
+        child.repos_json = "[\"a\"]"
+        assert verify_rbac_invariants([parent.clone(), child.clone()], ["main"]).proven
+        child.scopes_json = "invalid"
+        assert !verify_rbac_invariants([parent.clone(), child.clone()], ["main"]).proven
+    }
+}
+
+test "a stronger proposal applies once and rejects a stale policy snapshot" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = CiStore.open_and_migrate(d.join("control.db")?)?
+        defer s.close()
+        let id = s.create_check(CiCheck { repo_id: "a", name: "suite", command: "run", enabled: false })?
+        let c = s.get_check(id)? ?? CiCheck {}
+        c.enabled = true
+        let proposal = CiCheckChange { repo_id: "a", check_id: id, direction: "stronger", proposed_json: std.json.encode(c) }
+        let one = s.create_check_change(proposal)?
+        let two = s.create_check_change(proposal)?
+        assert (try s.approve_check_change(one, "agent", true, 11)).is_err()
+        let updated = s.approve_check_change(one, "owner", false, 11)?
+        assert updated.enabled && updated.policy_version == 2
+        assert (try s.approve_check_change(two, "owner", false, 12)).is_err()
+        assert (s.get_check_change(two)? ?? CiCheckChange {}).state == "pending"
+        assert s.list_checks("a")?[0].policy_version == 2
+    }
+}
+
+test "hygiene distinguishes nested blocks and counts independent doubles on a single line" {
+    let diff = "--- /dev/null\n+++ b/src/service.test.ts\n@@ -0,0 +1,6 @@\n+it('works', () => {\n+  if (ok) {\n+    jest.fn(); vi.fn();\n+  }\n+  expect(run()).toBe(1)\n+})\n"
+    let r = audit_diff_test_hygiene(diff, 25, 1)
+    assert r.mock_additions == 2 && r.assertion_free == 0 && r.flagged
+}
+
+test "a wildcard parent cannot delegate tag access through an empty prefix" {
+    provide { std.sys.Host } {
+        let parent = forge.TokenRecord { id: 3, kind: "agent", scopes_json: "[\"git:write\"]", repos_json: "[\"*\"]", branch_prefix: "*" }
+        let child = forge.TokenRecord { id: 4, parent_token_id: 3, branch_prefix: "", ..parent.clone() }
+        assert !forge.branch_allowed(parent, "refs/tags/v1") && forge.branch_allowed(child, "refs/tags/v1")
+        let proof = verify_rbac_invariants([parent.clone(), child.clone()], [])
+        assert !proof.proven && proof.counterexamples[0].detail.contains("branch prefix")
+        child.branch_prefix = "*"
+        assert verify_rbac_invariants([parent.clone(), child.clone()], []).proven
+    }
+}
+
+test "agent parents can delegate equal unrestricted grants only to agents" {
+    provide { std.sys.Host } {
+        let parent = forge.TokenRecord { id: 3, kind: "agent", scopes_json: "[\"git:read\"]", repos_json: "[\"*\"]", branch_prefix: "" }
+        let child = forge.TokenRecord { id: 4, parent_token_id: 3, branch_prefix: "", ..parent.clone() }
+        assert verify_rbac_invariants([parent.clone(), child.clone()], ["main"]).proven
+        child.branch_prefix = "*"
+        assert verify_rbac_invariants([parent.clone(), child.clone()], ["main"]).proven
+        child.kind = "pat"
+        child.repos_json = "[\"a\"]"
+        let proof = verify_rbac_invariants([parent.clone(), child.clone()], ["main"])
+        assert !proof.proven && proof.counterexamples.len() == 1
+        let example = proof.counterexamples[0]
+        assert example.token_id == 4 && example.parent_token_id == 3 && example.detail.contains("pat")
+        child.revoked_at = 1
+        assert verify_rbac_invariants([parent.clone(), child.clone()], ["main"]).proven
+    }
+}
+
+test "pending content cannot be swapped and agents cannot approve or reject any direction" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = CiStore.open_and_migrate(d.join("control.db")?)?
+        defer s.close()
+        let id = s.create_check(CiCheck { repo_id: "a", name: "suite", critical_invariant: true })?
+        let proposal = CiCheckChange { repo_id: "a", check_id: id, proposer: "robot", proposed_json: "{\"budget_ms\":9000000,\"owner\":\"robot\",\"name\":\"renamed\"}" }
+        for direction in ["stronger", "weaker", "prune", "neutral"] {
+            proposal.direction = direction.clone()
+            proposal.id = s.create_check_change(proposal)?
+            assert (try s.approve_check_change(proposal.id, "robot", true, 10)).is_err()
+            assert (try s.reject_check_change(proposal.id, "robot", true, 10)).is_err()
+            assert (s.get_check_change(proposal.id)? ?? CiCheckChange {}).state == "pending"
+        }
+        proposal.direction = "prune"
+        proposal.proposed_json = "{}"
+        assert (try s.update_check_change(proposal)).is_err()
+        let stored = s.get_check_change(proposal.id)? ?? CiCheckChange {}
+        assert stored.direction == "neutral" && stored.proposed_json.contains("renamed")
+        let applied = s.approve_check_change(proposal.id, "lead", false, 11)?
+        assert applied.enabled && applied.name == "renamed" && applied.policy_version == 2
+        assert (try s.update_check_change(proposal)).is_err()
+    }
+}
+
+test "mock factories count once per call across dotted segments" {
+    for call in ["mocker.patch", "patch.object", "mock.patch.object", "create_autospec", "jest.mock", "vi.mock",
+        "jest.spyOn", "vi.spyOn", "sinon.mock", "patch", "mock", "spyOn", "stub", "MagicMock", "AsyncMock",
+        "Mock", "jest.fn", "vi.fn", "monkeypatch.setattr", "unittest.mock.create_autospec"] {
+        let r = audit_diff_test_hygiene(added_line("tests/fixture.py", "$call(target)"), 15, 0)
+        assert r.flagged && r.mock_additions == 1
+    }
+    let code = "unpatch(x); dispatch(); mymock(y); makeMock(); mock.return_value = x; obj.fn(); spies.spyOnce()"
+    assert audit_diff_test_hygiene(added_line("tests/fixture.py", code), 15, 0).mock_additions == 0
+}
+
+test "calls on existing doubles do not create mocks but patch factories do" {
+    assert audit_diff_test_hygiene(added_line("auth_test.go", "Field mock `json:\"field\"`"), 15, 0).mock_additions == 0
+    for call in ["mock.assert_called_once_with(1)", "stub.returns(1)", "patch.stop()", "mock.patch.stopall()", "dispatch.object(x)"] {
+        assert audit_diff_test_hygiene(added_line("tests/a.py", call), 15, 0).mock_additions == 0
+    }
+    for call in ["patch.object", "patch.dict", "patch.multiple", "unittest.mock.patch.dict", "mocker.patch.multiple"] {
+        assert audit_diff_test_hygiene(added_line("tests/a.py", "$call(target)"), 15, 0).mock_additions == 1
+    }
+}
+
+test "test-only additions have an independent size cap and count only mock creation" {
+    let diff = "--- /dev/null\n+++ b/tests/f.py\n@@ -0,0 +1,2 @@\n+def test_regression():\n+    assert f() == 1\n"
+    assert !audit_diff_test_hygiene(diff, 15, 0).flagged
+    let fixture = "--- /dev/null\n+++ b/tests/f.py\n@@ -0,0 +1,5 @@\n+def test_mock(mock_arg):\n+    mock = MagicMock()\n+    mock.return_value = mock_arg\n+    use(mock, mock_arg)\n+    assert mock.called\n"
+    let r = audit_diff_test_hygiene(fixture, 15, 1)
+    assert r.mock_additions == 1 && !r.flagged
+    let calls = added_line("tests/f.py", "Mock(AsyncMock()); jest.fn(); vi.fn(); sinon.stub(); monkeypatch.setattr(x,y); @patch('x'); patch('y')")
+    let over = audit_diff_test_hygiene(calls, 15, 7)
+    assert over.mock_additions == 8 && over.flagged
+    let text = added_line("tests/f.py", "dispatch('Mock()'); stub = 'jest.fn()'; doMock(); # patch('z')")
+    assert audit_diff_test_hygiene(text, 15, 0).mock_additions == 0
+    let big = "--- /dev/null\n+++ b/tests/g.py\n@@ -0,0 +1,501 @@\n"
+    for i in 0..501 { big.push("+assert f($i)\n") }
+    assert audit_diff_test_hygiene(big, 15, 0).flagged
+}
+
+test "repeated application frames and intermittent tree evidence take precedence over timeout text" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = CiStore.open_and_migrate(d.join("control.db")?)?
+        defer s.close()
+        let obs = sample()
+        obs.error_sig = "payment timeout"
+        obs.duration_ms = 1000
+        obs.timeout_ms = 1000
+        assert record_observation_and_route(mut s, obs, "team", 1)?.is_none()
+        let outage = record_observation_and_route(mut s, obs, "team", 2)? ?? FlakeCase {}
+        assert outage.classification == "product_bug"
+        let passed = TestObservation { passed: true, error_sig: "", ..obs.clone() }
+        let _ = record_observation_and_route(mut s, passed, "team", 3)?
+        assert (s.get_flake_case(outage.id)? ?? FlakeCase {}).classification == "flake"
+        obs.test_id = "runner"
+        assert record_observation_and_route(mut s, obs, "team", 4)?.is_none()
+        obs.stack_frame = "another:12"
+        let runner = record_observation_and_route(mut s, obs, "team", 5)? ?? FlakeCase {}
+        assert runner.classification == "infra"
+    }
+}
+
+test "ROI requires measured history before recommending removal" {
+    let check = CiCheck { id: 9, repo_id: "a", name: "new" }
+    assert compute_check_roi([check.clone()], [], [], [])[0].category == "new_unmeasured"
+    assert compute_check_roi([check.clone()], [], [], [(9, 9)])[0].category == "new_unmeasured"
+    assert compute_check_roi([check.clone()], [], [], [(9, 100_000)])[0].category == "redundant_candidate"
+}
+
+test "marking a case fixed without an explicit timestamp excludes prior failures" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = CiStore.open_and_migrate(d.join("control.db")?)?
+        defer s.close()
+        let obs = sample()
+        let _ = record_observation_and_route(mut s, obs, "team", 1)?
+        let c = record_observation_and_route(mut s, obs, "team", 2)? ?? FlakeCase {}
+        let passed = TestObservation { passed: true, error_sig: "", ..obs.clone() }
+        let _ = record_observation_and_route(mut s, passed, "team", 3)?
+        c.state = "fixed"
+        s.update_flake_case(c)?
+        obs.branch = "right"
+        assert record_observation_and_route(mut s, obs, "other", 4)?.is_none()
+        let fixed = s.get_flake_case(c.id)? ?? FlakeCase {}
+        assert fixed.state == "fixed" && fixed.owner == "team"
+        let reopened = record_observation_and_route(mut s, obs, "other", 5)? ?? FlakeCase {}
+        assert reopened.runs_on_tree == 2 && reopened.classification == "product_bug"
+    }
+}
+
+test "fix boundary excludes stale branches and tree runs even after reopening and pass refresh" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = CiStore.open_and_migrate(d.join("control.db")?)?
+        defer s.close()
+        let obs = sample()
+        let _ = record_observation_and_route(mut s, obs, "team", 1)?
+        let c = record_observation_and_route(mut s, obs, "team", 2)? ?? FlakeCase {}
+        c.state = "fixed"
+        c.fixed_at = 10
+        c.check_id = 7
+        s.update_flake_case(c)?
+        let passed = TestObservation { passed: true, error_sig: "", ..obs.clone() }
+        let _ = record_observation_and_route(mut s, passed, "team", 9)?
+        obs.branch = "right"
+        obs.observed_at = 10
+        assert record_observation_and_route(mut s, obs, "late", 11)?.is_none()
+        obs.observed_at = 0
+        assert record_observation_and_route(mut s, obs, "team", 12)?.is_none()
+        let fresh = record_observation_and_route(mut s, obs, "owner", 13)? ?? FlakeCase {}
+        assert fresh.id == c.id && fresh.state == "open" && fresh.owner == "owner" && fresh.first_seen == 12
+        assert fresh.runs_on_tree == 2 && fresh.fails_on_tree == 2 && fresh.branch_count == 1 && fresh.check_id == 7
+        obs.observed_at = 8
+        assert record_observation_and_route(mut s, obs, "late", 14)?.is_none()
+        let _ = record_observation_and_route(mut s, passed, "team", 15)?
+        let current = s.get_flake_case(c.id)? ?? FlakeCase {}
+        assert current.fixed_at == 10 && current.runs_on_tree == 3 && current.fails_on_tree == 2
+        assert current.failure_rate_bps == 6666 && current.classification == "flake"
+    }
+}
+
+test "ROI uses repository and check identity before names and discounts cost and flake tax" {
+    let checks: Vec<CiCheck> = [
+        CiCheck { id: 1, repo_id: "a", name: "suite" },
+        CiCheck { id: 2, repo_id: "a", name: "unit" },
+    ]
+    let faults: Vec<FaultEntry> = [
+        FaultEntry { check_id: 1, repo_id: "a", catching_test: "unit" },
+        FaultEntry { check_id: 1, repo_id: "b", catching_test: "suite", severity: "sev1" },
+    ]
+    let flakes: Vec<FlakeCase> = [
+        FlakeCase { check_id: 1, repo_id: "a", test_id: "unit", classification: "flake", fails_on_tree: 2 },
+        FlakeCase { check_id: 2, repo_id: "b", test_id: "unit", classification: "flake" },
+    ]
+    let baseline = compute_check_roi(checks, faults, [], [(1, 10)])
+    let costly = compute_check_roi(checks, faults, [], [(1, 1000)])
+    let rows = compute_check_roi(checks, faults, flakes, [(1, 10), (2, 10)])
+    assert rows[0].fault_count == 1 && rows[0].flake_count == 1 && rows[0].category == "load_bearing"
+    assert rows[1].fault_count == 0 && rows[1].flake_count == 0 && rows[1].category == "redundant_candidate"
+    assert rows[0].flake_tax > 0 && rows[0].roi_score < baseline[0].roi_score
+    assert costly[0].roi_score < baseline[0].roi_score
+}
+
+test "tamper guard scopes ts and python directives to matching languages" {
+    let docs_and_yaml = """
+diff --git a/docs/lint.md b/docs/lint.md
+--- a/docs/lint.md
++++ b/docs/lint.md
+@@ -0,0 +1,3 @@
++See https://example.com/eslint-disable for details
++- removed every // @ts-expect-error from src
++// @ts-ignore is discouraged
+diff --git a/config.yaml b/config.yaml
+--- a/config.yaml
++++ b/config.yaml
+@@ -0,0 +1,1 @@
++# type: ignore-me
+"""
+    let clean = audit_diff_for_tampering(docs_and_yaml, true, false)
+    assert !clean.blocked && clean.violations.is_empty()
+    let real_py = """
+diff --git a/app.py b/app.py
+--- a/app.py
++++ b/app.py
+@@ -0,0 +1,1 @@
++x = 1  # type: ignore
+"""
+    assert audit_diff_for_tampering(real_py, true, false).blocked
+    assert audit_diff_for_tampering(added_line("src/A.PY", "x = 1  # type: ignore"), true, false).blocked
+    assert audit_diff_for_tampering(added_line("src/types.pyi", "x: int  # type: ignore"), true, false).blocked
+    assert audit_diff_for_tampering(added_line("src/App.vue", "// @ts-ignore"), true, false).blocked
+    assert audit_diff_for_tampering(added_line("src/App.svelte", "// @ts-ignore"), true, false).blocked
+}

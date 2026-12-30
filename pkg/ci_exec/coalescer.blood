@@ -1,0 +1,152 @@
+namespace ci_exec
+
+priv const HIGH_STREAK_LIMIT: i64 = 4
+
+pub struct ActionCoalescer {
+    pub flights: Vec<FlightRecord> = []
+    pub completed_certs: Map<str, ActionOutcome> = Map.new()
+    pub max_completed_certs: i64 = 1024
+    pub high_streak: i64 = 0
+    pub grace_secs: i64 = 10
+}
+
+pub fn compute_action_key(spec: ActionSpec) -> str needs { netffi.RawNet } {
+    let fields: Vec<str> = [
+        spec.env_hash.clone(), spec.effective_tree_sha.clone(), spec.command.clone(),
+        spec.target_id.clone(), spec.env_digest.clone(),
+    ]
+    digest(std.json.encode(fields))
+}
+
+priv fn priority_rank(priority: str) -> i64 {
+    if priority == "merge_queue" { 3 } else if priority == "fast_lane" { 2 } else { 1 }
+}
+
+priv fn trim_certs(mut c: ActionCoalescer) {
+    if c.max_completed_certs <= 0 {
+        c.completed_certs.clear()
+        return
+    }
+    while c.completed_certs.len() > c.max_completed_certs.to_u64() {
+        let oldest = c.completed_certs.keys_view()[0].clone()
+        let _ = c.completed_certs.shift_remove(oldest)
+    }
+}
+
+pub fn subscribe(mut c: ActionCoalescer, spec: ActionSpec, caller_tag: str, now_ts: i64) -> SubscribeResult needs { netffi.RawNet } {
+    let key = compute_action_key(spec)
+    trim_certs(mut c)
+    if c.completed_certs.lookup(key) is .Some(cached) {
+        cached.from_cache = true
+        return SubscribeResult { action_key: key, cache_hit: true, cached_outcome: .Some(cached) }
+    }
+    let nonce = netffi.random_hex(16) ?? ""
+    assert !nonce.is_empty()
+    let sub_id = "$caller_tag-$now_ts-$nonce"
+    let subscriber = SubscriberEntry { sub_id: sub_id.clone(), caller_tag: caller_tag.clone(), priority: spec.priority.clone() }
+    for flight in mut c.flights {
+        if flight.action_key == key {
+            flight.subscribers.push(subscriber)
+            flight.grace_until_ts = 0
+            if priority_rank(spec.priority) > priority_rank(flight.priority) {
+                flight.priority = spec.priority.clone()
+            }
+            return SubscribeResult {
+                flight_id: flight.flight_id.clone(), sub_id: sub_id, action_key: key, joined_existing: true,
+            }
+        }
+    }
+    let id = "flight-$nonce"
+    c.flights.push(FlightRecord {
+        flight_id: id.clone(), action_key: key.clone(), priority: spec.priority.clone(), subscribers: [subscriber],
+    })
+    SubscribeResult { flight_id: id, sub_id: sub_id, action_key: key }
+}
+
+pub fn unsubscribe(mut c: ActionCoalescer, sub_id: str, now_ts: i64) -> bool {
+    let until = now_ts.saturating_add(c.grace_secs)
+    for i in 0..c.flights.len() {
+        let .Some(index) = c.flights[i].subscribers.find_index { sub => sub.sub_id == sub_id } else { continue }
+        let _ = c.flights[i].subscribers.try_remove(index)
+        let priority = "speculative"
+        for sub in c.flights[i].subscribers {
+            if priority_rank(sub.priority) > priority_rank(priority) { priority = sub.priority.clone() }
+        }
+        c.flights[i].priority = priority
+        if c.flights[i].subscribers.is_empty() { c.flights[i].grace_until_ts = until }
+        return true
+    }
+    false
+}
+
+pub fn reap_expired_unwatched(mut c: ActionCoalescer, now_ts: i64) -> Vec<str> {
+    let cancelled: Vec<str> = []
+    c.flights.retain { flight =>
+        let expired = flight.subscribers.is_empty() && now_ts >= flight.grace_until_ts
+        if expired { cancelled.push(flight.flight_id.clone()) }
+        !expired
+    }
+    cancelled
+}
+
+pub fn complete_flight(mut c: ActionCoalescer, flight_id: str, outcome: ActionOutcome, cacheable: bool) -> Vec<str> {
+    let .Some(index) = c.flights.find_index { f => f.flight_id == flight_id } else { return [] }
+    let .Some(flight) = c.flights.try_remove(index) else { return [] }
+    if cacheable && outcome.ok && c.max_completed_certs > 0 {
+        c.completed_certs.insert(flight.action_key.clone(), outcome.clone())
+    }
+    trim_certs(mut c)
+    flight.subscribers.map { sub => sub.sub_id.clone() }
+}
+
+priv fn ready(flight: FlightRecord) -> bool {
+    flight.state == "queued" && !flight.subscribers.is_empty()
+}
+
+priv fn queued_index(c: ActionCoalescer, requested: Option<str>) -> Option<u64> {
+    let speculative_turn = c.high_streak >= HIGH_STREAK_LIMIT &&
+        c.flights.any { f => ready(f) && priority_rank(f.priority) == 1 }
+    let best: Option<u64> = .None
+    let rank: i64 = 0
+    for i in 0..c.flights.len() {
+        let f = c.flights[i]
+        if !ready(f) { continue }
+        let candidate = priority_rank(f.priority)
+        if speculative_turn && candidate > 1 { continue }
+        if requested is .Some(id) {
+            if f.flight_id == id { return .Some(i) }
+            continue
+        }
+        if candidate > rank {
+            best = .Some(i)
+            rank = candidate
+        }
+    }
+    best
+}
+
+pub fn next_queued_flight(c: ActionCoalescer) -> Option<FlightRecord> {
+    let .Some(index) = queued_index(c, .None) else { return .None }
+    c.flights.get_cloned(index)
+}
+
+priv fn mark_running(mut c: ActionCoalescer, index: u64) {
+    c.flights[index].state = "running"
+    if priority_rank(c.flights[index].priority) == 1 {
+        c.high_streak = 0
+    } else if c.high_streak < HIGH_STREAK_LIMIT {
+        c.high_streak += 1
+    }
+}
+
+pub fn start_flight(mut c: ActionCoalescer, flight_id: str) -> bool {
+    let .Some(index) = queued_index(c, .Some(flight_id.clone())) else { return false }
+    mark_running(mut c, index)
+    true
+}
+
+pub fn claim_next_flight(mut c: ActionCoalescer) -> Option<FlightRecord> {
+    let .Some(index) = queued_index(c, .None) else { return .None }
+    mark_running(mut c, index)
+    c.flights.get_cloned(index)
+}

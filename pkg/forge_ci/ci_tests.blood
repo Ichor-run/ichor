@@ -1,0 +1,363 @@
+namespace forge_ci
+
+priv fn native_yaml() -> str {
+    """
+name: 'Build #1' # display name
+when:
+  events: [push, pull_request]
+  branches: [main, "release/*"]
+jobs:
+  lint:
+    pool: linux
+    steps:
+      - blood lint
+  build:
+    name: Package
+    runs-on: [self-hosted, spot]
+    image: build:1.2
+    needs: lint
+    cache: deps-v1
+    max_spot_usd: 0.035109
+    steps:
+      - echo "checking: package"
+      - run: blood test
+"""
+}
+
+priv fn github_yaml() -> str {
+    """
+name: CI
+on:
+  push:
+    branches:
+      - main
+      - 'release/*'
+  pull_request:
+    branches: [develop]
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Load cache
+        uses: actions/cache@v4
+        with:
+          path: .build
+          key: deps-$${{ runner.os }}
+      - uses: vendor/other@v1
+        with:
+          run: ignored
+      - name: Build
+        run: |
+          echo "one # two"
+          if true; then
+            echo ok
+          fi
+      - run: 'echo done' # final
+  publish:
+    runs-on:
+      - self-hosted
+      - macOS
+    needs: [test, lint]
+    steps:
+      - uses: actions/checkout-tools@v1
+"""
+}
+
+test "native workflow parses commands labels dependencies and exact spot micros" {
+    let wf = parse_ichor_workflow(native_yaml())
+    assert wf.source_kind == "ichor" && wf.name == "Build #1"
+    assert wf.on_events == ["push", "pull_request"]
+    assert wf.on_branches == ["main", "release/*"]
+    assert wf.jobs.len() == 2
+    assert wf.jobs[0].id == "lint" && wf.jobs[0].runs_on == ["linux"]
+    assert wf.jobs[0].commands == ["blood lint"]
+    let job = wf.jobs[1]
+    assert job.id == "build" && job.name == "Package"
+    assert job.runs_on == ["self-hosted", "spot"] && job.r#needs == ["lint"]
+    assert job.image == "build:1.2"
+    assert job.uses_cache && job.cache_key == "deps-v1"
+    assert job.max_spot_usd_micros == 35109
+    assert job.commands == ["echo \"checking: package\"", "blood test"]
+    assert workflow_matches_event(wf, "push", "release/v1")
+    assert !workflow_matches_event(wf, "push", "feature/x")
+    assert !workflow_matches_event(wf, "schedule", "main")
+}
+
+test "github workflow intercepts known actions and preserves unknown actions and run blocks" {
+    let wf = parse_github_workflow(github_yaml())
+    assert wf.name == "CI" && wf.source_kind == "github"
+    assert wf.on_events == ["push", "pull_request", "workflow_dispatch"]
+    assert wf.on_branches == ["main", "release/*", "develop"]
+    assert wf.jobs.len() == 2
+    let job = wf.jobs[0]
+    assert job.runs_on == ["ubuntu-latest"]
+    assert job.uses_checkout && job.uses_cache
+    assert job.cache_key == "deps-$${{ runner.os }}"
+    assert job.unsupported_uses == ["vendor/other@v1"]
+    assert job.commands == ["echo \"one # two\"\nif true; then\n  echo ok\nfi", "echo done"]
+    assert wf.jobs[1].runs_on == ["self-hosted", "macOS"]
+    assert wf.jobs[1].r#needs == ["test", "lint"]
+    assert !wf.jobs[1].uses_checkout
+    assert wf.jobs[1].unsupported_uses == ["actions/checkout-tools@v1"]
+    assert workflow_matches_event(wf, "push", "main")
+    assert !workflow_matches_event(wf, "push", "develop")
+    assert workflow_matches_event(wf, "pull_request", "develop")
+    assert !workflow_matches_event(wf, "pull_request", "main")
+    assert workflow_matches_event(wf, "workflow_dispatch", "topic/x")
+}
+
+test "scalar and list triggers and native cache key" {
+    let wf = parse_github_workflow("'on': [push, pull_request]\njobs:\n  check:\n    uses: acme/build@v2")
+    assert workflow_matches_event(wf, "pull_request", "other")
+    assert wf.jobs[0].unsupported_uses == ["acme/build@v2"]
+    assert workflow_matches_event(parse_github_workflow("on: push"), "push", "any")
+    assert !workflow_matches_event(parse_github_workflow("name: incomplete"), "push", "main")
+    let native = parse_ichor_workflow("when: push\njobs:\n  check:\n    cache:\n      key: build\n    max_spot_usd: '1.02'\n    steps: [make, make test]")
+    assert native.jobs[0].cache_key == "build"
+    assert native.jobs[0].max_spot_usd_micros == 1020000
+    assert native.jobs[0].commands == ["make", "make test"]
+}
+
+test "inline mappings respect branch filters and capture third party actions" {
+    let wf = parse_github_workflow("""
+on: {push: {branches: ['release/*']}, pull_request: {}}
+jobs:
+  verify:
+    runs-on: linux
+    steps:
+      - {uses: actions/checkout@v4}
+      - {uses: other/action@v2, with: {key: ignore}}
+      - {run: 'echo one, two'}
+""")
+    assert workflow_matches_event(wf, "push", "release/v2")
+    assert !workflow_matches_event(wf, "push", "release/v2/fix")
+    assert workflow_matches_event(wf, "pull_request", "any")
+    assert wf.jobs[0].uses_checkout
+    assert wf.jobs[0].unsupported_uses == ["other/action@v2"]
+    assert wf.jobs[0].commands == ["echo one, two"]
+    let native = parse_ichor_workflow("when: {events: [push], branches: [main]}\njobs:\n  test:\n    steps:\n      - 'echo hello: world'")
+    assert workflow_matches_event(native, "push", "main")
+    assert native.jobs[0].commands == ["echo hello: world"]
+    let compact = parse_github_workflow("on: push\njobs:\n  test:\n    steps: [{uses: actions/cache@v4, with: {key: lock}}, {uses: vendor/build@v1}, {run: 'echo a, b'}]")
+    assert compact.jobs[0].uses_cache && compact.jobs[0].cache_key == "lock"
+    assert compact.jobs[0].unsupported_uses == ["vendor/build@v1"]
+    assert compact.jobs[0].commands == ["echo a, b"]
+}
+
+test "select only matching branches and tags with no implicit agent opt in" {
+    let cfg = MirrorConfig { remote_url: "example" }
+    let branches: Vec<str> = ["main", "release/v1", "t3/erp-123", "agent/w1", "work"]
+    let (specs, skipped) = compute_selective_push_refspecs(branches, ["v1"], cfg)
+    assert specs == ["refs/heads/main:refs/heads/main", "refs/heads/release/v1:refs/heads/release/v1", "refs/tags/v1:refs/tags/v1"]
+    assert skipped == ["t3/erp-123", "agent/w1", "work"]
+    assert !specs.contains("--mirror") && !specs.contains("--prune")
+    let broad = MirrorConfig { branch_filter: ["*", "agent/w?", "t3/other"], mirror_tags: false, force_push: true, ..cfg }
+    let (forced, omitted) = compute_selective_push_refspecs(branches, ["v1"], broad)
+    assert forced.contains("+refs/heads/agent/w1:refs/heads/agent/w1")
+    assert forced.contains("+refs/heads/main:refs/heads/main")
+    assert omitted == ["t3/erp-123", "v1"]
+    let allow = MirrorConfig { remote_url: "example", branch_filter: ["t3/*", "agent/*"] }
+    let (only, _) = compute_selective_push_refspecs(branches, [], allow)
+    assert only == ["refs/heads/t3/erp-123:refs/heads/t3/erp-123", "refs/heads/agent/w1:refs/heads/agent/w1"]
+}
+
+layer FakeActions: netffi.Transport {
+    fn request(method: str, url: str, headers_nl: str, body: str, timeout_ms: u64) -> netffi.HttpReply fails { netffi.Error } {
+        assert method == "PUT" && body == "{\"enabled\":false}"
+        assert headers_nl.contains("Authorization: Bearer fake-token") && timeout_ms > 0
+        if url == "https://api.github.com/repos/owner/locked/actions/permissions" {
+            return netffi.HttpReply { status: 409, body: "", headers: "" }
+        }
+        if url == "https://api.github.com/repos/owner/offline/actions/permissions" {
+            fail netffi.Error.Transport { code: 7, detail: "offline" }
+        }
+        assert url == "https://api.github.com/repos/owner/project/actions/permissions"
+        netffi.HttpReply { status: 204, body: "", headers: "" }
+    }
+}
+
+test "github actions switch handles success conflict and transport failure" {
+    provide { FakeActions } {
+        let (ok, message) = disable_github_repo_actions("owner", "project", "fake-token")
+        assert ok && message == "ok"
+        let (disabled, conflict) = disable_github_repo_actions("owner", "locked", "fake-token")
+        assert !disabled && conflict.contains("409")
+        let (sent, err) = disable_github_repo_actions("owner", "offline", "fake-token")
+        assert !sent && !err.is_empty()
+    }
+}
+
+layer FakeGit: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output {
+        assert cmd.program == "git"
+        assert !cmd.args.contains("--mirror") && !cmd.args.contains("--prune")
+        if cmd.args.contains("rev-parse") {
+            return std.sys.Output { status: .Code(0), stdout: "true\n", stderr: "" }
+        }
+        if cmd.args.contains("for-each-ref") {
+            return std.sys.Output { status: .Code(0), stdout: "refs/heads/main\nrefs/heads/t3/erp-1\n", stderr: "" }
+        }
+        if cmd.args.contains("push") || cmd.args.contains("fetch") {
+            assert cmd.args.contains("-c")
+            assert cmd.args.contains("http.extraHeader=Authorization: Basic eC1hY2Nlc3MtdG9rZW46ZmFrZS10b2tlbg==")
+            assert cmd.args.contains("https://github.com/owner/project.git")
+        }
+        if cmd.args.contains("push") {
+            assert cmd.args.contains("refs/heads/main:refs/heads/main")
+            assert !cmd.args.contains("refs/heads/t3/erp-1:refs/heads/t3/erp-1")
+        }
+        assert !std.text.join(cmd.args, " ").contains("fake-token")
+        std.sys.Output { status: .Code(0), stdout: "", stderr: "" }
+    }
+    ..
+}
+
+test "transient GitHub credentials and Actions policy guard the actual Git commands" {
+    provide { std.sys.Process.Test, FakeGit, FakeActions } {
+        let cfg = MirrorConfig { remote_url: "https://github.com/owner/project.git", token: "fake-token", disable_github_actions: true }
+        assert import_from_github("local.git", cfg.remote_url, cfg.token).ok
+        let pushed = push_selective_mirror("local.git", cfg)
+        assert pushed.ok && pushed.actions_disabled && pushed.pushed_refs == ["refs/heads/main"]
+        let blocked = MirrorConfig { remote_url: "https://github.com/owner/locked.git", ..cfg }
+        let denied = push_selective_mirror("local.git", blocked)
+        assert !denied.ok && !denied.actions_disabled && denied.message.contains("409")
+        assert !import_from_github("local.git", "https://example.test/org/repo", "fake-token").ok
+    }
+}
+
+priv fn fixture_git(args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let out = std.sys.Process.run(std.sys.Command { args: args.clone(), ..std.sys.command("git") })?
+    out.stdout.trim()
+}
+
+priv fn commit_fixture(work: str, message: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = fixture_git(["-C", work.clone(), "-c", "user.email=ci@example.test", "-c", "user.name=Ichor",
+        "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", message.clone()])?
+}
+
+priv fn seed_bare(root: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let work = "$root/work"
+    let repo = "$root/source.git"
+    let _ = fixture_git(["init", "-q", "-b", "main", work.clone()])?
+    std.sys.Fs.make_dir_all("$work/.ichor/workflows")?
+    std.sys.Fs.make_dir_all("$work/.github/workflows")?
+    std.sys.write_text("$work/.ichor/workflows/build.yml", native_yaml())?
+    std.sys.write_text("$work/.github/workflows/check.yaml", github_yaml())?
+    std.sys.write_text("$work/.github/workflows/ignore.txt", github_yaml())?
+    let _ = fixture_git(["-C", work.clone(), "add", "."])?
+    commit_fixture(work, "seed")?
+    let _ = fixture_git(["clone", "-q", "--bare", work, repo.clone()])?
+    for name in ["heads/release/v1", "heads/t3/erp-123", "heads/agent/w1", "tags/v1", "pull/1/head"] {
+        let _ = fixture_git(["-C", repo.clone(), "update-ref", "refs/$name", "HEAD"])?
+    }
+    repo
+}
+
+test "discover workflows at a commit from a bare repository in native first order" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ichor-discovery")?
+        defer tmp.close_quiet()
+        let repo = seed_bare(tmp.path())?
+        let sha = fixture_git(["-C", repo.clone(), "rev-parse", "HEAD"])?
+        let work = tmp.join("work")?
+        let _ = fixture_git(["-C", work.clone(), "rm", "-q", ".ichor/workflows/build.yml"])?
+        commit_fixture(work, "remove build")?
+        let _ = fixture_git(["-C", work, "push", repo.clone(), "main"])?
+        let newer = fixture_git(["-C", repo.clone(), "rev-parse", "HEAD"])?
+        assert discover_workflows_at_sha(repo, newer).len() == 1
+        let found = discover_workflows_at_sha(repo, sha)
+        assert found.len() == 2
+        assert found[0].source_kind == "ichor" && found[0].name == "Build #1"
+        assert found[1].source_kind == "github" && found[1].name == "CI"
+        assert discover_workflows_at_sha(repo, "--help").is_empty()
+        assert !std.sys.Fs.exists("$repo/.ichor")?
+    }
+}
+
+priv fn list_refs(repo: str) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    fixture_git(["-C", repo.clone(), "for-each-ref", "--format=%(refname)"])?.lines()
+}
+
+test "local import drops pull refs and selective push preserves external branches" {
+    provide { std.sys.Host, FakeActions } {
+        let tmp = std.r#test.TempDir.with_prefix("ichor-import")?
+        defer tmp.close_quiet()
+        let source = seed_bare(tmp.path())?
+        let local = tmp.join("local.git")?
+        let dest = tmp.join("external.git")?
+        assert list_refs(source)?.contains("refs/pull/1/head")
+        let imported = import_from_github(local, source, "fake-token")
+        assert imported.ok
+        assert list_refs(local)? == ["refs/heads/agent/w1", "refs/heads/main", "refs/heads/release/v1", "refs/heads/t3/erp-123", "refs/tags/v1"]
+        let config = std.sys.Fs.read_text("$local/config")?
+        assert !config.contains("fake-token") && !config.contains("Authorization") && !config.contains("extraHeader")
+        let _ = fixture_git(["init", "--bare", "-q", dest.clone()])?
+        let _ = fixture_git(["-C", local.clone(), "push", dest.clone(), "refs/heads/main:refs/heads/external-pr"])?
+        let none = MirrorConfig { remote_url: dest.clone(), branch_filter: [], mirror_tags: false }
+        let empty = push_selective_mirror(local, none)
+        assert empty.ok && empty.pushed_refs.is_empty()
+        assert list_refs(dest)? == ["refs/heads/external-pr"]
+        let cfg = MirrorConfig { remote_url: dest.clone(), token: "fake-token" }
+        let pushed = push_selective_mirror(local, cfg)
+        assert pushed.ok && pushed.pushed_refs.len() == 3 && !pushed.actions_disabled
+        assert pushed.skipped_refs == ["agent/w1", "t3/erp-123"]
+        assert list_refs(dest)? == ["refs/heads/external-pr", "refs/heads/main", "refs/heads/release/v1", "refs/tags/v1"]
+        let work = tmp.join("work")?
+        commit_fixture(work, "external")?
+        let _ = fixture_git(["-C", work, "push", dest.clone(), "main"])?
+        assert !push_selective_mirror(local, cfg).ok
+        let force = MirrorConfig { force_push: true, ..cfg }
+        assert push_selective_mirror(local, force).ok
+        assert fixture_git(["-C", dest, "rev-parse", "main"])? == fixture_git(["-C", local, "rev-parse", "main"])?
+    }
+}
+
+test "local mirror cache refresh and bundle capture new refs for a real clone" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("ichor-bundle")?
+        defer tmp.close_quiet()
+        let source = seed_bare(tmp.path())?
+        let cache = tmp.join("mirror cache.git")?
+        let bundle = tmp.join("runner.bundle")?
+        let (created, _) = refresh_local_mirror_cache(cache, source)
+        assert created
+        assert fixture_git(["-C", cache.clone(), "config", "--local", "gc.auto"])? == "0"
+        let _ = fixture_git(["-C", source.clone(), "update-ref", "refs/heads/new", "HEAD"])?
+        let (refreshed, _) = refresh_local_mirror_cache(cache, source)
+        assert refreshed && list_refs(cache)?.contains("refs/heads/new")
+        let (ok, _) = generate_git_bundle(cache, bundle)
+        assert ok
+        let _ = fixture_git(["-C", cache.clone(), "bundle", "verify", bundle.clone()])?
+        let clone = tmp.join("runner.git")?
+        let _ = fixture_git(["clone", "--bare", bundle, clone.clone()])?
+        assert list_refs(clone)? == list_refs(cache)?
+    }
+}
+
+test "bidirectional pull preserves two local commits, advances remote work and cleans tracking refs" {
+    provide { std.sys.Host, FakeActions } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close_quiet()
+        let remote = seed_bare(tmp.path())?
+        let local = tmp.join("local.git")?
+        let work = tmp.join("work")?
+        assert pull_fast_forward(local, remote, "").ok
+        assert !list_refs(local)?.contains("refs/pull/1/head")
+        for msg in ["one", "two"] { commit_fixture(work, msg)? }
+        let ahead = fixture_git(["-C", work.clone(), "rev-parse", "HEAD"])?
+        let _ = fixture_git(["-C", work.clone(), "push", local.clone(), "main"])?
+        let _ = fixture_git(["-C", work.clone(), "push", remote.clone(), "main:release/v1"])?
+        assert pull_fast_forward(local, remote, "").ok
+        assert fixture_git(["-C", local.clone(), "rev-parse", "main"])?.trim() == ahead
+        assert fixture_git(["-C", local.clone(), "rev-parse", "release/v1"])?.trim() == ahead
+        assert push_selective_mirror(local, MirrorConfig { remote_url: remote.clone() }).ok
+        assert fixture_git(["-C", remote.clone(), "rev-parse", "main"])?.trim() == ahead
+        let _ = fixture_git(["-C", remote.clone(), "update-ref", "refs/tags/v1", ahead.clone()])?
+        let result = pull_fast_forward(local, remote, "")
+        assert !result.ok && result.skipped_refs.contains("diverged: tags/v1")
+        assert fixture_git(["-C", local.clone(), "rev-parse", "v1"])?.trim() != ahead
+        for name in list_refs(local)? { assert !name.starts_with("refs/ichor/mirror-remote/") }
+    }
+}

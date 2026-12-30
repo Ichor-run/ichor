@@ -1,0 +1,195 @@
+namespace images
+
+/// Renders a Packer HCL2 template or Dockerfile for building golden runner images per target.
+pub fn render_packer_template(target: core.ImageTarget, tag: str, cloud_region: str) -> str {
+    match target {
+        .AzureGallery => """
+packer {
+  required_plugins {
+    azure = { version = ">= 2.1.0", source = "github.com/hashicorp/azure" }
+  }
+}
+
+source "azure-arm" "ichor_ubuntu" {
+  use_azure_cli_auth               = false
+  location                         = "$cloud_region"
+  vm_size                          = "Standard_D4alds_v6"
+  os_type                          = "Linux"
+  image_publisher                  = "Canonical"
+  image_offer                      = "ubuntu-24_04-lts"
+  image_sku                        = "server"
+  shared_image_gallery_destination {
+    resource_group  = "ichor-rg"
+    gallery_name    = "ichor"
+    image_name      = "ubuntu24-runner"
+    image_version   = "$tag"
+    replication_regions = ["$cloud_region"]
+  }
+}
+
+build {
+  sources = ["source.azure-arm.ichor_ubuntu"]
+  provisioner "shell" {
+    inline = [
+      "sudo useradd -m -s /bin/bash ichor || true",
+      "sudo apt-get update && sudo apt-get install -y docker.io git curl jq zstd build-essential",
+      "sudo usermod -aG docker ichor || true",
+      "sudo mkdir -p /opt/actions-runner && cd /opt/actions-runner",
+      "curl -fsSL https://github.com/actions/runner/releases/download/v2.323.0/actions-runner-linux-x64-2.323.0.tar.gz | sudo tar xz",
+      "sudo chown -R ichor:ichor /opt/actions-runner"
+    ]
+  }
+}
+"""
+        .AwsAmi => """
+packer {
+  required_plugins {
+    amazon = { version = ">= 1.3.0", source = "github.com/hashicorp/amazon" }
+  }
+}
+
+source "amazon-ebs" "ichor_ubuntu" {
+  region        = "$cloud_region"
+  instance_type = "c7i.xlarge"
+  ami_name      = "ichor-ubuntu24-$tag"
+  ssh_username  = "ubuntu"
+  source_ami_filter {
+    filters = {
+      name                = "ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-*"
+      root-device-type    = "ebs"
+      virtualization-type = "hvm"
+    }
+    most_recent = true
+    owners      = ["099720109477"]
+  }
+}
+
+build {
+  sources = ["source.amazon-ebs.ichor_ubuntu"]
+  provisioner "shell" {
+    inline = [
+      "sudo useradd -m -s /bin/bash ichor || true",
+      "sudo apt-get update && sudo apt-get install -y docker.io git curl jq zstd build-essential",
+      "sudo usermod -aG docker ichor || true",
+      "sudo mkdir -p /opt/actions-runner && cd /opt/actions-runner",
+      "curl -fsSL https://github.com/actions/runner/releases/download/v2.323.0/actions-runner-linux-x64-2.323.0.tar.gz | sudo tar xz",
+      "sudo chown -R ichor:ichor /opt/actions-runner"
+    ]
+  }
+}
+"""
+        .LocalDocker => """
+FROM ubuntu:24.04
+RUN useradd -m -s /bin/bash ichor \\
+    && apt-get update && apt-get install -y --no-install-recommends \\
+    ca-certificates curl git jq zstd build-essential docker.io \\
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /opt/actions-runner
+RUN curl -fsSL https://github.com/actions/runner/releases/download/v2.323.0/actions-runner-linux-x64-2.323.0.tar.gz | tar xz \\
+    && chown -R ichor:ichor /opt/actions-runner
+USER ichor
+LABEL ichor.tag="$tag"
+ENTRYPOINT ["/opt/actions-runner/run.sh"]
+"""
+        .MacTart => """
+#!/usr/bin/env bash
+set -euo pipefail
+tart clone ghcr.io/cirruslabs/macos-sequoia-xcode:latest "ichor-macos-$tag"
+tart exec "ichor-macos-$tag" bash -c "mkdir -p ~/actions-runner && curl -fsSL https://github.com/actions/runner/releases/download/v2.323.0/actions-runner-osx-arm64-2.323.0.tar.gz | tar xz -C ~/actions-runner"
+"""
+    }
+}
+
+/// Records a queued image build and writes its rendered template into `work_dir` so it can be executed.
+pub fn queue_image_build(
+    mut store: core.Store,
+    target: core.ImageTarget,
+    tag: str,
+    cloud_region: str,
+    work_dir: str,
+    now_s: i64,
+) -> core.ImageBuild needs { std.sys.Fs } fails { core.StoreError } {
+    let id = "img-${target.as_str()}-$now_s"
+    let name = match target {
+        .AzureGallery => "ichor-ubuntu-24.04"
+        .AwsAmi => "ichor-ubuntu-24.04-ami"
+        .LocalDocker => "ichor-runner"
+        .MacTart => "ichor-macos-sequoia-xcode"
+    }
+    let ext = match target {
+        .AzureGallery | .AwsAmi => "pkr.hcl"
+        .LocalDocker => "Dockerfile"
+        .MacTart => "sh"
+    }
+    let tpl_path = std.path.join(work_dir, "$id.$ext")
+    let tpl = render_packer_template(target, tag, cloud_region)
+    let _ = try std.sys.Fs.make_dir_all(work_dir)
+    let _ = try std.sys.Fs.write(tpl_path, std.bytes.of_str(tpl))
+
+    let build = core.ImageBuild {
+        id,
+        target,
+        name,
+        tag: tag.clone(),
+        status: "queued",
+        artifact_ref: tpl_path,
+        active: false,
+        started_at_s: now_s,
+        finished_at_s: 0,
+        log_tail: "Template written. Run via background image worker (packer/docker) or execute template on target host.",
+    }
+    store.upsert_image(build)?
+    build
+}
+
+/// Executes a queued image build using local `packer` or `docker` CLI if installed, updating status and log tail.
+pub fn run_queued_image_build(
+    mut store: core.Store,
+    img: core.ImageBuild,
+    work_dir: str,
+    now_s: i64,
+) needs { std.sys.Fs, std.sys.Process } fails { core.StoreError } {
+    let (prog, args): (str, Vec<str>) = match img.target {
+        .LocalDocker => ("docker", ["build", "-f", img.artifact_ref.clone(), "-t", "${img.name}:${img.tag}", work_dir.clone()])
+        .AzureGallery | .AwsAmi => ("packer", ["build", img.artifact_ref.clone()])
+        .MacTart => ("bash", [img.artifact_ref.clone()])
+    }
+    let cmd = std.sys.Command {
+        program: prog.clone(),
+        args,
+        cwd: work_dir.clone(),
+        stdout: .Capture,
+        stderr: .MergeStdout,
+        timeout_ns: 1_800_000_000_000,
+    }
+    let res = try std.sys.Process.run_status(cmd)
+    let (next_status, next_active, tail) = match res {
+        .Ok(out) => {
+            let ok_code = match out.status {
+                .Code(0) => true
+                _ => false
+            }
+            let snippet = truncate_tail(out.stdout, 500)
+            if ok_code {
+                ("ready", true, snippet)
+            } else {
+                ("failed", false, snippet)
+            }
+        }
+        .Err(_) => ("failed", false, "Builder CLI '$prog' not installed on control-plane host; run template '${img.artifact_ref}' on a host with $prog.")
+    }
+    store.upsert_image(core.ImageBuild {
+        status: next_status,
+        active: next_active,
+        finished_at_s: now_s,
+        log_tail: tail,
+        ..img.clone()
+    })?
+}
+
+priv fn truncate_tail(s: str, max_len: u64) -> str {
+    if s.len() <= max_len { return s.clone() }
+    let start = s.floor_char_boundary(s.len() - max_len)
+    let tail: view str = s[start..s.len()]
+    tail.to_owned()
+}

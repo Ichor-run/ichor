@@ -1,0 +1,457 @@
+namespace ci_reviewer
+
+priv const MAX_RESPONSE_TOKENS: i64 = 1024
+priv const INPUT_MICROS_PER_TOKEN: i64 = 3
+priv const OUTPUT_MICROS_PER_TOKEN: i64 = 15
+priv const MAX_RAW_ERROR_BYTES: u64 = 512
+
+@derive(std.Json)
+priv struct ChatMessage {
+    role: str
+    content: str
+}
+
+@derive(std.Json)
+priv struct OpenAiRequest {
+    model: str
+    messages: Vec<ChatMessage>
+    max_tokens: i64
+    temperature: i64
+}
+
+@derive(std.Json)
+priv struct AnthropicRequest {
+    model: str
+    system: str
+    max_tokens: i64
+    messages: Vec<ChatMessage>
+}
+
+pub fn check_review_budget(cfg: ReviewerConfig, spent_today_micros: i64) -> (bool, str) {
+    if !cfg.enabled {
+        return (false, "ai ci reviewer is disabled")
+    }
+    if cfg.provider != "openai_compat" && cfg.provider != "anthropic" {
+        return (false, "unsupported reviewer provider")
+    }
+    if cfg.endpoint_url.trim().is_empty() {
+        return (false, "missing reviewer endpoint_url")
+    }
+    if cfg.model.trim().is_empty() {
+        return (false, "missing reviewer model")
+    }
+    if cfg.api_key.trim().is_empty() {
+        return (false, "missing reviewer api_key")
+    }
+    if cfg.daily_cap_usd_micros <= 0 {
+        return (false, "daily review budget cap must be positive")
+    }
+    if cfg.per_review_cap_usd_micros <= 0 {
+        return (false, "per-review budget cap must be positive")
+    }
+    if spent_today_micros >= cfg.daily_cap_usd_micros {
+        return (false, "daily review budget cap reached")
+    }
+    (true, "ok")
+}
+
+pub fn parse_proposal_json(content: str, estimated_cost_micros: i64) -> ReviewProposal {
+    let trimmed = content.trim()
+    let json_text = extract_json_object(trimmed)
+    if json_text.is_empty() {
+        return fail_proposal("no JSON object found in reviewer response", false, estimated_cost_micros)
+    }
+
+    let bytes = std.bytes.of_str(json_text)
+    let root = std.json.Cursor.new(bytes.view_of())
+
+    let diagnosis_opt = root.opt_str("diagnosis_md") catch {
+        std.json.Bad { .. } => return fail_proposal("malformed JSON in reviewer response", false, estimated_cost_micros)
+    }
+    let .Some(diagnosis_md) = diagnosis_opt else {
+        return fail_proposal("missing diagnosis_md in reviewer proposal", false, estimated_cost_micros)
+    }
+    if diagnosis_md.trim().is_empty() {
+        return fail_proposal("empty diagnosis_md in reviewer proposal", false, estimated_cost_micros)
+    }
+
+    let cause_opt = root.opt_str("root_cause_kind") catch {
+        std.json.Bad { .. } => return fail_proposal("invalid root_cause_kind field", false, estimated_cost_micros)
+    }
+    let .Some(root_cause_kind) = cause_opt else {
+        return fail_proposal("missing root_cause_kind in reviewer proposal", false, estimated_cost_micros)
+    }
+    if !is_valid_root_cause(root_cause_kind) {
+        return fail_proposal("unknown root_cause_kind: $root_cause_kind", false, estimated_cost_micros)
+    }
+
+    let action_opt = root.opt_str("proposed_action") catch {
+        std.json.Bad { .. } => return fail_proposal("invalid proposed_action field", false, estimated_cost_micros)
+    }
+    let .Some(proposed_action) = action_opt else {
+        return fail_proposal("missing proposed_action in reviewer proposal", false, estimated_cost_micros)
+    }
+    if !is_valid_proposed_action(proposed_action) {
+        return fail_proposal("unknown proposed_action: $proposed_action", false, estimated_cost_micros)
+    }
+
+    let patch_diff = root.str_or("patch_diff", "") catch {
+        std.json.Bad { .. } => return fail_proposal("invalid patch_diff field", false, estimated_cost_micros)
+    }
+    let conf_raw = root.i64_or("confidence_pct", 50) catch {
+        std.json.Bad { .. } => return fail_proposal("invalid confidence_pct field", false, estimated_cost_micros)
+    }
+    let confidence_pct = clamp_i64(conf_raw, 0, 100)
+
+    ReviewProposal {
+        ok: true,
+        blocked_by_budget: false,
+        diagnosis_md,
+        root_cause_kind,
+        proposed_action,
+        patch_diff,
+        confidence_pct,
+        estimated_cost_micros,
+        raw_error: "",
+    }
+}
+
+pub fn invoke_ci_reviewer(
+    cfg: ReviewerConfig,
+    req: ReviewRequest,
+    spent_today_micros: i64,
+) -> ReviewProposal needs { netffi.Transport } {
+    let raw_key = cfg.api_key.clone()
+    let clean_key = cfg.api_key.trim()
+    let (allowed, reason) = check_review_budget(cfg, spent_today_micros)
+    if !allowed {
+        let is_budget = reason.contains("budget")
+        return fail_proposal(reason, is_budget, 0)
+    }
+    if clean_key.is_empty() {
+        return fail_proposal("missing reviewer api_key", false, 0)
+    }
+    if !is_valid_trigger(req.trigger_kind) {
+        return fail_proposal("invalid trigger kind", false, 0)
+    }
+
+    let (in_rate, out_rate) = effective_rates(cfg)
+    let sys_prompt = anti_overtesting_system_prompt()
+    let user_prompt = build_review_user_prompt(req)
+    let prompt_bytes = sys_prompt.len() + user_prompt.len()
+    let preflight_cost = estimate_preflight_cost(prompt_bytes, in_rate, out_rate)
+    if preflight_cost > cfg.per_review_cap_usd_micros {
+        return fail_proposal(
+            "estimated review cost exceeds per-review budget cap",
+            true,
+            preflight_cost,
+        )
+    }
+    let safe_spent = if spent_today_micros > 0 { spent_today_micros } else { 0 }
+    let remaining_daily = cfg.daily_cap_usd_micros - safe_spent
+    if preflight_cost > remaining_daily {
+        return fail_proposal(
+            "estimated review cost exceeds remaining daily budget cap",
+            true,
+            preflight_cost,
+        )
+    }
+
+    let (url, headers_nl, payload) = if cfg.provider == "anthropic" {
+        let target_url = resolve_endpoint_url(cfg.endpoint_url, "/v1/messages", "/messages")
+        let hdrs = "x-api-key: ${clean_key}\nanthropic-version: 2023-06-01\nContent-Type: application/json"
+        let msgs: Vec<ChatMessage> = [ChatMessage { role: "user", content: user_prompt }]
+        let body = std.json.encode(AnthropicRequest {
+            model: cfg.model.clone(),
+            system: sys_prompt,
+            max_tokens: MAX_RESPONSE_TOKENS,
+            messages: msgs,
+        })
+        (target_url, hdrs, body)
+    } else {
+        let target_url = resolve_endpoint_url(cfg.endpoint_url, "/v1/chat/completions", "/chat/completions")
+        let hdrs = "Authorization: Bearer ${clean_key}\nContent-Type: application/json"
+        let msgs: Vec<ChatMessage> = [
+            ChatMessage { role: "system", content: sys_prompt },
+            ChatMessage { role: "user", content: user_prompt },
+        ]
+        let body = std.json.encode(OpenAiRequest {
+            model: cfg.model.clone(),
+            messages: msgs,
+            max_tokens: MAX_RESPONSE_TOKENS,
+            temperature: 0,
+        })
+        (target_url, hdrs, body)
+    }
+
+    let reply = netffi.Transport.request("POST", url, headers_nl, payload, cfg.timeout_ms) catch {
+        err => {
+            let msg = match err {
+                netffi.Error.Transport { detail, .. } => "transport error: $detail",
+                netffi.Error.Crypto { detail, .. } => "crypto error: $detail",
+                netffi.Error.Utf8 { detail } => "utf8 error: $detail",
+            }
+            return fail_proposal(sanitize_error(msg, clean_key, raw_key), false, 0)
+        }
+    }
+
+    if reply.status < 200 || reply.status >= 300 {
+        let snippet = sanitize_error("http ${reply.status}: ${reply.body}", clean_key, raw_key)
+        return fail_proposal(snippet, false, 0)
+    }
+
+    let (content_opt, est_cost) = if cfg.provider == "anthropic" {
+        parse_anthropic_reply(reply.body, prompt_bytes, in_rate, out_rate)
+    } else {
+        parse_openai_reply(reply.body, prompt_bytes, in_rate, out_rate)
+    }
+    let .Some(content) = content_opt else {
+        return fail_proposal(
+            sanitize_error("provider response missing text content", clean_key, raw_key),
+            false,
+            est_cost,
+        )
+    }
+    if content.is_empty() {
+        return fail_proposal(
+            sanitize_error("provider response missing text content", clean_key, raw_key),
+            false,
+            est_cost,
+        )
+    }
+
+    let proposal = parse_proposal_json(content, est_cost)
+    ReviewProposal {
+        ok: proposal.ok,
+        blocked_by_budget: proposal.blocked_by_budget,
+        diagnosis_md: redact_secret(proposal.diagnosis_md, clean_key, raw_key),
+        root_cause_kind: proposal.root_cause_kind,
+        proposed_action: proposal.proposed_action,
+        patch_diff: redact_secret(proposal.patch_diff, clean_key, raw_key),
+        confidence_pct: proposal.confidence_pct,
+        estimated_cost_micros: proposal.estimated_cost_micros,
+        raw_error: sanitize_error(proposal.raw_error, clean_key, raw_key),
+    }
+}
+
+priv fn parse_openai_reply(body: str, prompt_bytes: u64, in_rate: i64, out_rate: i64) -> (Option<str>, i64) {
+    let bytes = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(bytes.view_of())
+
+    let content: Option<str> = try {
+        let choices = root.field("choices")?
+        let first = choices.index(0)?
+        let message = first.field("message")?
+        .Some(message.str_or("content", "")?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+
+    let cost = match parse_usage_cost(root, "prompt_tokens", "completion_tokens", in_rate, out_rate) {
+        .Some(c) => c,
+        .None => estimate_bytes_cost(prompt_bytes, body.len(), in_rate, out_rate),
+    }
+    (content, cost)
+}
+
+priv fn parse_anthropic_reply(body: str, prompt_bytes: u64, in_rate: i64, out_rate: i64) -> (Option<str>, i64) {
+    let bytes = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(bytes.view_of())
+
+    let content = try {
+        let blocks = root.field("content")?
+        find_anthropic_text_block(blocks)?
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+
+    let cost = match parse_usage_cost(root, "input_tokens", "output_tokens", in_rate, out_rate) {
+        .Some(c) => c,
+        .None => estimate_bytes_cost(prompt_bytes, body.len(), in_rate, out_rate),
+    }
+    (content, cost)
+}
+
+priv fn find_anthropic_text_block(blocks: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    let cur = blocks
+    let fallback: Option<str> = .None
+    loop {
+        let next_opt = cur.next_elem()?
+        let .Some(elem) = next_opt else { return fallback }
+        let block_type = elem.str_or("type", "")?
+        let text = elem.str_or("text", "")?
+        if block_type == "text" && !text.is_empty() {
+            return .Some(text)
+        }
+        if fallback.is_none() && !text.is_empty() {
+            fallback = .Some(text)
+        }
+    }
+}
+
+priv fn effective_rates(cfg: ReviewerConfig) -> (i64, i64) {
+    let in_rate = if cfg.input_micros_per_token > 0 { cfg.input_micros_per_token } else { INPUT_MICROS_PER_TOKEN }
+    let out_rate = if cfg.output_micros_per_token > 0 { cfg.output_micros_per_token } else { OUTPUT_MICROS_PER_TOKEN }
+    (in_rate, out_rate)
+}
+
+priv fn parse_usage_cost(root: std.json.Cursor, in_key: str, out_key: str, in_rate: i64, out_rate: i64) -> Option<i64> {
+    let res = try {
+        let usage_opt = root.opt_field("usage")?
+        let .Some(usage) = usage_opt else { return .None }
+        let in_opt = usage.opt_i64(in_key)?
+        let out_opt = usage.opt_i64(out_key)?
+        if in_opt.is_none() && out_opt.is_none() {
+            return .None
+        }
+        let in_toks = in_opt ?? 0
+        let out_toks = out_opt ?? 0
+        let safe_in = if in_toks > 0 { in_toks } else { 0 }
+        let safe_out = if out_toks > 0 { out_toks } else { 0 }
+        .Some(safe_in * in_rate + safe_out * out_rate)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    res
+}
+
+priv fn estimate_preflight_cost(prompt_bytes: u64, in_rate: i64, out_rate: i64) -> i64 {
+    let in_toks = prompt_bytes.to_i64()
+    in_toks * in_rate + MAX_RESPONSE_TOKENS * out_rate
+}
+
+priv fn estimate_bytes_cost(prompt_bytes: u64, response_bytes: u64, in_rate: i64, out_rate: i64) -> i64 {
+    let in_toks = ((prompt_bytes + 3) / 4).to_i64()
+    let out_toks = ((response_bytes + 3) / 4).to_i64()
+    in_toks * in_rate + out_toks * out_rate
+}
+
+priv fn resolve_endpoint_url(base: str, full_suffix: str, v1_suffix: str) -> str {
+    let trimmed = trim_trailing_slash(base.trim())
+    if trimmed.ends_with(v1_suffix) {
+        return trimmed
+    }
+    if trimmed.ends_with("/v1") {
+        let out = trimmed.clone()
+        out.push(v1_suffix)
+        return out
+    }
+    let out = trimmed.clone()
+    out.push(full_suffix)
+    out
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let end = s.len()
+    loop {
+        if end == 0 { break }
+        if s.byte(end - 1) == '/' {
+            end -= 1
+            continue
+        }
+        break
+    }
+    let v: view str = s[0..end]
+    v.to_owned()
+}
+
+priv fn extract_json_object(trimmed: str) -> str {
+    let candidate = unwrap_code_fence(trimmed)
+    let start_opt = (try candidate.find("{")).ok()
+    let .Some(start) = start_opt else { return "" }
+    let end_opt = last_byte_index(candidate, '}')
+    let .Some(end) = end_opt else { return "" }
+    if end < start { return "" }
+    let v: view str = candidate[start..end + 1]
+    v.to_owned()
+}
+
+priv fn unwrap_code_fence(s: str) -> str {
+    if s.len() < 6 || !s.starts_with("```") || !s.ends_with("```") {
+        return s.clone()
+    }
+    let after_open = 3
+    let closing_start = s.len() - 3
+    let nl_opt = (try s.find_from("\n", after_open)).ok()
+    let content_start = match nl_opt {
+        .Some(nl) => {
+            if nl < closing_start { nl + 1 } else { after_open }
+        }
+        .None => after_open,
+    }
+    if content_start > closing_start {
+        return ""
+    }
+    let v: view str = s[content_start..closing_start]
+    v.trim()
+}
+
+priv fn last_byte_index(s: str, target: u8) -> Option<u64> {
+    let n = s.len()
+    loop (i: u64 = n) {
+        if i == 0 { return .None }
+        let idx = i - 1
+        if s.byte(idx) == target {
+            return .Some(idx)
+        }
+        continue(idx)
+    }
+}
+
+priv fn is_valid_root_cause(s: str) -> bool {
+    for kind in allowed_root_cause_kinds() {
+        if s == kind { return true }
+    }
+    false
+}
+
+priv fn is_valid_proposed_action(s: str) -> bool {
+    for action in allowed_proposed_actions() {
+        if s == action { return true }
+    }
+    false
+}
+
+priv fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    v
+}
+
+priv fn redact_secret(text: str, clean_secret: str, raw_secret: str) -> str {
+    if text.is_empty() || clean_secret.is_empty() {
+        return text.clone()
+    }
+    let step = if !raw_secret.is_empty() && raw_secret != clean_secret {
+        text.replace(raw_secret, "[REDACTED]")
+    } else {
+        text.clone()
+    }
+    step.replace(clean_secret, "[REDACTED]")
+}
+
+priv fn sanitize_error(text: str, clean_secret: str, raw_secret: str) -> str {
+    let redacted = redact_secret(text, clean_secret, raw_secret)
+    if redacted.len() <= MAX_RAW_ERROR_BYTES {
+        return redacted
+    }
+    let end = redacted.floor_char_boundary(MAX_RAW_ERROR_BYTES)
+    let v: view str = redacted[0..end]
+    let out = v.to_owned()
+    out.push("...[truncated]")
+    out
+}
+
+priv fn fail_proposal(raw_error: str, blocked_by_budget: bool, estimated_cost_micros: i64) -> ReviewProposal {
+    ReviewProposal {
+        ok: false,
+        blocked_by_budget,
+        diagnosis_md: "",
+        root_cause_kind: "",
+        proposed_action: "",
+        patch_diff: "",
+        confidence_pct: 0,
+        estimated_cost_micros,
+        raw_error: raw_error.clone(),
+    }
+}

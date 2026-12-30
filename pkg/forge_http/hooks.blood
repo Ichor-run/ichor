@@ -1,0 +1,586 @@
+namespace forge_http
+
+@derive(std.Json)
+pub struct RefUpdate {
+    pub old_sha: str
+    pub new_sha: str
+    pub ref_name: str
+}
+
+pub struct PushOptions {
+    pub cr_create: bool = false
+    pub cr_title: str = ""
+    pub cr_description: str = ""
+    pub cr_base: str = ""
+    pub ci_mode: str = ""
+    pub ci_override: bool = false
+    pub force_push: bool = false
+}
+
+pub struct PreReceiveDecision {
+    pub allow: bool
+    pub message: str
+    pub conflicts: Vec<str>
+}
+
+pub struct PostReceiveEvent {
+    pub repo_id: str
+    pub actor_label: str
+    pub token_id: i64
+    pub updates: Vec<RefUpdate>
+    pub opts: PushOptions
+}
+
+@derive(std.Json)
+priv struct HookPayload {
+    repo_id: str
+    actor_label: str
+    token_id: i64
+    updates: Vec<RefUpdate>
+    push_options: Vec<str> = []
+    is_admin: bool = false
+    branch_prefix: str = ""
+    quarantine: str = ""
+    proc_receive: bool = false
+}
+
+pub fn parse_push_options(raw_opts: [str]) -> PushOptions {
+    let opts = PushOptions {}
+    for raw in raw_opts {
+        if raw == "cr.create" {
+            opts.cr_create = true
+            continue
+        }
+        let equal = raw.find("=") ?? continue
+        let key = raw[0..equal]
+        let value = raw[equal + 1..raw.len()]
+        if key == "cr.title" { opts.cr_title = value.clone() }
+        if key == "cr.base" { opts.cr_base = value.clone() }
+        if key == "cr.description" {
+            opts.cr_description = if value.starts_with("{base64}") { decode_base64(value[8..value.len()]) } else { value.clone() }
+        }
+        if key == "ci.mode" && (value == "fast" || value == "full" || value == "skip") { opts.ci_mode = value.clone() }
+        if key == "ci.override" { opts.ci_override = value == "true" }
+        if key == "force-push" { opts.force_push = value == "true" }
+    }
+    opts
+}
+
+pub fn parse_hook_payload(json_str: str) -> Option<PostReceiveEvent> {
+    let payload = std.json.decode<HookPayload>(json_str) ?? return .None
+    if payload.repo_id.is_empty() || payload.updates.is_empty() { return .None }
+    .Some(PostReceiveEvent {
+        repo_id: payload.repo_id, actor_label: payload.actor_label, token_id: payload.token_id,
+        updates: payload.updates, opts: parse_push_options(payload.push_options),
+    })
+}
+
+priv fn hook_script() -> str {
+    r#"#!/bin/sh
+set -eu
+base=${ICHOR_INTERNAL_URL%/}
+case "$base" in
+    http://127.0.0.1:*|http://localhost:*|http://\[::1\]:*)
+        case "${base##*:}" in ""|*[!0-9]*) exit 1 ;; esac ;;
+    http://127.0.0.1|http://localhost|http://\[::1\]) ;;
+    *) echo "Ichor hook requires a loopback URL" >&2; exit 1 ;;
+esac
+: "${ICHOR_HOOK_SECRET:?missing Ichor hook secret}"
+export LC_ALL=C
+stage=${0##*/}
+send_updates() {
+awk '
+function quote(s,    i,c,out) {
+    out="\""
+    for (i=1; i<=length(s); i++) {
+        c=substr(s,i,1)
+        if (c=="\"" || c=="\\") out=out "\\" c
+        else if (c in escapes) out=out escapes[c]
+        else out=out c
+    }
+    return out "\""
+}
+BEGIN {
+    for (i=1; i<32; i++) escapes[sprintf("%c",i)]=sprintf("\\u%04x",i)
+    q=ENVIRON["GIT_QUARANTINE_PATH"]
+    sub(/^.*\//,"",q)
+    printf "{\"repo_id\":%s,\"repo_slug\":%s,",quote(ENVIRON["ICHOR_REPO_ID"]),quote(ENVIRON["ICHOR_REPO_SLUG"])
+    printf "\"actor_label\":%s,\"token_id\":%s,",quote(ENVIRON["ICHOR_ACTOR_LABEL"]),ENVIRON["ICHOR_TOKEN_ID"]
+    printf "\"is_admin\":%s,\"branch_prefix\":%s,",ENVIRON["ICHOR_IS_ADMIN"],quote(ENVIRON["ICHOR_BRANCH_PREFIX"])
+    printf "\"max_blob_bytes\":%s,\"quarantine\":%s,",ENVIRON["ICHOR_MAX_BLOB_BYTES"],quote(q)
+    if (ENVIRON["ICHOR_PROC_RECEIVE"]=="1") printf "\"proc_receive\":true,"
+    printf "\"push_options\":["
+    for (i=0; i<ENVIRON["GIT_PUSH_OPTION_COUNT"]+0; i++)
+        printf "%s%s",(i?",":""),quote(ENVIRON["GIT_PUSH_OPTION_" i])
+    printf "],\"updates\":["
+}
+{
+    printf "%s{\"old_sha\":%s,\"new_sha\":%s,\"ref_name\":%s}",(NR>1?",":""),quote($1),quote($2),quote($3)
+}
+END { print "]}" }
+' | curl -q -sS --noproxy '*' --fail-with-body --connect-timeout 5 --max-time 120 \
+    -H 'Content-Type: application/json' -H "X-Ichor-Hook-Secret: $ICHOR_HOOK_SECRET" \
+    --data-binary @- "$base/internal/hooks/$stage" >&2
+}
+if [ "$stage" != proc-receive ]; then
+    send_updates
+    exit
+fi
+stage=pre-receive
+export ICHOR_PROC_RECEIVE=1
+read_packet() {
+    header=$(dd bs=1 count=4 2>/dev/null)
+    case "$header" in
+        0000) return 1 ;;
+        *[!0-9a-fA-F]*) exit 1 ;;
+    esac
+    [ "${#header}" -eq 4 ] || exit 1
+    size=$((0x$header - 4))
+    [ "$size" -ge 0 ] || exit 1
+    value=$(dd bs=1 count="$size" 2>/dev/null | tr '\000' ' ')
+    return 0
+}
+packet() { printf '%04x%s\n' "$((${#1}+5))" "$1"; }
+read_packet
+case "$value" in version=1*) features=$value ;; *) exit 1 ;; esac
+if read_packet; then exit 1; fi
+case "$features" in
+    *push-options*) printf '001bversion=1\000push-options\n0000' ;;
+    *) printf '000eversion=1\n0000' ;;
+esac
+commands=
+while read_packet; do
+    commands="$commands$value
+"
+done
+case "$features" in
+    *push-options*)
+        n=0
+        while read_packet; do
+            export "GIT_PUSH_OPTION_$n=$value"
+            n=$((n+1))
+        done
+        export GIT_PUSH_OPTION_COUNT=$n ;;
+esac
+decision=each
+case "$features" in
+    *atomic*)
+        if printf '%s' "$commands" | send_updates; then decision=yes; else decision=no; fi ;;
+esac
+printf '%s' "$commands" | while IFS=' ' read -r old new ref; do
+    if [ "$decision" = yes ] || { [ "$decision" = each ] && printf '%s %s %s\n' "$old" "$new" "$ref" | send_updates; }; then
+        packet "ok $ref"
+        packet 'option fall-through'
+    else
+        packet "ng $ref Ichor push gate rejected"
+    fi
+done
+printf '0000'
+"#
+}
+
+pub fn install_global_hooks(hooks_dir: str) -> bool needs { std.sys.Fs, netffi.RawNet } {
+    install_hooks(hooks_dir, ["pre-receive", "post-receive"])
+}
+
+priv fn install_hooks(hooks_dir: str, names: [str]) -> bool needs { std.sys.Fs, netffi.RawNet } {
+    try {
+        std.sys.Fs.make_dir_all(hooks_dir)?
+        let script = hook_script()
+        for name in names {
+            let temp = ".${name}-${netffi.random_hex(8)?}"
+            let file = "$hooks_dir/$temp"
+            std.sys.Fs.write_atomic(file, script)?
+            defer { let _ = try std.sys.Fs.remove(file) }
+            let mode = netffi.exec_pipe(["chmod", "755", temp.clone()], [], hooks_dir, b"")?
+            if mode.exit_code != 0 { return false }
+            std.sys.Fs.rename(file, "$hooks_dir/$name")?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } | netffi.Error.Transport { .. } | netffi.Error.Crypto { .. } | netffi.Error.Utf8 { .. } => false
+    }
+}
+
+priv fn reject(move message: str) -> PreReceiveDecision {
+    PreReceiveDecision { allow: false, message, conflicts: [] }
+}
+
+priv fn valid_sha(sha: str) -> bool {
+    (sha.len() == 40 || sha.len() == 64) && std.enc.is_lower_hex(sha)
+}
+
+priv fn deletion(sha: str) -> bool {
+    for i in 0..sha.len() { if sha.byte(i) != '0' { return false } }
+    true
+}
+
+priv fn lfs_pointer(disk: str, env: [str], sha: str) -> bool needs { netffi.RawNet } {
+    let blob = netffi.exec_pipe(["git", "cat-file", "blob", sha.clone()], env, disk, b"") ?? return false
+    if blob.exit_code != 0 { return false }
+    let text = std.text.from_utf8(blob.stdout) ?? return false
+    let lines = text.lines()
+    if !text.ends_with("\n") || lines.len() != 3 || lines[0] != "version https://git-lfs.github.com/spec/v1" { return false }
+    if !lines[1].starts_with("oid sha256:") || !forge.valid_oid(lines[1][11..lines[1].len()]) || !lines[2].starts_with("size ") { return false }
+    let size = std.num.parse_u64(lines[2][5..lines[2].len()]) ?? return false
+    lines[2] == "size $size"
+}
+
+priv fn blob_error(disk: str, env: [str], tips: str, limit: i64) -> str needs { netffi.RawNet } fails { netffi.Error, std.Malformed } {
+    let objects = netffi.exec_pipe(["git", "rev-list", "--objects", "--no-object-names", "--stdin", "--not", "--all"], env, disk, tips)?
+    if objects.exit_code != 0 { return "Cannot enumerate incoming objects" }
+    let batch = netffi.exec_pipe(["git", "cat-file", "--batch-check"], env, disk, objects.stdout)?
+    if batch.exit_code != 0 { return "Cannot inspect incoming objects" }
+    let rows = std.text.from_utf8(batch.stdout)?
+    for line in rows.lines() {
+        let fields = line.split(" ")
+        if fields.len() != 3 { return "Missing incoming object" }
+        if fields[1] != "blob" { continue }
+        let size = std.num.parse_i64(fields[2]) ?? return "Invalid blob size"
+        if size <= limit { continue }
+        if size < 1024 && lfs_pointer(disk, env, fields[0]) { continue }
+        return "Blob ${fields[0]} is $size bytes, limit $limit bytes. Use Git LFS."
+    }
+    ""
+}
+
+priv fn check_updates(mut store: forge.ForgeStore, repo: forge.Repo, token_id: i64, is_admin: bool, branch_prefix: str,
+    updates: [RefUpdate], max_blob_bytes: i64, quarantine: str, proc_receive: bool = false) -> PreReceiveDecision needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    if updates.is_empty() { return reject("No ref updates") }
+    if !is_admin {
+        let found = store.get_token(token_id) ?? return reject("Cannot verify push token")
+        let .Some(token) = found else { return reject("Unknown push token") }
+        if !token_active(token) || !forge.repo_allowed(token, repo.id) || !forge.scope_allowed(token, "git:write") {
+            return reject("Token cannot push to this repository")
+        }
+        let scope = forge.TokenRecord { branch_prefix: branch_prefix.clone() }
+        for update in updates {
+            let name = update.ref_name
+            if token.kind == "agent" && (!name.starts_with("refs/heads/") || name == "refs/heads/main" || name == "refs/heads/${repo.default_branch}") {
+                return reject("Agent cannot update $name")
+            }
+            if !forge.branch_allowed(token, name) || !forge.branch_allowed(scope, name) {
+                return reject("Ref $name is outside the token branch prefix")
+            }
+        }
+    }
+    let env = git_env()
+    if !quarantine.is_empty() {
+        if !forge.valid_slug(quarantine) || (!quarantine.starts_with("tmp_objdir-incoming-") && !quarantine.starts_with("incoming-")) {
+            return reject("Invalid Git quarantine")
+        }
+        env.push("GIT_OBJECT_DIRECTORY=objects/$quarantine")
+        env.push("GIT_ALTERNATE_OBJECT_DIRECTORIES=objects")
+    }
+    let tips = ""
+    for update in updates {
+        if !valid_sha(update.new_sha) || !valid_sha(update.old_sha) || !update.ref_name.starts_with("refs/") { return reject("Invalid ref update") }
+        if !deletion(update.new_sha) { tips.push("${update.new_sha}\n") }
+    }
+    if !tips.is_empty() {
+        let error = blob_error(repo.disk_path, env, tips, max_blob_bytes) ?? return reject("Cannot inspect incoming blobs")
+        if !error.is_empty() { return reject(move error) }
+    }
+    if proc_receive { return PreReceiveDecision { allow: true, message: "", conflicts: [] } }
+    let conflicts: Vec<str> = []
+    let base = "refs/heads/${repo.default_branch}"
+    for update in updates {
+        if !update.ref_name.starts_with("refs/heads/") || update.ref_name == base || deletion(update.new_sha) { continue }
+        let merge = netffi.exec_pipe(["git", "merge-tree", "--write-tree", base.clone(), update.new_sha.clone()], env, repo.disk_path, b"") ?? continue
+        if merge.exit_code != 1 { continue }
+        let text = std.text.from_utf8(merge.stdout) ?? continue
+        for line in text.lines() {
+            if line.starts_with("CONFLICT") { conflicts.push(line.clone()) }
+        }
+    }
+    let message = if conflicts.is_empty() { "" } else { "Warning, merge conflicts with ${repo.default_branch}.\n${std.text.join(conflicts, "\n")}" }
+    PreReceiveDecision { allow: true, message, conflicts }
+}
+
+pub fn evaluate_pre_receive(mut store: forge.ForgeStore, repo: forge.Repo, token_id: i64, is_admin: bool, branch_prefix: str,
+    updates: [RefUpdate], opts: PushOptions, max_blob_bytes: i64) -> PreReceiveDecision needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    let _ = opts
+    check_updates(mut store, repo, token_id, is_admin, branch_prefix, updates, max_blob_bytes, "")
+}
+
+priv fn queued_changes(mut store: forge.ForgeStore, repo: forge.Repo) -> Vec<ci_exec.BatchCandidate>
+    needs { std.sys.Fs, netffi.RawNet } fails { forge.Error } {
+    let active: Vec<ci_exec.BatchCandidate> = []
+    for row in store.list_queue(repo.id)? {
+        if row.state != "queued" && row.state != "testing" { continue }
+        let .Some(cr) = store.get_cr(row.cr_id)? else { continue }
+        let .Some(rev) = store.get_revision(row.cr_id, row.rev_num)? else { continue }
+        let .Some(names) = gate_git(repo.disk_path, ["diff-tree", "--no-renames", "-r", "--name-only", "-z",
+            rev.base_sha.clone(), rev.commit_sha.clone(), "--"]) else { continue }
+        let signatures: Vec<u64> = []
+        for name in names.split("\x00") {
+            if name.is_empty() { continue }
+            signatures.push(ci_lang.compute_tango_sig64(name))
+            let adapter = ci_lang.detect_adapter_for_paths([name.clone()])
+            if ci_lang.adapter_tier(adapter) != 1 { continue }
+            let .Some(text) = gate_git(repo.disk_path, ["cat-file", "blob", "${rev.commit_sha}:$name"]) else { continue }
+            let impact = ci_lang.extract_static_impact(adapter, [name.clone()], [(name.clone(), text)])
+            signatures.append_cloned(impact.signatures_u64)
+        }
+        active.push(ci_exec.BatchCandidate { cr_id: row.cr_id, repo_id: repo.id.clone(), target_branch: cr.base_branch.clone(), signatures })
+    }
+    active
+}
+
+pub fn evaluate_pre_receive_payload(mut store: forge.ForgeStore, repo: forge.Repo, json_str: str, max_blob_bytes: i64)
+    -> PreReceiveDecision needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    let payload = std.json.decode<HookPayload>(json_str) ?? return reject("Malformed hook request")
+    if payload.repo_id != repo.id { return reject("Wrong repository") }
+    let decision = check_updates(mut store, repo, payload.token_id, payload.is_admin, payload.branch_prefix, payload.updates, max_blob_bytes, payload.quarantine, payload.proc_receive)
+    if !decision.allow || !payload.proc_receive { return decision }
+    let kind = if payload.is_admin { "human" } else {
+        let found = store.get_token(payload.token_id) ?? return reject("Cannot verify push token")
+        let .Some(token) = found else { return reject("Unknown push token") }
+        token.kind.clone()
+    }
+    let has_human_override = payload.is_admin || (kind != "agent" && parse_push_options(payload.push_options).ci_override)
+    let active = queued_changes(mut store, repo) ?? []
+    let reports: Vec<GateReport> = []
+    let messages: Vec<str> = []
+    let blocked = false
+    for update in payload.updates {
+        if deletion(update.new_sha) { continue }
+        let report = inspect_push(repo.disk_path, repo.id, kind, has_human_override, repo.default_branch, update.old_sha, update.new_sha, active)
+        blocked = blocked || !report.allow
+        reports.push(report)
+    }
+    if !blocked {
+        for report in reports {
+            decision.conflicts.append_cloned(report.warnings)
+            if !report.collision_cr_ids.is_empty() || report.hygiene.flagged {
+                messages.push("{\"new_oid\":\"${report.new_oid}\",\"collision_cr_ids\":${std.json.encode(report.collision_cr_ids)},\"hygiene_flagged\":${report.hygiene.flagged}}")
+            }
+        }
+        if !decision.conflicts.is_empty() {
+            messages.push("Warning, merge conflicts with ${repo.default_branch}.\n${std.text.join(decision.conflicts, "\n")}")
+        }
+        decision.message = std.text.join(messages, "\n")
+        return decision
+    }
+    for report in mut reports {
+        if report.allow { report.errors.push("atomic group rejected") }
+        report.allow = false
+        messages.push(finish_gate(repo.disk_path, mut report).stderr_json.clone())
+    }
+    reject(std.text.join(messages, "\n"))
+}
+
+@derive(std.Json)
+pub struct PushGateVerdict {
+    pub allow: bool
+    pub parked_ref: str = ""
+    pub stderr_json: str = ""
+    pub diagnostics_json: str = ""
+    pub collision_cr_ids: Vec<i64> = []
+    pub tamper_blocked: bool = false
+    pub sql_audit_blocked: bool = false
+    pub hygiene_flagged: bool = false
+}
+
+@derive(std.Json)
+priv struct SqlFinding {
+    path: str
+    audit: ci_lang.SqlMigrationAudit
+}
+
+@derive(std.Json)
+priv struct GateReport {
+    repo_id: str
+    target_branch: str
+    old_oid: str
+    new_oid: str
+    allow: bool = false
+    parked_ref: str = ""
+    base: str = ""
+    merge_tree: str = ""
+    adapter: str = ""
+    errors: Vec<str> = []
+    warnings: Vec<str> = []
+    tamper: ci_control.TamperAuditResult = ci_control.TamperAuditResult {}
+    hygiene: ci_control.TestHygieneResult = ci_control.TestHygieneResult {}
+    sql: Vec<SqlFinding> = []
+    sql_audit_blocked: bool = false
+    checks: Vec<ci_lang.CheckResult> = []
+    collision_cr_ids: Vec<i64> = []
+    paths: Vec<str> = []
+}
+
+priv fn gate_git(disk: str, args: [str]) -> Option<str> needs { netffi.RawNet } {
+    let argv: Vec<str> = ["git", "--git-dir=$disk"]
+    for arg in args { argv.push(arg.clone()) }
+    let res = netffi.exec_pipe(argv, git_env(), "", []) ?? return .None
+    if res.exit_code != 0 { return .None }
+    try std.text.from_utf8(res.stdout)
+}
+
+pub fn install_proc_receive_hook(hooks_dir: str, bare_repo_path: str) -> bool needs { std.sys.Fs, netffi.RawNet } {
+    if (gate_git(bare_repo_path, ["rev-parse", "--is-bare-repository"]) ?? "").trim() != "true" { return false }
+    if !install_hooks(hooks_dir, ["proc-receive"]) { return false }
+    let dir = std.sys.Fs.resolve(hooks_dir) ?? return false
+    gate_git(bare_repo_path, ["config", "core.hooksPath", dir]).is_some() &&
+        gate_git(bare_repo_path, ["config", "--replace-all", "receive.procReceiveRefs", "refs/heads/"]).is_some()
+}
+
+pub fn park_rejected_push(bare_repo_path: str, change_slug: str, rev_num: i64, new_oid: str) -> str needs { netffi.RawNet } {
+    if !forge.valid_slug(change_slug) || rev_num < 1 || !valid_sha(new_oid) || deletion(new_oid) { return "" }
+    let name = "refs/ichor/parked/$change_slug/$rev_num"
+    if gate_git(bare_repo_path, ["update-ref", "--no-deref", name.clone(), new_oid.clone(), ""]).is_some() { return name }
+    if (gate_git(bare_repo_path, ["rev-parse", "--verify", name.clone()]) ?? "").trim() == new_oid { return name }
+    ""
+}
+
+priv fn sqlite_index(name: str, text: str, audit: ci_lang.SqlMigrationAudit) -> bool {
+    if !audit.lock_hazards.contains("create_index_without_concurrently") || !audit.destructive_ops.is_empty() { return false }
+    if (audit.lock_hazards.any { hazard => hazard != "create_index_without_concurrently" && hazard != "missing_lock_timeout" }) { return false }
+    let file = std.text.ascii_lower_str(name)
+    let sql = std.text.ascii_lower_str(text).trim()
+    let sqlite = file == "sqlite.sql" || file.ends_with(".sqlite.sql") || file.starts_with("sqlite/") || file.contains("/sqlite/") || sql.starts_with("pragma ")
+    sqlite && sql.contains("create index if not exists ")
+}
+
+priv fn inspect_push(disk: str, repo_id: str, actor_kind: str, has_human_override: bool, target: str, old: str, tip: str,
+    active: [ci_exec.BatchCandidate]) -> GateReport needs { netffi.RawNet } {
+    let report = GateReport { repo_id: repo_id.clone(), target_branch: target.clone(), old_oid: old.clone(), new_oid: tip.clone() }
+    if !valid_sha(tip) || !valid_sha(old) || old.len() != tip.len() {
+        report.errors.push("invalid push object IDs")
+        return report
+    }
+    if deletion(tip) {
+        report.allow = true
+        return report
+    }
+    let branch = if target.starts_with("refs/heads/") { target.clone() } else { "refs/heads/$target" }
+    if gate_git(disk, ["check-ref-format", branch.clone()]).is_none() {
+        report.errors.push("invalid target branch")
+        return report
+    }
+    let base = old.clone()
+    let head = (gate_git(disk, ["rev-parse", "--verify", branch.clone()]) ?? "").trim()
+    if !head.is_empty() {
+        let merge = try netffi.exec_pipe(["git", "--git-dir=$disk", "merge-tree", "--write-tree", "--allow-unrelated-histories", head.clone(), tip.clone()], git_env(), "", [])
+        if merge is .Ok(result) {
+            let output = std.text.from_utf8_lossy(result.stdout)
+            report.merge_tree = output.lines().get_cloned(0) ?? ""
+            if result.exit_code == 1 {
+                for line in output.lines() {
+                    if line.starts_with("CONFLICT") { report.warnings.push(line.clone()) }
+                }
+                if report.warnings.is_empty() { report.warnings.push("Merge conflict with $target") }
+            } else if result.exit_code != 0 { report.errors.push("merge-tree failed") }
+        } else { report.errors.push("merge-tree failed") }
+        if deletion(old) { base = (gate_git(disk, ["merge-base", head, tip.clone()]) ?? "").trim() }
+    }
+    if base.is_empty() || deletion(base) {
+        base = (gate_git(disk, ["hash-object", "-w", "-t", "tree", "--stdin"]) ?? "").trim()
+    }
+    report.base = base.clone()
+    let .Some(diff) = gate_git(disk, ["diff-tree", "-p", "-r", "--no-ext-diff", "--no-textconv", "--no-renames", base.clone(), tip.clone(), "--"]) else {
+        report.errors.push("cannot read push diff")
+        return report
+    }
+    let .Some(names) = gate_git(disk, ["diff-tree", "-r", "--no-renames", "--name-status", "-z", base.clone(), tip.clone(), "--"]) else {
+        report.errors.push("cannot list push paths")
+        return report
+    }
+    let agent = actor_kind == "agent"
+    report.tamper = ci_control.audit_diff_for_tampering(diff, agent, has_human_override)
+    report.hygiene = ci_control.audit_diff_test_hygiene(diff, 20, 5)
+    let signatures: Vec<u64> = []
+    let adapters: Vec<str> = []
+    let fields = names.split("\x00")
+    let i: u64 = 0
+    while i + 1 < fields.len() {
+        let deleted = fields[i] == "D"
+        let name = fields[i + 1]
+        i += 2
+        report.paths.push(name.clone())
+        signatures.push(ci_lang.compute_tango_sig64(name))
+        let adapter = ci_lang.detect_adapter_for_paths([name.clone()])
+        let sql = !deleted && std.text.ascii_lower_str(name).ends_with(".sql")
+        if ci_lang.adapter_tier(adapter) != 1 && !sql { continue }
+        let source = if deleted { "$base:$name" } else { "$tip:$name" }
+        let .Some(text) = gate_git(disk, ["cat-file", "blob", source]) else {
+            report.errors.push("cannot inspect $name")
+            continue
+        }
+        if sql {
+            let audit = ci_lang.classify_sql_migration(text)
+            if agent && !has_human_override && (audit.classification == "lossy" || (!audit.lock_hazards.is_empty() && !sqlite_index(name, text, audit))) {
+                report.sql_audit_blocked = true
+            }
+            report.sql.push(SqlFinding { path: name.clone(), audit })
+        } else {
+            if !adapters.contains(adapter) { adapters.push(adapter.clone()) }
+            let impact = ci_lang.extract_static_impact(adapter, [name.clone()], [(name.clone(), text)])
+            signatures.append_cloned(impact.signatures_u64)
+        }
+    }
+    report.adapter = ci_lang.detect_adapter_for_paths(report.paths)
+    for adapter in adapters {
+        let diagnostics = ci_lang.check_dialect_guardrails(adapter, diff, agent)
+        let ok = !diagnostics.any { item => item.severity == "error" }
+        report.checks.push(ci_lang.CheckResult { adapter: adapter.clone(), tier: 1, ok, diagnostics })
+    }
+    report.collision_cr_ids = ci_exec.detect_fleet_collisions(repo_id, signatures, [], active)
+    report.allow = report.errors.is_empty() && !report.tamper.blocked && !report.sql_audit_blocked && !report.checks.any { check => !check.ok }
+    report
+}
+
+priv fn finish_gate(disk: str, mut report: GateReport) -> PushGateVerdict needs { std.sys.Fs, netffi.RawNet } {
+    let pointer = ""
+    if !report.allow {
+        let slug = report.new_oid.clone()
+        report.parked_ref = park_rejected_push(disk, slug, 1, report.new_oid)
+        let saved = false
+        if report.parked_ref.is_empty() {
+            report.errors.push("cannot park rejected commit")
+        } else {
+            let dir = "$disk/ichor-diagnostics"
+            saved = (try std.sys.Fs.make_dir_all(dir)).is_ok() &&
+                (try std.sys.Fs.write_atomic("$dir/$slug-1.json", std.json.encode(report))).is_ok()
+            if !saved { report.errors.push("cannot persist diagnostics") }
+        }
+        pointer = "{\"parked_ref\":${std.json.encode(report.parked_ref)},\"tool\":\"ichor_ci_diagnostics\",\"stored\":$saved}"
+    }
+    PushGateVerdict {
+        allow: report.allow, parked_ref: report.parked_ref.clone(), stderr_json: pointer, diagnostics_json: std.json.encode(report),
+        collision_cr_ids: report.collision_cr_ids.clone(), tamper_blocked: report.tamper.blocked,
+        sql_audit_blocked: report.sql_audit_blocked, hygiene_flagged: report.hygiene.flagged,
+    }
+}
+
+priv fn compile_push(disk: str, tip: str, agent: bool, mut report: GateReport)
+    -> bool needs { std.sys.Env, std.sys.Fs, netffi.RawNet } {
+    let nonce = netffi.random_hex(16) ?? return false
+    let dir = "/tmp/ichor-check-$nonce"
+    std.sys.Fs.create_dir_mode(dir, 448) ?? return false
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let env = git_env()
+    std.sys.Fs.create_dir("$dir/tree") ?? return false
+    env.push("GIT_INDEX_FILE=$dir/index")
+    let checkout = netffi.exec_pipe(["git", "--git-dir=$disk", "--work-tree=$dir/tree", "read-tree", "--reset", "-u", tip.clone()], env, "", []) ?? return false
+    if checkout.exit_code != 0 { return false }
+    let .Some(diff) = gate_git(disk, ["diff-tree", "-p", "-r", "--no-ext-diff", "--no-textconv", "--no-renames", report.base.clone(), tip.clone(), "--"]) else { return false }
+    for check in mut report.checks {
+        let adapter = check.adapter.clone()
+        check = ci_lang.run_adapter_push_check(adapter, "$dir/tree", report.paths, diff, agent)
+        if !check.ok { report.allow = false }
+    }
+    true
+}
+
+pub fn evaluate_proc_receive_push(bare_repo_path: str, repo_id: str, actor_kind: str, has_human_override: bool,
+    target_branch: str, old_oid: str, new_oid: str, active_queue: [ci_exec.BatchCandidate], run_compiler_check: bool)
+    -> PushGateVerdict needs { std.sys.Env, std.sys.Fs, netffi.RawNet } {
+    let report = inspect_push(bare_repo_path, repo_id, actor_kind, has_human_override, target_branch, old_oid, new_oid, active_queue)
+    if run_compiler_check && report.allow && !report.checks.is_empty() && !compile_push(bare_repo_path, new_oid, actor_kind == "agent", mut report) {
+        report.allow = false
+        report.errors.push("compiler checkout failed")
+    }
+    finish_gate(bare_repo_path, mut report)
+}

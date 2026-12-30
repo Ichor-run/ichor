@@ -1,0 +1,303 @@
+namespace core
+
+@derive(std.Json)
+pub struct FlowRouteRequest {
+    pub repo: str
+    pub workflow: str = "CI"
+    pub job_name: str = ""
+    pub os: str = "linux"
+    pub estimated_min: u64 = 5
+    pub labels: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct FlowRouteDecision {
+    pub target: AllocationTarget
+    pub runs_on_json: str
+    pub runs_on_label: str
+    pub matched_rule_id: str
+    pub matched_rule_name: str
+    pub reason: str
+    pub github_remaining_usd_micros: u64
+    pub github_used_pct: u64
+}
+
+/// Returns the GitHub-hosted per-minute rate (in USD micros) for a normalized OS.
+pub fn github_rate_for_os(plan: GithubPlanConfig, os: str) -> u64 {
+    let low = lower_ascii(os.trim())
+    if low == "windows" || low.contains("win") {
+        plan.windows_rate_micros_per_min
+    } else if low == "macos" || low.contains("mac") {
+        plan.macos_rate_micros_per_min
+    } else {
+        plan.linux_rate_micros_per_min
+    }
+}
+
+/// Infers normalized runner OS ("windows" | "macos" | "linux") from GitHub-hosted runner labels.
+pub fn infer_github_hosted_os(labels: Vec<str>) -> (str, str) {
+    for lbl in labels {
+        let low = lower_ascii(lbl.trim())
+        if low.contains("windows") {
+            return ("windows", lbl.clone())
+        }
+        if low.contains("macos") {
+            return ("macos", lbl.clone())
+        }
+        if low.contains("ubuntu") {
+            return ("linux", lbl.clone())
+        }
+    }
+    let first = if !labels.is_empty() { labels[0].clone() } else { "ubuntu-latest" }
+    ("linux", first)
+}
+
+/// Evaluates whether a workflow/job should be allocated to included GitHub-hosted CI minutes
+/// or dispatched to Ichor (Local -> Azure Spot -> AWS Spot), enforcing the reserve buffer.
+pub fn evaluate_flow_allocation(
+    req: FlowRouteRequest,
+    allowance: GithubAllowanceSummary,
+    rules: Vec<AllocationRule>,
+    mtd_flow_runs: u64,
+    policy: PolicyConfig,
+    costs: CostSummary,
+    pools: Vec<RunnerPool>,
+) -> FlowRouteDecision {
+    let norm_os = normalize_os(req.os)
+    let est_min = if req.estimated_min == 0 { 1u64 } else { req.estimated_min }
+    let est_gh_cost = est_min * github_rate_for_os(allowance.plan, norm_os)
+
+    // 1. Find highest-priority enabled rule matching this workflow/job + monthly frequency
+    let matched_opt: Option<AllocationRule> = .None
+    for rule in rules {
+        if !rule_skip_reason(rule, req, mtd_flow_runs).is_empty() { continue }
+        matched_opt = .Some(rule.clone())
+        break
+    }
+
+    match matched_opt {
+        .Some(rule) => {
+            if rule.target is .GithubHosted {
+                // Check GitHub included credit reserve before awarding GitHub-hosted minutes
+                let reserve_cap_micros = (allowance.included_usd_micros * allowance.plan.reserve_pct) / 100
+                let fits_reserve = allowance.included_usd_micros > 0
+                    && !allowance.reserve_reached
+                    && (allowance.mtd_used_usd_micros + est_gh_cost) <= reserve_cap_micros
+
+                if fits_reserve {
+                    let gh_label = if rule.runs_on_label.is_empty() {
+                        default_github_label(norm_os)
+                    } else {
+                        rule.runs_on_label.clone()
+                    }
+                    return FlowRouteDecision {
+                        target: .GithubHosted,
+                        runs_on_json: std.json.encode(gh_label),
+                        runs_on_label: gh_label,
+                        matched_rule_id: rule.id,
+                        matched_rule_name: rule.name,
+                        reason: "allocated to included GitHub credit (${format_usd_2(allowance.remaining_usd_micros)} remaining)",
+                        github_remaining_usd_micros: allowance.remaining_usd_micros,
+                        github_used_pct: allowance.used_pct,
+                    }
+                }
+
+                // Allowance reserve reached: spill to Ichor if configured and an eligible pool exists
+                if allowance.plan.auto_spill_to_ichor && has_pool_for_os(pools, norm_os) {
+                    let br_labels = default_ichor_labels(norm_os, req.labels)
+                    return FlowRouteDecision {
+                        target: .Ichor,
+                        runs_on_json: std.json.encode(br_labels),
+                        runs_on_label: std.text.join(br_labels, ","),
+                        matched_rule_id: rule.id,
+                        matched_rule_name: rule.name,
+                        reason: "GitHub included credit hit ${allowance.plan.reserve_pct}% reserve; auto-spilled to Ichor",
+                        github_remaining_usd_micros: allowance.remaining_usd_micros,
+                        github_used_pct: allowance.used_pct,
+                    }
+                }
+
+                // No self-hosted pool for this OS -> stay on GitHub-hosted and warn
+                let gh_label = if rule.runs_on_label.is_empty() {
+                    default_github_label(norm_os)
+                } else {
+                    rule.runs_on_label.clone()
+                }
+                return FlowRouteDecision {
+                    target: .GithubHosted,
+                    runs_on_json: std.json.encode(gh_label),
+                    runs_on_label: gh_label,
+                    matched_rule_id: rule.id,
+                    matched_rule_name: rule.name,
+                    reason: "GitHub reserve reached, but no Ichor pool exists for $norm_os; keeping on GitHub-hosted",
+                    github_remaining_usd_micros: allowance.remaining_usd_micros,
+                    github_used_pct: allowance.used_pct,
+                }
+            }
+
+            // Rule explicitly assigns this flow to Ichor (Local -> Azure Spot -> AWS Spot)
+            let br_labels = if rule.runs_on_label.is_empty() {
+                default_ichor_labels(norm_os, req.labels)
+            } else {
+                split_rule_labels(rule.runs_on_label)
+            }
+            let jreq = parse_job_requirements(br_labels, req.job_name)
+            let pool_note = match choose_pool(jreq, policy, costs, pools) {
+                .Selected { pool_id, .. } => "next slot: $pool_id"
+                .QueueLocal { .. } => "queues for next local slot"
+                .Rejected { reason } => reason
+            }
+            FlowRouteDecision {
+                target: .Ichor,
+                runs_on_json: std.json.encode(br_labels),
+                runs_on_label: std.text.join(br_labels, ","),
+                matched_rule_id: rule.id,
+                matched_rule_name: rule.name,
+                reason: "reserved for Ichor ($pool_note)",
+                github_remaining_usd_micros: allowance.remaining_usd_micros,
+                github_used_pct: allowance.used_pct,
+            }
+        }
+        .None => {
+            // Default heuristic when no rule matches: niche Windows or very rare (<= 15 runs/mo) -> GitHub if reserve allows; else Ichor
+            let is_niche = norm_os == "windows" || mtd_flow_runs <= 15
+            let reserve_cap_micros = (allowance.included_usd_micros * allowance.plan.reserve_pct) / 100
+            if is_niche && !allowance.reserve_reached && (allowance.mtd_used_usd_micros + est_gh_cost) <= reserve_cap_micros && norm_os != "macos" {
+                let gh_label = default_github_label(norm_os)
+                return FlowRouteDecision {
+                    target: .GithubHosted,
+                    runs_on_json: std.json.encode(gh_label),
+                    runs_on_label: gh_label,
+                    matched_rule_id: "default-niche",
+                    matched_rule_name: "Default Niche Heuristic",
+                    reason: "low-frequency or niche flow fits inside free GitHub credit",
+                    github_remaining_usd_micros: allowance.remaining_usd_micros,
+                    github_used_pct: allowance.used_pct,
+                }
+            }
+            let br_labels = default_ichor_labels(norm_os, req.labels)
+            FlowRouteDecision {
+                target: .Ichor,
+                runs_on_json: std.json.encode(br_labels),
+                runs_on_label: std.text.join(br_labels, ","),
+                matched_rule_id: "default-ichor",
+                matched_rule_name: "Default High-Volume Heuristic",
+                reason: "frequent or heavy flow routed to Local / Azure / AWS",
+                github_remaining_usd_micros: allowance.remaining_usd_micros,
+                github_used_pct: allowance.used_pct,
+            }
+        }
+    }
+}
+
+/// Computes a recommendation for a workflow mix row based on its OS, monthly run count, pool availability, and GitHub credit headroom.
+pub fn advise_workflow_target(
+    os: str,
+    mtd_runs: u64,
+    mtd_minutes: u64,
+    allowance: GithubAllowanceSummary,
+    pools: Vec<RunnerPool>,
+) -> (AllocationTarget, str) {
+    let norm = normalize_os(os)
+    if norm == "macos" {
+        return (.Ichor, "Pin to local macOS runner ($0/min vs $0.062/min on GitHub)")
+    }
+    if norm == "windows" {
+        if !has_pool_for_os(pools, "windows") {
+            return (.GithubHosted, "No self-hosted Windows pool configured; keep on GitHub-hosted")
+        }
+        if mtd_minutes <= 1200 {
+            return (.GithubHosted, "Low-volume Windows jobs fit within the included GitHub credit")
+        }
+        return (.Ichor, "High-volume Windows load exceeds free GitHub credit; route to Windows pool")
+    }
+    if mtd_runs <= 20 && mtd_minutes <= 300 && !allowance.reserve_reached {
+        return (.GithubHosted, "Rare flow (<=20 runs/mo) absorbs leftover free GitHub minutes")
+    }
+    (.Ichor, "High-frequency or heavy load is 5-15x cheaper on Local / Azure Spot")
+}
+
+pub fn rule_skip_reason(rule: AllocationRule, req: FlowRouteRequest, mtd_runs: u64) -> str {
+    if !rule.enabled { return "Rule is disabled." }
+    let os_f = lower_ascii(rule.os_filter.trim())
+    if !os_f.is_empty() && os_f != "any" && os_f != "*" && os_f != normalize_os(req.os) {
+        return "Requires $os_f, this job uses ${req.os}."
+    }
+    if rule.max_monthly_runs > 0 && mtd_runs > rule.max_monthly_runs {
+        return "$mtd_runs runs exceed the monthly limit of ${rule.max_monthly_runs}."
+    }
+    if !pattern_matches(rule.repo_pattern, req.repo) { return "Repo does not match ${rule.repo_pattern}." }
+    if !pattern_matches(rule.workflow_pattern, req.workflow) { return "Workflow does not match ${rule.workflow_pattern}." }
+    if !pattern_matches(rule.job_pattern, req.job_name) { return "Job does not match ${rule.job_pattern}." }
+    ""
+}
+
+priv fn pattern_matches(pat: str, value: str) -> bool {
+    let p = lower_ascii(pat.trim())
+    if p.is_empty() || p == "*" {
+        return true
+    }
+    let v = lower_ascii(value)
+    v.contains(p)
+}
+
+priv fn normalize_os(os: str) -> str {
+    let low = lower_ascii(os.trim())
+    if low.contains("win") { return "windows" }
+    if low.contains("mac") { return "macos" }
+    "linux"
+}
+
+priv fn default_github_label(norm_os: str) -> str {
+    if norm_os == "windows" { return "windows-latest" }
+    if norm_os == "macos" { return "macos-latest" }
+    "ubuntu-latest"
+}
+
+priv fn default_ichor_labels(norm_os: str, existing: Vec<str>) -> Vec<str> {
+    if norm_os == "macos" {
+        return ["self-hosted", "macos", "local-mac"]
+    }
+    let out: Vec<str> = ["self-hosted", "linux", "ichor"]
+    for l in existing {
+        let low = lower_ascii(l.trim())
+        if low == "ci-heavy" || low == "ram16" || low == "azure" || low == "aws" || low == "local" {
+            out.push(low)
+        }
+    }
+    out
+}
+
+priv fn split_rule_labels(csv: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in csv.split(",") {
+        let t = part.trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn has_pool_for_os(pools: Vec<RunnerPool>, norm_os: str) -> bool {
+    for p in pools {
+        if p.enabled && p.os == norm_os {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}

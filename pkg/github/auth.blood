@@ -1,0 +1,58 @@
+namespace github
+
+pub struct AppConfig {
+    pub app_id: str
+    pub installation_id: str
+    pub private_key_pem: str
+    pub webhook_secret: str
+    pub org: str
+    pub api_base: str = "https://api.github.com"
+}
+
+pub enum Error {
+    Auth { detail: str }
+    Http { status: u32, detail: str }
+    Parse { detail: str }
+}
+
+/// Builds a GitHub App RS256 JWT valid for 9 minutes (iat = now - 60, exp = now + 540).
+pub fn sign_app_jwt(app_id: str, private_key_pem: str, now_s: i64) -> str needs { netffi.Rs256 } fails { Error } {
+    let iat = now_s - 60
+    let exp = now_s + 540
+    let header_json = "{\"alg\":\"RS256\",\"typ\":\"JWT\"}"
+    let payload_json = "{\"iat\":$iat,\"exp\":$exp,\"iss\":\"$app_id\"}"
+
+    let hb = std.bytes.of_str(header_json)
+    let pb = std.bytes.of_str(payload_json)
+    let h_b64 = netffi.base64url_encode(hb.view_of())
+    let p_b64 = netffi.base64url_encode(pb.view_of())
+    let signing_input = "$h_b64.$p_b64"
+    let si_bytes = std.bytes.of_str(signing_input)
+
+    let sig = netffi.Rs256.sign(private_key_pem, si_bytes.view_of()) catch {
+        _ => fail Error.Auth { detail: "RS256 JWT signing failed" }
+    }
+    let s_b64 = netffi.base64url_encode(sig.view_of())
+    "$signing_input.$s_b64"
+}
+
+/// Exchanges a GitHub App JWT for a short-lived installation access token.
+pub fn fetch_installation_token(cfg: AppConfig, now_s: i64) -> str needs { netffi.Rs256, netffi.Transport } fails { Error } {
+    let jwt = sign_app_jwt(cfg.app_id, cfg.private_key_pem, now_s)?
+    let url = "${cfg.api_base}/app/installations/${cfg.installation_id}/access_tokens"
+    let hdrs = "Authorization: Bearer $jwt\nAccept: application/vnd.github+json\nX-GitHub-Api-Version: 2022-11-28"
+    let reply = netffi.Transport.request("POST", url, hdrs, "", 15_000) catch {
+        _ => fail Error.Http { status: 0, detail: "failed to reach GitHub token endpoint" }
+    }
+    if reply.status < 200 || reply.status >= 300 {
+        fail Error.Http { status: reply.status, detail: reply.body }
+    }
+    let body_b = std.bytes.of_str(reply.body)
+    let c = std.json.Cursor.new(body_b.view_of())
+    let tok_c = c.field("token") catch {
+        _ => fail Error.Parse { detail: "missing token field in GitHub response" }
+    }
+    tok_c.as_str() catch {
+        _ => fail Error.Parse { detail: "invalid token string in GitHub response" }
+    }
+}

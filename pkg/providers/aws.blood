@@ -1,0 +1,154 @@
+namespace providers
+
+/// Computes an AWS Signature Version 4 Authorization header in pure Blood (`std.crypto.Sha256` + `HmacSha256`).
+pub fn sign_aws_sigv4(
+    access_key: str,
+    secret_key: str,
+    aws_region: str,
+    service_name: str,
+    method: str,
+    host: str,
+    canonical_uri: str,
+    canonical_query: str,
+    payload: str,
+    amz_date: str,
+    date_stamp: str,
+) -> str {
+    let payload_b = std.bytes.of_str(payload)
+    let payload_hash = netffi.hex_encode(std.crypto.sha256(payload_b.view_of()))
+
+    let canonical_headers = "host:$host\nx-amz-date:$amz_date\n"
+    let signed_headers = "host;x-amz-date"
+    let canonical_req = "$method\n$canonical_uri\n$canonical_query\n$canonical_headers\n$signed_headers\n$payload_hash"
+
+    let creq_b = std.bytes.of_str(canonical_req)
+    let creq_hash = netffi.hex_encode(std.crypto.sha256(creq_b.view_of()))
+
+    let scope = "$date_stamp/$aws_region/$service_name/aws4_request"
+    let string_to_sign = "AWS4-HMAC-SHA256\n$amz_date\n$scope\n$creq_hash"
+
+    let k_secret = std.bytes.of_str("AWS4$secret_key")
+    let k_date = hmac256(k_secret.view_of(), std.bytes.of_str(date_stamp).view_of())
+    let k_region = hmac256(k_date, std.bytes.of_str(aws_region).view_of())
+    let k_service = hmac256(k_region, std.bytes.of_str(service_name).view_of())
+    let k_signing = hmac256(k_service, std.bytes.of_str("aws4_request").view_of())
+    let sig_bytes = hmac256(k_signing, std.bytes.of_str(string_to_sign).view_of())
+    let signature = netffi.hex_encode(sig_bytes)
+
+    "AWS4-HMAC-SHA256 Credential=$access_key/$scope, SignedHeaders=$signed_headers, Signature=$signature"
+}
+
+/// Launches an ephemeral EC2 Spot (or On-Demand) runner via EC2 `RunInstances` with direct `UserData` and baseline gp3 EBS.
+pub fn launch_aws_instance(
+    creds: CloudCredentials,
+    spec: LaunchSpec,
+    now_s: i64,
+) -> LaunchResult needs { netffi.Transport } fails { Error } {
+    if creds.aws_access_key_id.is_empty() || creds.aws_secret_access_key.is_empty() || creds.aws_ami_id.is_empty() {
+        fail Error.Config { detail: "missing AWS credentials or AWS_AMI_ID" }
+    }
+    let reg = if spec.pool.cloud_region.is_empty() { creds.aws_region.clone() } else { spec.pool.cloud_region.clone() }
+    let host = "ec2.$reg.amazonaws.com"
+    let amz_date = core.utc_amz_date(now_s)
+    let date_stamp = core.utc_date_stamp(now_s)
+    let script = build_cloud_init_script(spec)
+    let user_data_b64 = netffi.base64_encode(std.bytes.of_str(script).view_of())
+
+    let market_opts = if spec.pool.spot {
+        "&InstanceMarketOptions.MarketType=spot&InstanceMarketOptions.SpotOptions.SpotInstanceType=one-time&InstanceMarketOptions.SpotOptions.InstanceInterruptionBehavior=terminate"
+    } else {
+        ""
+    }
+    let sg_param = if creds.aws_security_group_id.is_empty() {
+        ""
+    } else {
+        "&NetworkInterface.1.Groups.1=${url_encode(creds.aws_security_group_id)}"
+    }
+
+    let body = "Action=RunInstances&Version=2016-11-15&MinCount=1&MaxCount=1&ImageId=${url_encode(creds.aws_ami_id)}&InstanceType=${url_encode(spec.pool.instance_type)}&InstanceInitiatedShutdownBehavior=terminate&BlockDeviceMapping.1.DeviceName=%2Fdev%2Fsda1&BlockDeviceMapping.1.Ebs.VolumeSize=30&BlockDeviceMapping.1.Ebs.VolumeType=gp3&BlockDeviceMapping.1.Ebs.DeleteOnTermination=true&NetworkInterface.1.DeviceIndex=0&NetworkInterface.1.AssociatePublicIpAddress=true&NetworkInterface.1.SubnetId=${url_encode(creds.aws_subnet_id)}$sg_param$market_opts&TagSpecification.1.ResourceType=instance&TagSpecification.1.Tag.1.Key=ichor&TagSpecification.1.Tag.1.Value=true&TagSpecification.1.Tag.2.Key=ichor_runner_id&TagSpecification.1.Tag.2.Value=${url_encode(spec.runner_id)}&UserData=${url_encode(user_data_b64)}"
+
+    let auth = sign_aws_sigv4(
+        creds.aws_access_key_id,
+        creds.aws_secret_access_key,
+        reg,
+        "ec2",
+        "POST",
+        host,
+        "/",
+        "",
+        body,
+        amz_date,
+        date_stamp,
+    )
+    let hdrs = "Host: $host\nX-Amz-Date: $amz_date\nAuthorization: $auth\nContent-Type: application/x-www-form-urlencoded"
+    let reply = netffi.Transport.request("POST", "https://$host/", hdrs, body, 20_000) catch {
+        _ => fail Error.Http { status: 0, detail: "AWS EC2 RunInstances request failed" }
+    }
+    if reply.status < 200 || reply.status >= 300 {
+        fail Error.Http { status: reply.status, detail: reply.body }
+    }
+    let inst_opt = extract_xml_tag(reply.body, "instanceId")
+    let .Some(inst_id) = inst_opt else {
+        fail Error.Parse { detail: "AWS RunInstances response missing <instanceId>" }
+    }
+    if !inst_id.starts_with("i-") {
+        fail Error.Parse { detail: "unexpected AWS instanceId: $inst_id" }
+    }
+    LaunchResult {
+        external_id: inst_id,
+        target_note: "aws:$reg:${spec.pool.instance_type}",
+    }
+}
+
+/// Terminates an EC2 runner instance via EC2 `TerminateInstances` using live UTC SigV4 timestamps.
+pub fn terminate_aws_instance(
+    creds: CloudCredentials,
+    aws_region: str,
+    instance_id: str,
+    now_s: i64,
+) needs { netffi.Transport } fails { Error } {
+    if creds.aws_access_key_id.is_empty() || instance_id.is_empty() { return }
+    let reg = if aws_region.is_empty() { creds.aws_region.clone() } else { aws_region.clone() }
+    let host = "ec2.$reg.amazonaws.com"
+    let amz_date = core.utc_amz_date(now_s)
+    let date_stamp = core.utc_date_stamp(now_s)
+    let body = "Action=TerminateInstances&Version=2016-11-15&InstanceId.1=${url_encode(instance_id)}"
+    let auth = sign_aws_sigv4(
+        creds.aws_access_key_id,
+        creds.aws_secret_access_key,
+        reg,
+        "ec2",
+        "POST",
+        host,
+        "/",
+        "",
+        body,
+        amz_date,
+        date_stamp,
+    )
+    let hdrs = "Host: $host\nX-Amz-Date: $amz_date\nAuthorization: $auth\nContent-Type: application/x-www-form-urlencoded"
+    let reply = netffi.Transport.request("POST", "https://$host/", hdrs, body, 15_000) catch {
+        _ => fail Error.Http { status: 0, detail: "AWS TerminateInstances failed" }
+    }
+    if reply.status >= 400 && reply.status != 404 {
+        fail Error.Http { status: reply.status, detail: reply.body }
+    }
+}
+
+priv fn hmac256(key: [u8], msg: [u8]) -> [u8; 32] {
+    let m = std.crypto.HmacSha256.new(key)
+    m.update(msg)
+    m.finish()
+}
+
+priv fn extract_xml_tag(xml: str, tag: str) -> Option<str> {
+    let open = "<$tag>"
+    let close = "</$tag>"
+    let start_pos = (try xml.find(open)).ok()
+    let .Some(s) = start_pos else { return .None }
+    let val_start = s + open.len()
+    let end_pos = (try xml.find_from(close, val_start)).ok()
+    let .Some(e) = end_pos else { return .None }
+    let v: view str = xml[val_start..e]
+    .Some(v.to_owned())
+}

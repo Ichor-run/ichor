@@ -1,0 +1,681 @@
+namespace ci_lang
+
+test "adapter detection, tiers, and env manifest globs" {
+    assert detect_adapter_for_paths(["pkg/core/lib.blood", "pkg/core/package.blood"]) == "blood"
+    assert detect_adapter_for_paths(["src/index.ts", "tsconfig.json"]) == "typescript"
+    assert detect_adapter_for_paths(["src/lib.rs", "Cargo.toml"]) == "rust"
+    assert detect_adapter_for_paths(["cmd/server/main.go", "go.mod"]) == "go"
+    assert detect_adapter_for_paths(["Sources/App/Main.swift", "Package.swift"]) == "swift"
+    assert detect_adapter_for_paths(["app/main.py", "pyproject.toml"]) == "python_compat"
+    assert detect_adapter_for_paths(["README.md", "docs/notes.txt"]) == "generic_opaque"
+
+    assert adapter_tier("blood") == 1
+    assert adapter_tier("typescript") == 1
+    assert adapter_tier("rust") == 1
+    assert adapter_tier("go") == 1
+    assert adapter_tier("swift") == 1
+    assert adapter_tier("python_compat") == 2
+    assert adapter_tier("generic_opaque") == 2
+
+    assert env_manifest_globs("blood").contains("workspace.blood")
+    assert env_manifest_globs("typescript").contains("tsconfig.json")
+    assert env_manifest_globs("rust").contains("Cargo.lock")
+    assert env_manifest_globs("go").contains("go.mod")
+    assert env_manifest_globs("swift").contains("Package.swift")
+    assert env_manifest_globs("python_compat").contains("uv.lock")
+}
+
+test "dialect guardrails enforce Tier-1 rules across all 5 languages" {
+    let blood_diff = "+++ b/pkg/demo/package.blood\n@@ -1,2 +1,4 @@\n+let x = f() catch { _ => 0 }\n+Dep { name: \"raw\", allow_ffi: true }\n"
+    let b_agent = check_dialect_guardrails("blood", blood_diff, true)
+    assert b_agent.len() == 2
+    assert b_agent[0].rule == "blood_silent_catch" && b_agent[0].severity == "error"
+    assert b_agent[1].rule == "blood_allow_ffi" && b_agent[1].severity == "error"
+    let b_human = check_dialect_guardrails("blood", blood_diff, false)
+    assert b_human.len() == 2 && b_human[0].severity == "warning"
+
+    let ts_diff = "+++ b/src/app.ts\n@@ -10,1 +10,5 @@\n+const x: any = 1\n+// @ts-ignore\n+// @ts-expect-error\n+const fs = require(\"fs\")\n+const m = await import(\"./lazy\")\n+const many = \"company\"\n"
+    let ts_diags = check_dialect_guardrails("typescript", ts_diff, true)
+    assert ts_diags.len() == 4
+    assert ts_diags[0].rule == "ts_no_any"
+    assert ts_diags[1].rule == "ts_ignore"
+    assert ts_diags[2].rule == "ts_expect_error"
+    assert ts_diags[3].rule == "ts_no_require"
+
+    let rust_diff = "+++ b/src/lib.rs\n@@ -0,0 +1 @@\n+unsafe { do_thing() }\n+++ b/src/unsafe_ffi.rs\n@@ -0,0 +1 @@\n+unsafe { also_unsafe() }\n+++ b/build.rs\n@@ -0,0 +1 @@\n+fn main() {}\n"
+    let rs_diags = check_dialect_guardrails("rust", rust_diff, true)
+    assert rs_diags.len() == 3
+    assert rs_diags[0].rule == "rust_unisolated_unsafe" && rs_diags[0].file == "src/lib.rs"
+    assert rs_diags[1].rule == "rust_unisolated_unsafe"
+    assert rs_diags[2].rule == "rust_build_rs_edit" && rs_diags[2].file == "build.rs"
+
+    let go_diff = "+++ b/pkg/x/x.go\n@@ -1,1 +1,4 @@\n+//go:linkname foo runtime.foo\n+import \"unsafe\"\n+import \"C\"\n"
+    let go_diags = check_dialect_guardrails("go", go_diff, true)
+    assert go_diags.len() == 3
+    assert go_diags[0].rule == "go_linkname"
+    assert go_diags[1].rule == "go_unsafe_import"
+    assert go_diags[2].rule == "go_cgo_import"
+
+    let swift_diff = "+++ b/Sources/A/A.swift\n@@ -1,1 +1,3 @@\n+final class Box: @unchecked Sendable {}\n+nonisolated(unsafe) var globalCount = 0\n"
+    let sw_diags = check_dialect_guardrails("swift", swift_diff, true)
+    assert sw_diags.len() == 2
+    assert sw_diags[0].rule == "swift_unchecked_sendable"
+    assert sw_diags[1].rule == "swift_nonisolated_unsafe"
+
+    assert check_dialect_guardrails("python_compat", ts_diff, true).is_empty()
+}
+
+test "diagnostic parsers normalize real Blood, tsc, cargo, go vet, and swift outputs" {
+    let blood_json = "{\"route\":\"query-v2\",\"ok\":false,\"diagnostics\":[\"[check] rejected type_mismatch: expected `i64`, found `str` (probe.bad) at lib.blood:2:23 (expr 0)\\n --> lib.blood:2:23\\n  |\\n2 | pub fn bad() -> i64 { \\\"nope\\\" }\"]}"
+    let b = parse_blood_check_json(blood_json)
+    assert b.len() == 1
+    assert b[0].adapter == "blood"
+    assert b[0].rule == "type_mismatch"
+    assert b[0].severity == "error"
+    assert b[0].file == "lib.blood"
+    assert b[0].line == 2
+    assert b[0].col == 23
+
+    let tsc_out = "src/index.ts(12,5): error TS2322: Type 'string' is not assignable to type 'number'.\nsrc/util.ts:4:9 - warning TS6133: 'x' is declared but never read.\n"
+    let t = parse_tsc_output(tsc_out)
+    assert t.len() == 2
+    assert t[0].rule == "TS2322" && t[0].file == "src/index.ts" && t[0].line == 12 && t[0].col == 5
+    assert t[1].severity == "warning" && t[1].rule == "TS6133" && t[1].line == 4
+
+    let cargo_jsonl = "{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"demo\"}}\n{\"reason\":\"compiler-message\",\"message\":{\"level\":\"error\",\"code\":{\"code\":\"E0308\"},\"message\":\"mismatched types\",\"spans\":[{\"file_name\":\"src/main.rs\",\"line_start\":7,\"column_start\":14,\"is_primary\":true,\"suggested_replacement\":\"42\"}]}}\n"
+    let r = parse_cargo_check_json(cargo_jsonl)
+    assert r.len() == 1
+    assert r[0].rule == "E0308" && r[0].file == "src/main.rs" && r[0].line == 7 && r[0].col == 14 && r[0].suggestion == "42"
+
+    let go_out = "# example.com/pkg/foo\npkg/foo/bar.go:18:4: printf: Sprintf format %d has arg s of wrong type string\n"
+    let g = parse_go_vet_output(go_out)
+    assert g.len() == 1
+    assert g[0].file == "pkg/foo/bar.go" && g[0].line == 18 && g[0].col == 4 && g[0].rule == "printf"
+
+    let swift_out = "Sources/App/Main.swift:42:13: error: cannot assign value of type 'Int' to type 'String'\nSources/App/Main.swift:10:5: warning: initialization of immutable value was never used\n"
+    let s = parse_swift_output(swift_out)
+    assert s.len() == 2
+    assert s[0].severity == "error" && s[0].file == "Sources/App/Main.swift" && s[0].line == 42 && s[0].col == 13
+    assert s[1].severity == "warning" && s[1].line == 10
+}
+
+test "Blood needs purity, Swift Linux vs Darwin routing, Tier-2 opaque fallback, and Tango FNV-1a" {
+
+    let h1 = compute_tango_sig64("blood::parse_item")
+    let h2 = compute_tango_sig64("blood::parse_item")
+    let h3 = compute_tango_sig64("blood::other_item")
+    assert h1 == h2 && h1 != h3 && h1 != 0
+
+    let pure_blood = extract_static_impact(
+        "blood",
+        ["pkg/math/vec.blood"],
+        [("pkg/math/vec.blood", "namespace math\npub fn dot(a: i64, b: i64) -> i64 { a * b }\n")],
+    )
+    assert pure_blood.tier == 1
+    assert pure_blood.is_pure_static
+    assert pure_blood.touched_symbols.contains("dot")
+    assert pure_blood.affected_targets.contains("math")
+    assert !pure_blood.signatures_u64.is_empty()
+
+    let impure_blood = extract_static_impact(
+        "blood",
+        ["pkg/net/client.blood"],
+        [("pkg/net/client.blood", "namespace net\npub fn fetch() -> str needs { netffi.RawNet } { \"\" }\n")],
+    )
+    assert impure_blood.tier == 1
+    assert !impure_blood.is_pure_static
+
+    let swift_linux = extract_static_impact(
+        "swift",
+        ["Sources/Core/Calc.swift"],
+        [("Package.swift", "import PackageDescription\nlet package = Package(name: \"Calc\")"), ("Sources/Core/Calc.swift", "import Foundation\npublic struct Calc {}\n")],
+    )
+    assert swift_linux.target_platform == "linux"
+    assert !swift_linux.is_pure_static
+    assert swift_linux.touched_symbols.contains("Calc")
+
+    let swift_darwin = extract_static_impact(
+        "swift",
+        ["Sources/UI/ContentView.swift"],
+        [("Sources/UI/ContentView.swift", "import SwiftUI\npublic struct ContentView {}\n")],
+    )
+    assert swift_darwin.target_platform == "darwin"
+
+    let py = extract_static_impact(
+        "python_compat",
+        ["app/service.py"],
+        [("app/service.py", "def run(): pass\n")],
+    )
+    assert py.tier == 2
+    assert !py.is_pure_static
+    assert py.affected_targets.contains("*")
+}
+
+test "SQL DDL classifier handles reversible, lossy, opaque, and Squawk lock hazards" {
+    let rev = classify_sql_migration(
+        "SET lock_timeout = '2s';\nCREATE TABLE items (id bigint PRIMARY KEY);\nALTER TABLE items ADD COLUMN note text;\nCREATE INDEX CONCURRENTLY idx_items_note ON items (note);\n",
+    )
+    assert rev.classification == "reversible"
+    assert rev.lock_hazards.is_empty()
+    assert rev.destructive_ops.is_empty()
+    assert !rev.requires_human_approval
+
+    let hazard = classify_sql_migration(
+        "ALTER TABLE items ADD COLUMN owner_id bigint NOT NULL;\nCREATE INDEX idx_items_owner ON items (owner_id);\n",
+    )
+    assert hazard.classification == "opaque"
+    assert hazard.lock_hazards.contains("add_column_not_null_without_default")
+    assert hazard.lock_hazards.contains("create_index_without_concurrently")
+    assert hazard.lock_hazards.contains("missing_lock_timeout")
+    assert hazard.requires_human_approval
+
+    let lossy = classify_sql_migration(
+        "SET lock_timeout = '2s';\nALTER TABLE items DROP COLUMN note;\nALTER TABLE items ALTER COLUMN id TYPE integer;\nDROP TABLE old_items;\n",
+    )
+    assert lossy.classification == "lossy"
+    assert lossy.destructive_ops.contains("drop_column")
+    assert lossy.destructive_ops.contains("alter_column_type")
+    assert lossy.destructive_ops.contains("drop_table")
+    assert lossy.requires_human_approval
+
+    let opaque = classify_sql_migration(
+        "CREATE FUNCTION touch_updated() RETURNS trigger AS $$ BEGIN RETURN NEW; END; $$ LANGUAGE plpgsql;\nCREATE TRIGGER trg_touch BEFORE UPDATE ON items FOR EACH ROW EXECUTE FUNCTION touch_updated();\n",
+    )
+    assert opaque.classification == "opaque"
+    assert opaque.requires_human_approval
+}
+
+test "models serialize cleanly with std.Json" {
+    let diag = Diagnostic {
+        adapter: "blood",
+        rule: "type_mismatch",
+        severity: "error",
+        file: "lib.blood",
+        line: 3,
+        col: 9,
+        message: "bad type",
+        suggestion: "",
+    }
+    let encoded = std.json.encode(diag)
+    let decoded = std.json.decode<Diagnostic>(encoded)?
+    assert decoded.adapter == "blood" && decoded.line == 3 && decoded.rule == "type_mismatch"
+
+    let audit = classify_sql_migration("CREATE TABLE t (id bigint);")
+    let a_json = std.json.encode(audit)
+    let a_dec = std.json.decode<SqlMigrationAudit>(a_json)?
+    assert a_dec.classification == "reversible"
+}
+
+test "Python dominates incidental Tier 1 sources" {
+    assert detect_adapter_for_paths(["a.py", "b.py", "c.pyi", "web.ts"]) == "python_compat"
+}
+
+test "Blood check surfaces top level failures without diagnostics" {
+    for rule in ["workspace_refused", "no_project", "empty_selection"] {
+        let ds = parse_blood_check_json("{\"ok\":false,\"error\":\"$rule\",\"message\":\"refused\"}")
+        assert ds.len() == 1
+        assert ds[0].rule == rule && ds[0].message == "refused" && ds[0].severity == "error"
+    }
+}
+
+test "push checks run the repository Blood binary with the host environment" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let root = std.sys.Env.var("PWD") ?? "."
+        let paths: Vec<str> = ["README.md", "workspace.blood", "pkg/ci_lang/package.blood", "gone.blood",
+            "pkg/ci_lang/adapters.blood", "pkg/ci_lang/sql_formal.blood"]
+        let argv = adapter_cli_argv("blood", root, paths)
+        assert argv.len() == 6 && argv[3] == "--"
+        assert argv[4] == paths[4] && argv[5] == paths[5]
+        assert adapter_cli_argv("blood", root, paths.view_of()[0..4]).len() == 3
+        let result = run_adapter_push_check("blood", root, paths, "", true)
+        assert !result.skipped_missing_tool
+        assert result.ok && result.diagnostics.is_empty()
+        let opaque = run_adapter_push_check("generic_opaque", ".", ["README.md"], "", false)
+        assert opaque.ok && opaque.tier == 2
+    }
+}
+
+test "guardrails ignore unrelated extensions and consume each removal once per file" {
+    for ext in ["md", "cjs", "txt", "json"] {
+        let diff = "+++ b/demo.$ext\n@@ -0,0 +1 @@\n+let x: any = 1; unsafe { }; import \"C\"; catch { _ => 0 }; @unchecked Sendable\n"
+        for adapter in ["blood", "typescript", "rust", "go", "swift"] {
+            assert check_dialect_guardrails(adapter, diff, true).is_empty()
+        }
+    }
+    for ext in ["ts", "tsx", "mts", "cts"] {
+        let diff = "+++ b/demo.$ext\n@@ -1 +1 @@\n+  let x: any\n@@ -8 +8 @@\n-let x: any\n+let x: any\n+++ b/other.$ext\n@@ -0,0 +1 @@\n+let x: any\n"
+        let ds = check_dialect_guardrails("typescript", diff, true)
+        assert ds.len() == 2 && ds[0].line == 8 && ds[1].line == 1
+    }
+}
+
+test "guardrails keep header shaped additions in the current hunk" {
+    let diff = "+++ b/app.ts\n@@ -5,2 +5,3 @@\n keep\n-old\n+++ b/notes.md\n+let x: any\n+++ b/next.ts\n@@ -0,0 +1 @@\n+let y: any\n"
+    let ds = check_dialect_guardrails("typescript", diff, true)
+    assert ds.len() == 2
+    assert ds[0].file == "app.ts" && ds[0].line == 7
+    assert ds[1].file == "next.ts" && ds[1].line == 1
+}
+
+test "guardrails decode git quoted paths for workdir checks" {
+    provide { std.sys.MemFs } {
+        let file = "src/caf\u{e9}.ts"
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.write_text("/repo/$file", "/*\nlet x: any\n*/\nlet y: any\n")?
+        let diff = "+++ \"b/src/caf\\303\\251.ts\"\n@@ -1,0 +2 @@\n+let x: any\n@@ -2,0 +4 @@\n+let y: any\n"
+        let ds = check_dialect_guardrails_in_workdir("typescript", "/repo", diff, true)
+        assert ds.len() == 1 && ds[0].file == file && ds[0].line == 4
+    }
+}
+
+test "TypeScript checks whole any type tokens outside literals and comments" {
+    let diff = "+++ b/app.ts\n@@ -1 +10 @@\n+let a: Company[]\n+let b: anything\n+const c = 'nobody has any role'\n+/* x: any\n+ y: any */\n+const s = \"x: any\" // as any\n+type M = Record<string, any>\n+type F = () => any\n+let x: any\n+let v = x as any\n+type A = any[]\n+type B = string | any\n+type C = X & any\n+// @ts-nocheck\n"
+    let ds = check_dialect_guardrails("typescript", diff, true)
+    assert ds.len() == 8
+    assert ds[0].line == 16 && ds[6].line == 22 && ds[7].rule == "ts_nocheck"
+}
+
+test "TypeScript accepts literal imports and rejects expressions" {
+    let diff = r#"+++ b/app.tsx
+@@ -0,0 +1,8 @@
++const page = import('./Page')
++type X = import("./types").X
++const y = import(`./x`)
++const a = import(name)
++const b = import(`./${name}`)
++const c = import('./' + id)
++const d = import('ok'); import (getName())
++// import(name)
+"#
+    let ds = check_dialect_guardrails("typescript", diff, true)
+    assert ds.len() == 4
+    assert ds[0].rule == "ts_dynamic_import" && ds[0].line == 4 && ds[3].line == 7
+}
+
+test "Blood catch guards inspect each arm and only manifest FFI opt ins" {
+    let diff = r#"+++ b/lib.blood
+@@ -1 +1,15 @@
++let x = f() catch { _ => fail Error.Bad }
++let y = f() catch { e => return e }
++let z = f() catch {
++    _ => {
++        log("return fail")
++        0
++    }
++}
+ let w = f() catch {
++    e => 1
++    Error.Other { .. } => return 0
+ }
++let t = f() catch { e => 0 }
++let s = "allow_ffi: true"
++let dep = Dep { allow_ffi: true }
++++ b/pkg/package.blood
+@@ -0,0 +1,2 @@
++Dep { allow_ffi: false }
++Dep { allow_ffi: true }
+"#
+    let ds = check_dialect_guardrails("blood", diff, true)
+    assert ds.len() == 4
+    assert ds[0].line == 4 && ds[1].line == 10 && ds[2].line == 13
+    assert ds[3].rule == "blood_allow_ffi" && ds[3].line == 2
+}
+
+test "Rust and Go recognize inner attributes unsafe impl and block cgo" {
+    let rs = check_dialect_guardrails("rust", "+++ b/unsafe_mod.rs\n@@ -0,0 +1,2 @@\n+#![allow(dead_code)]\n+unsafe impl Send for Foo {}\n", true)
+    assert rs.len() == 2 && rs[0].rule == "rust_allow_lint" && rs[1].rule == "rust_unisolated_unsafe"
+    let go = check_dialect_guardrails("go", "+++ b/demo.go\n@@ -1 +1,3 @@\n import (\n+  \"C\"\n )\n+var name = \"C\"\n", true)
+    assert go.len() == 1 && go[0].rule == "go_cgo_import" && go[0].line == 2
+}
+
+test "Swift requires package evidence of portability" {
+    let file = "Sources/Calc.swift"
+    let manifest = "let package = Package(name: \"Calc\")"
+    assert extract_static_impact("swift", [file.clone()], [(file.clone(), "import Foundation")]).target_platform == "darwin"
+    for framework in ["SwiftData", "CryptoKit", "Combine", "CoreData", "Metal", "AVFoundation", "OSLog"] {
+        let files = [("Package.swift", manifest.clone()), ("Other.swift", "import $framework")]
+        assert extract_static_impact("swift", [file.clone()], files).target_platform == "darwin"
+    }
+    for marker in ["App.xcodeproj/project.pbxproj", "App.xcworkspace/contents.xcworkspacedata"] {
+        assert extract_static_impact("swift", [file.clone()], [("Package.swift", manifest.clone()), (marker.clone(), "")]).target_platform == "darwin"
+    }
+    assert extract_static_impact("swift", [file.clone()], [("Package.swift", "let package = Package(platforms: [.macOS(.v15)])")]).target_platform == "linux"
+}
+
+test "purity requires complete Blood function signatures and empty effects" {
+    for adapter in ["typescript", "rust", "go", "swift", "generic_opaque", "python_compat"] {
+        assert !extract_static_impact(adapter, ["x"], [("x", "fn f() {}")]).is_pure_static
+    }
+    assert !extract_static_impact("blood", ["x.blood"], []).is_pure_static
+    assert !extract_static_impact("blood", ["x.blood"], [("x.blood", "namespace x")]).is_pure_static
+    let good = "pub fn f(\n) -> str\n needs { \n } { \"needs { foo }\" }\n// needs { foo }"
+    assert extract_static_impact("blood", ["x.blood"], [("x.blood", good.clone())]).is_pure_static
+    let bad = "$good\npriv fn g()\n needs\n {\n custom.Unknown\n } {}"
+    assert !extract_static_impact("blood", ["x.blood"], [("x.blood", bad)]).is_pure_static
+}
+
+test "collision radar receives raw symbol hashes and one shared lane" {
+    let a = extract_static_impact("blood", ["a.blood"], [("a.blood", "pub fn alpha() {}")])
+    let b = extract_static_impact("go", ["other/b.go"], [("other/b.go", "func Beta() {}")])
+    let py = extract_static_impact("python_compat", ["a.py", "b.py"], [])
+    let other = extract_static_impact("generic_opaque", ["z"], [])
+    assert a.signatures_u64.contains(std.hash.fnv1a("alpha"))
+    assert b.signatures_u64.contains(std.hash.fnv1a("Beta"))
+    assert py.signatures_u64 == [std.hash.fnv1a("*")] && py.signatures_u64 == other.signatures_u64
+    assert a.signatures_u64.contains(py.signatures_u64[0]) && b.signatures_u64.contains(py.signatures_u64[0])
+}
+
+test "SQL rejects unrecognized or non additive statements" {
+    for sql in ["", "GRANT ALL ON t TO u", "ALTER TABLE t RENAME TO u", "VACUUM", "UPDATE t SET k=0 WHERE id=9",
+        "DELETE FROM t WHERE k > 5", "ALTER TABLE t ADD COLUMN k float DEFAULT random()",
+        "ALTER TABLE t ADD COLUMN k timestamp DEFAULT now()", "CREATE INDEX idx ON t (k)",
+        "ALTER TABLE t ADD COLUMN k int, RENAME v TO x", "CREATE TABLE x AS SELECT * FROM t"] {
+        let audit = classify_sql_migration(sql)
+        assert audit.classification == "opaque" && audit.requires_human_approval
+    }
+}
+
+test "SQL recognizes destructive heads and unconditional updates or deletes" {
+    for sql in ["DROP/**/TABLE x", "DROP COLUMN k", "DROP SCHEMA s", "DROP MATERIALIZED VIEW v", "DROP VIEW v",
+        "DROP TYPE t", "DROP SEQUENCE s", "DROP FUNCTION f()", "TRUNCATE t", "ALTER TABLE t ALTER k TYPE int",
+        "UPDATE t SET k = 1", "DELETE FROM t WHERE true", "UPDATE t SET k = 0 WHERE (1 = 1)",
+        "DELETE FROM t WHERE 1=1", "UPDATE t SET k=(SELECT 0 FROM u WHERE ok)", "ALTER TABLE t DROP k"] {
+        let audit = classify_sql_migration(sql)
+        assert audit.classification == "lossy" && audit.requires_human_approval
+    }
+}
+
+test "SQL distinguishes escaped and tagged literal bodies from following DDL" {
+    for literal in [r"E'it\'s; DROP TABLE fake;'", r"$tag$it'; DROP TABLE fake;$tag$", r"$$; DROP TABLE fake;$$", "'it''s; DROP TABLE fake;'"] {
+        let safe = "SET lock_timeout = '2s'; ALTER TABLE t ADD COLUMN note text DEFAULT $literal;"
+        assert classify_sql_migration(safe).classification == "reversible"
+        let bad = classify_sql_migration("$safe DROP/*x*/TABLE real;")
+        assert bad.classification == "lossy" && bad.destructive_ops == ["drop_table"]
+    }
+}
+
+test "SQL excludes newly created indexes and NOT VALID checks from lock warnings" {
+    let fresh = classify_sql_migration("CREATE TABLE public.t(k int); CREATE UNIQUE INDEX ix ON public.t(k);")
+    assert fresh.classification == "reversible" && !fresh.requires_human_approval
+    let check = classify_sql_migration("SET LOCAL lock_timeout TO '2s'; SET statement_timeout = '2min'; ALTER TABLE t ADD CONSTRAINT chk CHECK (k IS NOT NULL) NOT VALID;")
+    assert check.classification == "reversible" && check.lock_hazards.is_empty()
+    let zero_us = classify_sql_migration("SET lock_timeout = '0us'; ALTER TABLE t ADD COLUMN note text;")
+    assert zero_us.lock_hazards.contains("missing_lock_timeout") && zero_us.requires_human_approval
+}
+
+test "Everystate 0.4.14 pass invariant and deadlock fixtures" {
+    let pass = r#"{"status":"ok","generated":3,"distinct":2,"queue":0,"depth":2}"#
+    let ok = parse_everystate_json(pass, "LangFixture.tla")
+    assert ok.ok && ok.states_distinct == 2 && ok.counterexample.is_empty() && ok.raw_json == pass
+    let trace = r#"[{"action":null,"state":{"x":"0"}},{"action":"Next","state":{"x":"1"}}]"#
+    for raw in [r#"{"status":"invariant","name":"Bound","generated":2,"distinct":2,"queue":0,"depth":2,"trace":[{"action":null,"state":{"x":"0"}},{"action":"Next","state":{"x":"1"}}]}"#,
+        r#"{"status":"deadlock","generated":2,"distinct":2,"queue":0,"depth":2,"trace":[{"action":null,"state":{"x":"0"}},{"action":"Next","state":{"x":"1"}}]}"#] {
+        let error = parse_everystate_json(raw, "LangFixture.tla")
+        assert !error.ok && error.states_distinct == 2 && error.counterexample == trace && error.raw_json == raw
+    }
+    assert !parse_everystate_json("{}", "missing").ok
+}
+
+test "Everystate missing binary reports a clean skip" {
+    provide { netffi.RawNet } {
+        let missing = run_everystate_binary("/nonexistent/ichor-ci-lang-everystate", "missing.tla", "missing.cfg")
+        assert missing.skipped_missing_binary && missing.ok && missing.spec_path == "missing.tla"
+        assert missing.raw_json.is_empty() && missing.counterexample.is_empty() && missing.states_distinct == 0
+    }
+}
+
+test "adapter child receives tool settings without the parent secret" {
+    provide { std.sim.SimEnvStore(), std.sim.SimSysEnv, netffi.RawNet } {
+        std.sim.EnvCtrl.set("BLOOD_DB", "/ci-test-db")
+        std.sim.EnvCtrl.set("CI_LANG_TEST_SECRET", "parent-only")
+        assert std.sys.Env.var("CI_LANG_TEST_SECRET") == .Some("parent-only")
+        let child = exec_adapter(["/usr/bin/env"], "")?
+        let output = std.text.from_utf8_lossy(child.stdout)
+        assert child.exit_code == 0 && output.contains("BLOOD_DB=/ci-test-db")
+        assert !output.contains("CI_LANG_TEST_SECRET") && !output.contains("parent-only")
+    }
+}
+
+test "Blood binary prefers override then PATH then default then latest installed toolchain" {
+    provide { std.sim.SimEnvStore(), std.sim.SimSysEnv, std.sys.MemFs } {
+        std.sim.EnvCtrl.set("HOME", "/home")
+        let root = "/home/.blood"
+        assert blood_binary() == "blood"
+        for version in ["v1.2.10", "v1.2.9", "v1.1.21"] {
+            let dir = "$root/toolchains/$version"
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.write_text("$dir/blood", "")?
+        }
+        std.sys.Fs.make_dir_all("$root/toolchains/v2.0.0")?
+        assert blood_binary() == "$root/toolchains/v1.2.10/blood"
+        std.sys.Fs.symlink("toolchains/v1.2.9", "$root/default")?
+        assert blood_binary() == "$root/default/blood"
+        std.sys.Fs.make_dir_all("/bin")?
+        std.sys.write_text("/bin/blood", "")?
+        std.sim.EnvCtrl.set("PATH", "/missing:/bin")
+        assert blood_binary() == "/bin/blood"
+        std.sys.write_text("/override", "")?
+        std.sim.EnvCtrl.set("BLOOD_BIN", "/override")
+        assert blood_binary() == "/override"
+    }
+}
+
+test "TypeScript preserves type context across comments and skips multiline literal text" {
+    let diff = r#"+++ b/view.ts
+@@ -0,0 +1,8 @@
++const text = `
++let x: any
++import(name)
++`
++const real: /* more */
++    any = value
++const page = import( /* view */
++   './Page')
+"#
+    let ds = check_dialect_guardrails("typescript", diff, true)
+    assert ds.len() == 1 && ds[0].rule == "ts_no_any" && ds[0].line == 6
+}
+
+test "guardrails notice changed arguments and catch bodies under context lines" {
+    let ts = "+++ b/app.ts\n@@ -3,3 +3,3 @@\n const mod = import(\n-'./Page'\n+moduleName\n )\n"
+    let ds = check_dialect_guardrails("typescript", ts, true)
+    assert ds.len() == 1 && ds[0].rule == "ts_dynamic_import" && ds[0].line == 4
+    let dep = "+++ b/package.blood\n@@ -1,2 +1,2 @@\n allow_ffi:\n-false\n+ true\n"
+    let ffi = check_dialect_guardrails("blood", dep, true)
+    assert ffi.len() == 1 && ffi[0].rule == "blood_allow_ffi" && ffi[0].line == 2
+    let arm = "+++ b/lib.blood\n@@ -1,4 +1,4 @@\n let x = f() catch {\n     e => {\n-        return 1\n+        log(e)\n     }\n }\n"
+    let catches = check_dialect_guardrails("blood", arm, true)
+    assert catches.len() == 1 && catches[0].line == 3
+}
+
+test "impact keeps concrete module and symbol signatures alongside the common lane" {
+    let impact = extract_static_impact("blood", ["x.blood"], [("x.blood", "namespace demo.core\npub fn Read() {}")])
+    assert wildcard_lane_sig64() == std.hash.fnv1a("*")
+    assert impact.signatures_u64.contains(wildcard_lane_sig64())
+    assert impact.signatures_u64.contains(std.hash.fnv1a("demo.core"))
+    assert impact.signatures_u64.contains(std.hash.fnv1a("Read"))
+    assert !impact.signatures_u64.contains(std.hash.fnv1a("."))
+    let go = extract_static_impact("go", ["x.go"], [("x.go", "package demo\nfunc Read() {}")])
+    assert go.signatures_u64.contains(std.hash.fnv1a("demo"))
+}
+
+test "truncated hunks recognize bare import paths and unhandled catch arms" {
+    let go = check_dialect_guardrails("go", "+++ b/a.go\n@@ -8 +8,3 @@\n+ \"unsafe\"\n+ \"C\"\n+ var text = \"C\"\n", true)
+    assert go.len() == 2 && go[0].line == 8 && go[1].line == 9
+    let blood = check_dialect_guardrails("blood", "+++ b/a.blood\n@@ -6 +6,4 @@\n+ _ => 0\n+ e => return 0\n+ other => fail Error.Bad\n+ err => 1\n", false)
+    assert blood.len() == 2 && blood[0].line == 6 && blood[1].line == 9
+    assert blood[1].severity == "warning"
+    assert check_dialect_guardrails("blood", "+++ b/a.blood\n@@ -2 +2,3 @@\n match value {\n+ _ => 0\n }\n", true).is_empty()
+}
+
+test "TypeScript directives count on added block comment continuation lines" {
+    let diff = "+++ b/a.ts\n@@ -4,2 +4,6 @@\n /* @ts-ignore\n+ * @ts-ignore\n+ @ts-expect-error\n+ @ts-nocheck\n+ eslint-disable */ const s = 'eslint-disable'\n let x = 0\n"
+    let ds = check_dialect_guardrails("typescript", diff, true)
+    assert ds.len() == 4
+    assert ds[0].rule == "ts_ignore" && ds[0].line == 5
+    assert ds[1].rule == "ts_expect_error" && ds[2].rule == "ts_nocheck"
+    assert ds[3].rule == "eslint_disable" && ds[3].line == 8
+}
+
+test "TypeScript any requires a type position and excludes names and keyof" {
+    let prefix = "+++ b/a.ts\n@@ -0,0 +1 @@\n+"
+    for code in ["type Loose = any", "value satisfies any", "type T = (any)", "type F = (any) => void",
+        "let x: (any)", "foo as (any)", "x satisfies (any)", "type T = /* type */ any", "Array<any>"] {
+        let ds = check_dialect_guardrails("typescript", "$prefix$code\n", true)
+        assert ds.len() == 1 && ds[0].rule == "ts_no_any"
+    }
+    for code in ["const obj = { all: 1, any: 2 }", "import { all, any } from 'ramda'", "export { x as any }",
+        "import type { x as any } from 'm'", "type K = keyof any", "type K = keyof any[]", "fn(any)", "fn(all, any)", "fn(a < b, any)",
+        "const v = any", "const v = (any)", "const xs = [any, 1]", "a < b && obj.any > b"] {
+        assert check_dialect_guardrails("typescript", "$prefix$code\n", true).is_empty()
+    }
+}
+
+test "TypeScript any in generic arguments constraints defaults and tuples" {
+    let prefix = "+++ b/a.ts\n@@ -0,0 +1 @@\n+"
+    for code in ["new Map<string, any>()", "class App extends React.Component<Props, any> {}",
+        "useReducer<State, any>(fn)", "function f<T = any>() {}", "const f = <T extends any>(x: T) => x",
+        "type Pair = [string, any]", "let pair: [any, number]", "new Map<Array<string>, any>()",
+        "mapWith<State, any, () => void>(fn)", "type Pair = readonly [string, any]"] {
+        let ds = check_dialect_guardrails("typescript", "$prefix$code\n", true)
+        assert ds.len() == 1 && ds[0].rule == "ts_no_any"
+    }
+    for code in ["const values = [first, any]", "fn(a < b, any)", "function f(x = any) {}"] {
+        assert check_dialect_guardrails("typescript", "$prefix$code\n", true).is_empty()
+    }
+}
+
+test "Rust borrowed and compared quote characters leave unsafe visible" {
+    for code in ["let q = &'\"'; unsafe { hidden() }", "if c<'\"' { unsafe { hidden() } }"] {
+        let ds = check_dialect_guardrails("rust", "+++ b/lib.rs\n@@ -0,0 +1 @@\n+$code\n", true)
+        assert ds.len() == 1 && ds[0].rule == "rust_unisolated_unsafe"
+    }
+}
+
+test "Rust lifetime ticks leave unsafe visible and attributes include expect and cfg_attr" {
+    let diff = r#"+++ b/lib.rs
+@@ -0,0 +1,9 @@
++let s: &'static str = unsafe { read() };
++fn take<'a>(s: &'a str) { unsafe { read() } }
++let chars = ['a', '\n', '\'']; let msg = "unsafe";
++#[expect(dead_code)]
++#[cfg_attr(all(), allow(unused))]
++#[cfg_attr(test,
++    allow(dead_code))]
++#[cfg_attr(all(), derive(Clone))]
++fn allow() {}
+"#
+    let ds = check_dialect_guardrails("rust", diff, true)
+    assert ds.len() == 5
+    assert ds[0].rule == "rust_unisolated_unsafe" && ds[0].line == 1 && ds[1].line == 2
+    assert ds[2].rule == "rust_allow_lint" && ds[2].line == 4
+    assert ds[3].line == 5 && ds[4].rule == "rust_allow_lint"
+}
+
+test "Blood ignores catch examples in triple and raw strings and resumes after the delimiter" {
+    let diff = "+++ b/a.blood\n@@ -0,0 +1,7 @@\n+let s = \"\"\"\n+ f() catch { _ => 0 }\n+\"\"\"\n+let t = r##\"\n+\"# f() catch { e => 0 }\n+\"##\n+let x = f() catch { err => 0 }\n"
+    let ds = check_dialect_guardrails("blood", diff, true)
+    assert ds.len() == 1 && ds[0].rule == "blood_silent_catch" && ds[0].line == 7
+}
+
+test "Blood guard accepts the complete ci_lang test source as additions" {
+    provide { std.sys.Host } {
+        let source = std.sys.Fs.read_text("pkg/ci_lang/ci_lang_tests.blood")?
+        let additions = source.replace("\n", "\n+")
+        let diff = "+++ b/pkg/ci_lang/ci_lang_tests.blood\n@@ -0,0 +1 @@\n+$additions"
+        assert check_dialect_guardrails("blood", diff, true).is_empty()
+    }
+}
+
+test "Blood purity checks layer effects across header lines" {
+    for header in ["pub layer Foo: Bar needs { std.sys.Fs }", "layer Foo: Bar\n needs\n { std.sys.Fs }"] {
+        let file = "pub fn id() {}\n$header { fn run() {} }"
+        assert !extract_static_impact("blood", ["x.blood"], [("x.blood", file)]).is_pure_static
+    }
+    let pure = "pub layer Foo: Bar\n needs {} { fn run() {} }"
+    assert extract_static_impact("blood", ["x.blood"], [("x.blood", pure)]).is_pure_static
+}
+
+test "Swift routing uses framework imports and actual project or manifest declarations" {
+    let manifest = "// platforms: [.macOS(.v15)]\nlet package = Package(name: \"Security\")"
+    let code = "// Network Security macOS\n/*\nimport Vision\n*/\nlet text = \"\"\"\nimport AppKit\n\"\"\"\nstruct Network {}\nlet platforms = \"import Metal\""
+    let files = [("Package.swift", manifest.clone()), ("Lib.swift", code)]
+    assert extract_static_impact("swift", ["Lib.swift", "notes.xcodeproj.txt"], files).target_platform == "linux"
+    for framework in ["Vision", "Security", "Network"] {
+        let src = [("Package.swift", manifest.clone()), ("Lib.swift", "  import $framework // live")]
+        assert extract_static_impact("swift", ["Lib.swift"], src).target_platform == "darwin"
+    }
+    assert extract_static_impact("swift", ["App.xcworkspace"], files).target_platform == "darwin"
+    let apple = "let package = Package(\n platforms: [.iOS(.v16)])"
+    assert extract_static_impact("swift", ["Package.swift"], [("Package.swift", apple)]).target_platform == "darwin"
+}
+
+test "Swift checks only Apple mobile platforms inside the package platform list" {
+    for platform in ["iOS", "tvOS", "watchOS", "visionOS"] {
+        let manifest = "let package = Package(platforms:\n  [.macOS(.v15),\n   .$platform(.v1)])"
+        assert extract_static_impact("swift", ["Package.swift"], [("Package.swift", manifest)]).target_platform == "darwin"
+    }
+    let portable = "let package = Package(platforms: [.macOS(.v15)])\nlet other = Platform.iOS"
+    assert extract_static_impact("swift", ["Package.swift"], [("Package.swift", portable)]).target_platform == "linux"
+}
+
+test "Swift recognizes framework imports with attributes access and declaration kinds" {
+    for code in ["@preconcurrency import AVFoundation", "public import AppKit", "import struct SwiftUI.Color",
+        "@testable internal import class UIKit.UIViewController"] {
+        let files = [("Package.swift", "let package = Package(name: \"Demo\")"), ("Lib.swift", code.clone())]
+        assert extract_static_impact("swift", ["Lib.swift"], files).target_platform == "darwin"
+    }
+}
+
+test "SQL zero timeouts with padding spaces or units do not protect table changes" {
+    for value in ["0", "'0'", "'0ms'", "'0s'", "\"0\"", "\"0ms\"", "\"0s\"",
+        "'0min'", "'00'", "00", "'0 ms'", "'00 h'", "' 0d '", "'0.0 s'", "E'000ms'"] {
+        let audit = classify_sql_migration("SET lock_timeout = '2s'; SET LOCAL lock_timeout TO $value; ALTER TABLE x ADD COLUMN k int;")
+        assert audit.lock_hazards.contains("missing_lock_timeout") && audit.requires_human_approval
+    }
+    for value in ["'10ms'", "'01 min'", "10", "'0.5 s'"] {
+        assert classify_sql_migration("SET lock_timeout = $value; ALTER TABLE x ADD COLUMN k int;").lock_hazards.is_empty()
+    }
+}
+
+test "SQL transaction wrappers preserve the enclosed migration classification" {
+    for opener in ["BEGIN", "BEGIN TRANSACTION", "START TRANSACTION"] {
+        let fresh = classify_sql_migration("$opener; CREATE TABLE x(k int); COMMIT;")
+        assert fresh.classification == "reversible" && !fresh.requires_human_approval
+        assert classify_sql_migration("$opener; DROP TABLE x; COMMIT;").classification == "lossy"
+        assert classify_sql_migration("$opener; VACUUM; COMMIT;").classification == "opaque"
+    }
+}
+
+test "workdir checks only added Go imports and Blood catch arms with distant context" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.write_text("/src/demo.go", "package demo\nimport (\n \"C\"\n \"fmt\"\n \"os\"\n \"io\"\n ptr \"unsafe\"\n)\nvar data = []string{\n \"C\",\n}\n")?
+        let go = "+++ b/demo.go\n@@ -7 +7 @@\n+ ptr \"unsafe\"\n@@ -10 +10 @@\n+ \"C\",\n"
+        let imports = check_dialect_guardrails_in_workdir("go", "/src", go, true)
+        assert imports.len() == 1 && imports[0].rule == "go_unsafe_import" && imports[0].line == 7
+        let at_root = check_dialect_guardrails_in_workdir("go", "/", go.replace("b/demo.go", "b/src/demo.go"), true)
+        assert at_root.len() == 1 && at_root[0].line == 7
+        let src = "let x = f() catch {\n Err.A => 1\n Err.B => 2\n Err.C => 3\n Err.D => 4\n e => {\n  log(e)\n  0\n }\n}\nmatch value {\n _ => 0\n}\n"
+        std.sys.write_text("/src/demo.blood", src)?
+        let diff = "+++ b/demo.blood\n@@ -7 +7 @@\n- return 0\n+  log(e)\n@@ -12 +12 @@\n+ _ => 0\n"
+        let arms = check_dialect_guardrails_in_workdir("blood", "/src", diff, false)
+        assert arms.len() == 1 && arms[0].line == 7 && arms[0].severity == "warning"
+        let fallback = check_dialect_guardrails_in_workdir("blood", "", diff, true)
+        assert fallback.len() == 1 && fallback[0].line == 12
+    }
+}
+
+test "workdir guard preserves multiline string and comment context between hunks" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/src")?
+        let code = "let s = r#\"\nabc\nabc\nabc\nabc\nf() catch { _ => 0 }\n\"#\nlet y = f() catch { e => 1 }\n"
+        std.sys.write_text("/src/a.blood", code)?
+        let diff = "+++ b/a.blood\n@@ -6 +6 @@\n+f() catch { _ => 0 }\n@@ -8 +8 @@\n+let y = f() catch { e => 1 }\n"
+        let ds = check_dialect_guardrails_in_workdir("blood", "/src", diff, true)
+        assert ds.len() == 1 && ds[0].line == 8
+        std.sys.write_text("/src/app.ts", "/*\n@ts-nocheck\nx\ny\nz\n@ts-ignore\n*/\n")?
+        let ts = check_dialect_guardrails_in_workdir("typescript", "/src", "+++ b/app.ts\n@@ -6 +6 @@\n+@ts-ignore\n", true)
+        assert ts.len() == 1 && ts[0].rule == "ts_ignore" && ts[0].line == 6
+    }
+}

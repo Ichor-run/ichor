@@ -1,0 +1,792 @@
+namespace ci_graph
+
+priv fn fixture(mut s: GraphStore) needs { std.sys.Fs, netffi.RawNet } fails { Error } {
+    let leaf = s.upsert_node(GraphNode { repo_id: "r", adapter: "blood", name: "leaf", file_path: "leaf.blood", content_digest: sha("v1")?, sig64: std.u64.MAX })?
+    let mid = s.upsert_node(GraphNode { repo_id: "r", adapter: "blood", name: "mid", file_path: "mid.blood", content_digest: "v2" })?
+    let side = s.upsert_node(GraphNode { repo_id: "r", adapter: "blood", name: "side", file_path: "side.blood", content_digest: "v3" })?
+    for (a, b) in [(mid, leaf), (leaf, mid), (mid, side)] {
+        let _ = s.upsert_edge(GraphEdge { repo_id: "r", from_node_id: a, to_node_id: b })?
+    }
+    for name in ["pure", "io", "unrelated"] {
+        let test_id = s.upsert_node(GraphNode { repo_id: "r", adapter: "blood", kind: "test", name: name.clone(), file_path: "$name.blood", content_digest: name.clone(), is_pure: name != "io" })?
+        if name != "unrelated" {
+            let _ = s.upsert_edge(GraphEdge { repo_id: "r", from_node_id: test_id, to_node_id: mid, kind: "tests" })?
+        }
+    }
+}
+
+priv fn impact(mut s: GraphStore) -> ImpactQueryResult needs { std.sys.Fs, netffi.RawNet } fails { Error } {
+    compute_reverse_impact(mut s, "r", "blood", ["leaf.blood"], [("leaf.blood", "v1")], "env", 3, 1)?
+}
+
+priv fn green(mut s: GraphStore, target: str) -> VerdictCert needs { std.sys.Fs, netffi.RawNet } fails { Error } {
+    let cert = VerdictCert { repo_id: "r", check_id: 3, target_id: target.clone(), env_hash: "env",
+        input_digest: compute_input_digest(mut s, "r", target)?, outcome: "pass", tree_sha: "tree" }
+    cert.id = s.store_cert(cert)?
+    cert
+}
+
+test "WAL reverse closure handles cycles, unrelated tests and full unsigned signatures" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let db = d.join("graph.db")?
+        {
+            let s = GraphStore.open_and_migrate(db)?
+            defer s.close()
+            fixture(mut s)?
+            assert std.sys.Fs.exists("$db-wal")?
+        }
+        let s = GraphStore.open_and_migrate(db)?
+        defer s.close()
+        let result = impact(mut s)?
+        assert !result.widened_full_suite && result.affected_nodes.len() == 4
+        assert result.affected_tests.len() == 2 && result.must_run_tests.len() == 2
+        assert result.affected_tests.contains("pure") && result.affected_tests.contains("io")
+        assert result.collision_sigs_u64.contains(std.u64.MAX)
+        assert result.collision_sigs_u64.contains(ci_lang.compute_tango_sig64("pure"))
+        assert !result.collision_sigs_u64.contains(ci_lang.compute_tango_sig64("side"))
+        let stats = s.get_graph_stats("r")?
+        assert stats.node_count == 6 && stats.edge_count == 5
+        assert s.get_graph_stats("other")?.node_count == 0
+    }
+}
+
+test "only pure green exact keys are reusable and a sibling dependency invalidates the digest" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        fixture(mut s)?
+        let cert = green(mut s, "pure")?
+        let io = green(mut s, "io")?
+        let result = impact(mut s)?
+        assert result.reusable_certs.len() == 1 && result.reusable_certs[0].id == cert.id
+        assert result.must_run_tests.len() == 1 && result.must_run_tests[0] == "io"
+        assert !s.revalidate_cert(io)?
+        assert s.revalidate_cert(cert)?
+        let keys: Vec<(str, i64, i64)> = [("other", 3, 1), ("env", 4, 1), ("env", 3, 2)]
+        for (env, check_id, policy) in keys {
+            let miss = compute_reverse_impact(mut s, "r", "blood", ["leaf.blood"], [("leaf.blood", "v1")], env, check_id, policy)?
+            assert !miss.widened_full_suite && miss.reusable_certs.is_empty()
+        }
+        let _ = s.upsert_node(GraphNode { repo_id: "r", adapter: "blood", name: "side", file_path: "side.blood", content_digest: "new" })?
+        assert compute_input_digest(mut s, "r", "pure")? != cert.input_digest
+        assert !s.revalidate_cert(cert)?
+        assert impact(mut s)?.reusable_certs.is_empty()
+        let fresh = green(mut s, "pure")?
+        fresh.outcome = "fail"
+        let _ = s.store_cert(fresh)?
+        assert impact(mut s)?.reusable_certs.is_empty()
+    }
+}
+
+test "epoch invalidation is per repo and retains history" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        fixture(mut s)?
+        let cert = green(mut s, "pure")?
+        assert s.bump_epoch("other", 8)? == 1 && s.revalidate_cert(cert)?
+        assert s.bump_epoch("r", 9)? == 1 && !s.revalidate_cert(cert)?
+        assert s.bump_epoch("r", 10)? == 2
+        let stats = s.get_graph_stats("r")?
+        assert stats.cert_count == 1 && stats.active_epsilon == 2
+        assert impact(mut s)?.reusable_certs.is_empty()
+    }
+}
+
+test "tier two, unindexed files and stale source always widen" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        fixture(mut s)?
+        let _ = green(mut s, "pure")?
+        let opaque = compute_reverse_impact(mut s, "r", "python", ["a.py"], [], "env", 3, 1)?
+        assert opaque.tier == 2 && opaque.widened_full_suite && opaque.reusable_certs.is_empty()
+        let missing = compute_reverse_impact(mut s, "r", "blood", ["leaf.blood", "new.blood"], [("leaf.blood", "v1"), ("new.blood", "v0")], "env", 3, 1)?
+        assert missing.widened_full_suite && missing.collision_sigs_u64.contains(ci_lang.wildcard_lane_sig64())
+        let dirty = compute_reverse_impact(mut s, "r", "blood", ["leaf.blood"], [("leaf.blood", "pub fn f() { vendor.call() }")], "env", 3, 1)?
+        assert dirty.widened_full_suite && dirty.reusable_certs.is_empty()
+    }
+}
+
+test "one canary mismatch persists a report and disables the repo across reopen" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let db = d.join("graph.db")?
+        {
+            let s = GraphStore.open_and_migrate(db)?
+            defer s.close()
+            fixture(mut s)?
+            let cert = green(mut s, "pure")?
+            let clean = evaluate_canary_run(mut s, "r", "tip", [("pure", "pass")], [cert.clone()], 4)?
+            assert clean.total_checked == 1 && clean.mismatches == 0
+            assert !s.get_graph_stats("r")?.reuse_disabled && s.get_graph_stats("r")?.active_epsilon == 0
+            let bad = evaluate_canary_run(mut s, "r", "tip", [("pure", "fail")], [cert.clone()], 5)?
+            assert bad.id > clean.id && bad.total_checked == 1 && bad.mismatches == 1
+            assert bad.details_json.contains("pure") && bad.disabled_adapters_json.contains("blood")
+            assert !s.revalidate_cert(cert)?
+        }
+        let s = GraphStore.open_and_migrate(db)?
+        defer s.close()
+        let stats = s.get_graph_stats("r")?
+        assert stats.reuse_disabled && stats.last_canary_mismatches == 1
+        assert impact(mut s)?.widened_full_suite && !s.get_graph_stats("other")?.reuse_disabled
+    }
+}
+
+test "Blood module deps and signatures follow native map output" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        let payload = """
+{"modules":[],"deps":[{"from":"pkg/web","to":"pkg/lib","count":4}],"sigs":[
+{"name":"lib.add","file":"pkg/lib/a.blood","module":"pkg/lib","kind":"fn","sig":"pub fn add() -> i64"},
+{"name":"web.check","file":"pkg/web/a_tests.blood","module":"pkg/web","kind":"test"}],"cycles":[],"skipped":0}
+"""
+        ingest_blood_map_json(mut s, "r", payload, 3)?
+        ingest_blood_map_json(mut s, "r", payload, 4)?
+        let stats = s.get_graph_stats("r")?
+        assert stats.node_count == 6 && stats.edge_count == 5
+        let result = compute_reverse_impact(mut s, "r", "blood", ["pkg/lib/a.blood"], [("pkg/lib/a.blood", "pub fn add() -> i64 { 1 }")], "env", 3, 1)?
+        assert !result.widened_full_suite && result.affected_nodes.contains("pkg/lib/a.blood")
+        assert result.affected_nodes.contains("pkg/web") && result.must_run_tests.contains("web.check")
+    }
+}
+
+test "Go list uses streamed package documents with relative source paths and test imports" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        ingest_blood_map_json(mut s, "r", """
+{"ImportPath":"example.org/m/lib","Dir":"/src/lib","Module":{"Dir":"/src"},"GoFiles":["lib.go"]}
+{
+ "ImportPath":"example.org/m/web","Dir":"/src/web","Module":{"Dir":"/src"},
+ "Imports":["example.org/m/lib"],"GoFiles":["web.go"],"TestGoFiles":["web_test.go"]
+}
+""", 1)?
+        let result = compute_reverse_impact(mut s, "r", "go", ["lib/lib.go"], [("lib/lib.go", "package lib")], "env", 1, 1)?
+        assert result.affected_nodes.contains("example.org/m/web")
+        assert result.must_run_tests.contains("web/web_test.go")
+    }
+}
+
+test "generic graph local IDs remap across repos and malformed replacements roll back" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        let hash = sha("a")?
+        let payload = """
+{"adapter":"typescript","nodes":[
+{"id":11,"name":"lib","file_path":"lib.ts","content_digest":"$hash"},
+{"id":12,"name":"suite","kind":"test","file_path":"lib.test.ts","content_digest":"b","is_pure":true}],
+"edges":[{"from_node_id":12,"to_node_id":11,"kind":"tests"}]}
+"""
+        for repo in ["one", "two"] { ingest_blood_map_json(mut s, repo, payload, 2)? }
+        let invalid = payload.replace("11,\"kind\"", "99,\"kind\"")
+        assert (try ingest_blood_map_json(mut s, "one", invalid, 3)).is_err()
+        for repo in ["one", "two"] {
+            let result = compute_reverse_impact(mut s, repo, "typescript", ["lib.ts"], [("lib.ts", "a")], "env", 1, 1)?
+            assert !result.widened_full_suite && result.must_run_tests.contains("suite")
+            assert s.get_graph_stats(repo)?.edge_count == 1
+        }
+    }
+}
+
+test "static indexing covers all five adapters and unresolved imports widen" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        for (adapter, file, src) in [
+            ("blood", "lib.blood", "namespace math\npub fn Add() {}"),
+            ("typescript", "lib.ts", "export function Add() {}"),
+            ("rust", "lib.rs", "pub fn Add() {}"),
+            ("go", "lib.go", "package math\nfunc Add() {}"),
+            ("swift", "lib.swift", "public func Add() {}"),
+        ] {
+            ingest_tier1_file_edges(mut s, "r", adapter, file, src, 1)?
+            let result = compute_reverse_impact(mut s, "r", adapter, [file.clone()], [(file.clone(), src.clone())], "e", 1, 1)?
+            assert !result.widened_full_suite && result.affected_nodes.contains("Add")
+        }
+        let code = "import { Add } from './lib'\nexport function Call() { Add() }"
+        ingest_tier1_file_edges(mut s, "r", "typescript", "client.ts", code, 2)?
+        let res = compute_reverse_impact(mut s, "r", "typescript", ["lib.ts"], [("lib.ts", "export function Add() {}")], "e", 1, 1)?
+        assert res.affected_nodes.contains("Call")
+        ingest_tier1_file_edges(mut s, "r", "typescript", "client.ts", "import { Missing } from 'absent'", 3)?
+        let unknown = compute_reverse_impact(mut s, "r", "typescript", ["client.ts"], [("client.ts", "import { Missing } from 'absent'")], "e", 1, 1)?
+        assert unknown.widened_full_suite
+        let replaced = compute_reverse_impact(mut s, "r", "typescript", ["lib.ts"], [("lib.ts", "export function Add() {}")], "e", 1, 1)?
+        assert replaced.reason == "unresolved_graph_edges" && !replaced.affected_nodes.contains("Call")
+    }
+}
+
+test "incremental replacement keeps incoming edges, rejects other repos and invalidates removed dependencies" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        fixture(mut s)?
+        let cert = green(mut s, "pure")?
+        let other = s.upsert_node(GraphNode { repo_id: "other", adapter: "blood", name: "side", file_path: "side.blood", content_digest: "foreign" })?
+        let node = GraphNode { id: 100, repo_id: "r", adapter: "blood", name: "side", file_path: "side.blood", content_digest: "changed" }
+        let edge = GraphEdge { repo_id: "r", from_node_id: 100, to_node_id: other }
+        assert (try s.replace_file("r", "side.blood", [node.clone()], [edge])).is_err()
+        assert compute_input_digest(mut s, "r", "pure")? == cert.input_digest
+        s.replace_file("r", "side.blood", [node.clone()], [])?
+        let side = s.upsert_node(node)?
+        assert s.reverse_edges("r", side)?.len() == 1
+        assert s.reverse_edges("other", side)?.is_empty()
+        assert impact(mut s)?.reusable_certs.is_empty()
+        s.replace_file("r", "side.blood", [], [])?
+        assert impact(mut s)?.widened_full_suite
+    }
+}
+
+test "different insertion order yields the same digest and changed test code invalidates it" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        for repo in ["a", "b"] {
+            let target = s.upsert_node(GraphNode { repo_id: repo.clone(), adapter: "go", file_path: "t.go", name: "test", kind: "test", is_pure: true, content_digest: "x" })?
+            let names: Vec<str> = if repo == "a" { ["x", "y"] } else { ["y", "x"] }
+            for sym in names {
+                let id = s.upsert_node(GraphNode { repo_id: repo.clone(), adapter: "go", file_path: "$sym.go", name: sym.clone(), content_digest: sym.clone() })?
+                let _ = s.upsert_edge(GraphEdge { repo_id: repo.clone(), from_node_id: target, to_node_id: id })?
+            }
+        }
+        let first = compute_input_digest(mut s, "a", "test")?
+        assert first.len() == 64 && first == compute_input_digest(mut s, "b", "test")?
+        let _ = s.upsert_node(GraphNode { repo_id: "a", adapter: "go", file_path: "t.go", name: "test", kind: "test", is_pure: true, content_digest: "updated" })?
+        assert first != compute_input_digest(mut s, "a", "test")?
+    }
+}
+
+test "canary ignores reds and fails closed for missing or conflicting clean outcomes" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        fixture(mut s)?
+        let cert = green(mut s, "pure")?
+        let red = VerdictCert { repo_id: "r", target_id: "io", outcome: "fail" }
+        let first = evaluate_canary_run(mut s, "r", "rev1", [], [cert.clone(), red], 1)?
+        assert first.total_checked == 1 && first.mismatches == 1
+        assert s.get_graph_stats("r")?.reuse_disabled
+        s.set_reuse_disabled("r", false, "", 2)?
+        let second = evaluate_canary_run(mut s, "r", "rev2", [("pure", "fail"), ("pure", "pass")], [cert.clone()], 3)?
+        assert second.mismatches == 1 && s.get_graph_stats("r")?.reuse_disabled
+        let third = evaluate_canary_run(mut s, "r", "rev3", [("pure", "pass")], [cert.clone()], 4)?
+        assert third.mismatches == 0 && s.get_graph_stats("r")?.reuse_disabled
+    }
+}
+
+test "unresolved native imports and dynamic TypeScript imports require the full suite" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        ingest_blood_map_json(mut s, "r", """
+{"ImportPath":"client","Dir":"src","GoFiles":["main.go"],"Imports":["absent"]}
+""", 1)?
+        let go = compute_reverse_impact(mut s, "r", "go", ["src/main.go"], [("src/main.go", "package main")], "env", 1, 1)?
+        assert go.widened_full_suite
+        ingest_tier1_file_edges(mut s, "ts", "typescript", "dyn.ts", "export function get(name: string) { return import(name) }", 2)?
+        let dynamic = compute_reverse_impact(mut s, "ts", "typescript", ["dyn.ts"], [("dyn.ts", "export function get(name: string) { return import(name) }")], "env", 1, 1)?
+        assert dynamic.widened_full_suite
+    }
+}
+
+test "static Tier-1 imports connect consuming files to the indexed module" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        for (adapter, lib, source, file, consumer) in [
+            ("blood", "calc.blood", "namespace calc\npub fn Add() {}", "client.blood", "namespace client\npub fn Call() { calc.Add() }"),
+            ("rust", "calc.rs", "pub fn Add() {}", "client.rs", "use crate::calc::Add;\npub fn Call() { Add() }"),
+            ("swift", "Sources/Calc/lib.swift", "public func Add() {}", "Sources/Client/lib.swift", "import Calc\npublic func Call() { Add() }"),
+            ("go", "calc/lib.go", "package calc\nfunc Add() {}", "client/lib.go", "package client\nimport (\n    \"calc\"\n)\nfunc Call() { calc.Add() }"),
+        ] {
+            ingest_tier1_file_edges(mut s, "r", adapter, lib, source, 1)?
+            ingest_tier1_file_edges(mut s, "r", adapter, file, consumer, 2)?
+            let result = compute_reverse_impact(mut s, "r", adapter, [lib.clone()], [(lib.clone(), source.clone())], "env", 1, 1)?
+            assert !result.widened_full_suite && result.affected_nodes.contains("Call")
+            assert result.collision_sigs_u64.contains(ci_lang.compute_tango_sig64("Call"))
+        }
+    }
+}
+
+test "repo snapshot remaps edge endpoints and replaces only the requested repo" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        fixture(mut s)?
+        let a = GraphNode { id: 9, repo_id: "r", adapter: "rust", name: "item", file_path: "lib.rs", content_digest: sha("lib")? }
+        let b = GraphNode { id: 8, repo_id: "r", adapter: "rust", name: "test", kind: "test", file_path: "tests.rs", content_digest: "tests" }
+        let _ = s.upsert_node(GraphNode { repo_id: "second", adapter: "rust", name: "item", file_path: "lib.rs", content_digest: "other" })?
+        let edge = GraphEdge { repo_id: "r", from_node_id: 8, to_node_id: 9, kind: "tests" }
+        s.replace_repo("r", [a.clone(), b.clone()], [edge.clone()])?
+        let stats = s.get_graph_stats("r")?
+        assert stats.node_count == 2 && stats.edge_count == 1
+        edge.to_node_id = 7
+        assert (try s.replace_repo("r", [a.clone(), b.clone()], [edge])).is_err()
+        assert s.get_graph_stats("second")?.node_count == 1
+        let result = compute_reverse_impact(mut s, "r", "rust", ["lib.rs"], [("lib.rs", "lib")], "env", 1, 1)?
+        assert !result.widened_full_suite && result.must_run_tests.contains("test")
+    }
+}
+
+test "out of order TypeScript and dynamic imports widen outside the changed closure" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        let lib = "export function add() { return 1 }"
+        let client = "import { add } from './calc'\nadd()"
+        let dynamic = "export function load(name: string) { return import(name) }"
+        ingest_tier1_file_edges(mut s, "r", "typescript", "calc.test.ts", client, 1)?
+        ingest_tier1_file_edges(mut s, "r", "typescript", "calc.ts", lib, 2)?
+        let early = compute_reverse_impact(mut s, "r", "typescript", ["calc.ts"], [("calc.ts", lib.clone())], "env", 3, 1)?
+        assert early.widened_full_suite && early.reason == "unresolved_graph_edges"
+        assert early.must_run_tests.contains("calc.test.ts") && early.reusable_certs.is_empty()
+        ingest_tier1_file_edges(mut s, "r", "typescript", "calc.test.ts", client, 3)?
+        let linked = compute_reverse_impact(mut s, "r", "typescript", ["calc.ts"], [("calc.ts", lib.clone())], "env", 3, 1)?
+        assert !linked.widened_full_suite && linked.must_run_tests.contains("calc.test.ts")
+        fixture(mut s)?
+        let cert = green(mut s, "pure")?
+        ingest_tier1_file_edges(mut s, "other", "typescript", "load.ts", dynamic, 4)?
+        assert impact(mut s)?.reusable_certs.len() == 1
+        ingest_tier1_file_edges(mut s, "r", "typescript", "load.ts", dynamic, 5)?
+        let result = impact(mut s)?
+        assert result.widened_full_suite && result.reason == "unresolved_graph_edges"
+        assert result.reusable_certs.is_empty() && result.must_run_tests.contains("calc.test.ts")
+        assert !s.revalidate_cert(cert)?
+    }
+}
+
+test "a missing changed file body cannot reuse a matching stored digest" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        fixture(mut s)?
+        let _ = green(mut s, "pure")?
+        assert impact(mut s)?.reusable_certs.len() == 1
+        let result = compute_reverse_impact(mut s, "r", "blood", ["leaf.blood"], [], "env", 3, 1)?
+        assert result.widened_full_suite && result.reason == "missing_changed_file_content"
+        assert result.must_run_tests.len() == 3 && result.reusable_certs.is_empty()
+        let partial = compute_reverse_impact(mut s, "r", "blood", ["leaf.blood", "side.blood"], [("leaf.blood", "v1")], "env", 3, 1)?
+        assert partial.reason == "missing_changed_file_content" && partial.reusable_certs.is_empty()
+    }
+}
+
+test "re-enabling reuse after a canary mismatch requires a new certificate" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        fixture(mut s)?
+        let cert = green(mut s, "pure")?
+        let _ = evaluate_canary_run(mut s, "r", "bad", [("pure", "fail")], [cert.clone()], 1)?
+        s.set_reuse_disabled("r", false, "", 2)?
+        assert !s.revalidate_cert(cert)?
+        assert s.lookup_cert("r", 3, "pure", "env", cert.input_digest, 1, 0)?.is_none()
+        assert s.get_graph_stats("r")?.active_epsilon == 1 && s.get_graph_stats("other")?.active_epsilon == 0
+        let result = impact(mut s)?
+        assert !result.widened_full_suite && result.reusable_certs.is_empty() && result.must_run_tests.contains("pure")
+        let fresh = cert.clone()
+        fresh.epsilon = 1
+        fresh.id = s.store_cert(fresh)?
+        assert fresh.id != cert.id && s.revalidate_cert(fresh)? && !s.revalidate_cert(cert)?
+    }
+}
+
+test "Go package connects test first ingestion and stays scoped to the source directory" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        let src = "package calc\nfunc Add() int { return 1 }"
+        let suite = "package calc\nimport \"testing\"\nfunc TestAdd(t *testing.T) { if Add() != 1 { t.Fail() } }"
+        ingest_tier1_file_edges(mut s, "r", "go", "calc/a_test.go", suite, 1)?
+        ingest_tier1_file_edges(mut s, "r", "go", "other/a_test.go", suite, 2)?
+        ingest_tier1_file_edges(mut s, "r", "go", "calc/a.go", src, 3)?
+        let result = compute_reverse_impact(mut s, "r", "go", ["calc/a.go"], [("calc/a.go", src.clone())], "env", 3, 1)?
+        assert !result.widened_full_suite && result.affected_nodes.contains("go_pkg:calc")
+        assert result.must_run_tests.len() == 1 && result.must_run_tests.contains("calc/a_test.go")
+    }
+}
+
+test "Swift testable and plain imports follow the module across source subdirectories" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        let src = "public func add() -> Int { 1 }"
+        let suite = "import XCTest\n@testable import Calc\nfinal class AddTests: XCTestCase { func testAdd() { XCTAssertEqual(add(), 1) } }"
+        ingest_tier1_file_edges(mut s, "r", "swift", "Sources/Calc/Init.swift", "public struct Init {}", 1)?
+        ingest_tier1_file_edges(mut s, "r", "swift", "Tests/CalcTests/AddTests.swift", suite, 2)?
+        ingest_tier1_file_edges(mut s, "r", "swift", "Sources/Client/Call.swift", "import Calc\npublic func Call() {}", 3)?
+        ingest_tier1_file_edges(mut s, "r", "swift", "Sources/Calc/Math/Add.swift", src, 4)?
+        let result = compute_reverse_impact(mut s, "r", "swift", ["Sources/Calc/Math/Add.swift"], [("Sources/Calc/Math/Add.swift", src.clone())], "env", 3, 1)?
+        assert !result.widened_full_suite && result.affected_nodes.contains("swift_mod:Calc")
+        assert result.affected_nodes.contains("Call") && result.must_run_tests.contains("Tests/CalcTests/AddTests.swift")
+    }
+}
+
+test "Rust inline crate and super paths and mod declarations reach sibling sources" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        let src = "pub fn add() -> i32 { 1 }"
+        ingest_tier1_file_edges(mut s, "r", "rust", "src/calc.rs", src, 1)?
+        ingest_tier1_file_edges(mut s, "r", "rust", "src/lib.rs", "mod calc;\npub fn Root() {}", 2)?
+        ingest_tier1_file_edges(mut s, "r", "rust", "src/client.rs", "pub fn Call() { super::calc::add(); }", 3)?
+        ingest_tier1_file_edges(mut s, "r", "rust", "src/nested/tests.rs", "#[test]\nfn check() { crate::calc::add(); }", 4)?
+        let result = compute_reverse_impact(mut s, "r", "rust", ["src/calc.rs"], [("src/calc.rs", src.clone())], "env", 3, 1)?
+        assert !result.widened_full_suite && result.affected_nodes.contains("Root") && result.affected_nodes.contains("Call")
+        assert result.must_run_tests.contains("src/nested/tests.rs")
+        ingest_tier1_file_edges(mut s, "r", "rust", "src/other.rs", "fn run() { crate::missing::run(); }", 5)?
+        let missing = compute_reverse_impact(mut s, "r", "rust", ["src/calc.rs"], [("src/calc.rs", src.clone())], "env", 3, 1)?
+        assert missing.widened_full_suite && missing.reason == "unresolved_graph_edges"
+    }
+}
+
+test "pure Blood test nodes reuse real digests without treating local methods as imports" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        let src = "namespace calc\npub fn value() -> i64 { 1 }"
+        let suite = "namespace checks\npub fn count(items: Vec<i64>) -> u64 { items.len() }\ntest \"counts\" { assert count([calc.value()]) == 1 }"
+        let file = "pkg/checks/count_tests.blood"
+        ingest_tier1_file_edges(mut s, "r", "blood", "pkg/calc/lib.blood", src, 1)?
+        ingest_tier1_file_edges(mut s, "r", "blood", file, suite, 2)?
+        let result = compute_reverse_impact(mut s, "r", "blood", ["pkg/calc/lib.blood"], [("pkg/calc/lib.blood", src.clone())], "env", 3, 1)?
+        assert !result.widened_full_suite && result.must_run_tests.contains(file)
+        let cert = green(mut s, file)?
+        let hit = compute_reverse_impact(mut s, "r", "blood", [file.clone()], [(file.clone(), suite.clone())], "env", 3, 1)?
+        assert hit.reusable_certs.len() == 1 && hit.reusable_certs[0].id == cert.id
+        assert hit.must_run_tests.is_empty() && s.revalidate_cert(cert)?
+        ingest_tier1_file_edges(mut s, "r", "blood", "pkg/calc/lib.blood", src.replace("1", "2"), 3)?
+        assert !s.revalidate_cert(cert)?
+        ingest_tier1_file_edges(mut s, "r", "blood", file, "namespace checks\npub fn run() { missing_api.open() }", 4)?
+        let unknown = compute_reverse_impact(mut s, "r", "blood", ["pkg/calc/lib.blood"], [("pkg/calc/lib.blood", src.replace("1", "2"))], "env", 3, 1)?
+        assert unknown.reason == "unresolved_graph_edges"
+    }
+}
+
+priv fn blood_impact(mut s: GraphStore, repo: str, file: str, body: str) -> ImpactQueryResult needs { std.sys.Fs, netffi.RawNet } fails { Error } {
+    compute_reverse_impact(mut s, repo, "blood", [file.clone()], [(file.clone(), body.clone())], "env", 3, 1)?
+}
+
+test "Blood imports resolve across both namespace files in every ingestion order" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        let file = "pkg/checks/v_tests.blood"
+        let inputs: Vec<(str, str)> = [
+            (file.clone(), "namespace checks\ntest \"value\" { assert calc.value() == 1 }"),
+            ("pkg/calc/lib.blood", "namespace calc\npub fn value() -> i64 { helper() }"),
+            ("pkg/calc/helper.blood", "namespace calc\npriv fn helper() -> i64 { 1 }"),
+        ]
+        for order in ["012", "021", "102", "120", "201", "210"] {
+            for i in 0..3 {
+                let index = (order.byte(i) - '0').to_u64()
+                let (name, body) = inputs[index].clone()
+                ingest_tier1_file_edges(mut s, order, "blood", name, body, 1)?
+                if i == 0 && index == 0 {
+                    let pending = blood_impact(mut s, order, name, body)?
+                    assert pending.widened_full_suite && pending.reason == "unresolved_graph_edges"
+                }
+            }
+            for i in 1..3 {
+                let (name, body) = inputs[i].clone()
+                let result = blood_impact(mut s, order, name, body)?
+                assert !result.widened_full_suite && result.must_run_tests.contains(file)
+                assert result.affected_nodes.contains("blood_ns:calc")
+            }
+        }
+    }
+}
+
+test "Blood local bindings, keywords, variants and type constructors are not imports" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        let file = "checks/local_tests.blood"
+        let suite = """
+namespace checks
+priv struct bag { items: Vec<i64> }
+pub fn count(mut items: Vec<i64>, move extra: Vec<i64>) -> u64 {
+    for item in extra { items.push(item.clone()) }
+    let pairs = Map.new()
+    let bucket = bag.new()
+    let empty = match bucket.pop() {
+        .Some(row) => row.is_empty()
+        .None => false
+    }
+    let text = b"$${literal.no_import()}"
+    for (key, val) in pairs { key.len() + val.len() }
+    let (a, b) = (Vec.new(), Vec.new())
+    let .Some(x) = a.pop() else { return .None }
+    if x is .Some(y) { b.push(y.clone()) }
+    let values = items.filter { v => v.valid() }
+    if values.is_empty() { fail Error.Invalid {} }
+    items.len()
+}
+test "local" {
+    let core = [1]
+    assert core.len() == 1
+    assert self.ok() && Store.open() is .Ok(result)
+    assert result.check()
+    let state = match result {
+        .Ok(_) => ready
+        .Err(_) => pending
+    }
+}
+"""
+        ingest_tier1_file_edges(mut s, "r", "blood", file, suite, 1)?
+        let result = blood_impact(mut s, "r", file, suite)?
+        assert !result.widened_full_suite && result.must_run_tests.contains(file)
+    }
+}
+
+test "Blood manifests distinguish local dependencies, registry names and other receivers" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        let manifest = """
+Package {
+    name: "checks"
+    deps: [
+        Dep { source: .Blood, name: "http" }
+        Dep { name: "calc",
+              source: .Path { path: "../math" } }
+        Dep { name: "db", source: .Blood }
+    ]
+}
+"""
+        let file = "pkg/checks/v_tests.blood"
+        let suite = "namespace checks\ntest \"client\" { http.open(db.read(other.field)) }"
+        let src = "namespace calc\npub fn value() {}"
+        for repo in ["early", "late"] {
+            if repo == "early" { ingest_tier1_file_edges(mut s, repo, "blood", "pkg/checks/package.blood", manifest, 1)? }
+            ingest_tier1_file_edges(mut s, repo, "blood", file, suite, 2)?
+            if repo == "late" { ingest_tier1_file_edges(mut s, repo, "blood", "pkg/checks/package.blood", manifest, 3)? }
+            ingest_tier1_file_edges(mut s, repo, "blood", "pkg/math/lib.blood", src, 4)?
+            let result = blood_impact(mut s, repo, "pkg/math/lib.blood", src)?
+            assert !result.widened_full_suite && result.must_run_tests.contains(file)
+            let rows = graph_query(mut s, "SELECT name FROM graph_nodes WHERE repo_id=? AND name IN ('blood_ext:http','blood_ext:db')", [txt(repo)])?
+            assert rows.len() == 2
+            ingest_tier1_file_edges(mut s, repo, "blood", "pkg/checks/package.blood", "Package { name: \"checks\" }", 5)?
+            let cleared = blood_impact(mut s, repo, "pkg/math/lib.blood", src)?
+            assert !cleared.widened_full_suite && !cleared.must_run_tests.contains(file)
+            let unknown = "namespace elsewhere\npub fn run() { auth.check() }"
+            ingest_tier1_file_edges(mut s, repo, "blood", "client.blood", unknown, 6)?
+            assert blood_impact(mut s, repo, file, suite)?.widened_full_suite
+        }
+    }
+}
+
+test "Blood raw and triple quoted strings skip literal qualifiers and resume scanning" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        let file = "checks/raw_tests.blood"
+        let suite = r###"namespace checks
+test "quoted" {
+    let escaped = "\"fake.open()\""
+    let raw = r"hidden.call()\"
+    let shell = r#"case "$base" in
+        http://localhost) ${ignore.me()}
+    esac"#
+    let nested = r##"inner "# phantom.run() \"##
+    let block = """
+        "invisible.run()"
+        """
+    assert calc.value() == 1
+}"###
+        let src = "namespace calc\npub fn value() -> i64 { 1 }"
+        ingest_tier1_file_edges(mut s, "r", "blood", "calc.blood", src, 1)?
+        ingest_tier1_file_edges(mut s, "r", "blood", file, suite, 2)?
+        let result = blood_impact(mut s, "r", "calc.blood", src)?
+        assert !result.widened_full_suite && result.must_run_tests.contains(file)
+    }
+}
+
+test "Blood unqualified tests depend on all files in their namespace" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        let src = "namespace calc\npub fn value() -> i64 { 1 }"
+        let file = "pkg/calc/calc_tests.blood"
+        ingest_tier1_file_edges(mut s, "r", "blood", file, "namespace calc\ntest \"value\" { assert value() == 1 }", 1)?
+        ingest_tier1_file_edges(mut s, "r", "blood", "pkg/calc/lib.blood", src, 2)?
+        let result = blood_impact(mut s, "r", "pkg/calc/lib.blood", src)?
+        assert !result.widened_full_suite && result.must_run_tests.contains(file)
+    }
+}
+
+test "Blood package qualifiers survive a parameter with the same name in another function" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        let file = "checks/v_tests.blood"
+        let suite = "namespace checks\nfn pick(calc: i64) -> i64 { calc }\ntest \"value\" { assert calc.value() == 1 }"
+        let src = "namespace calc\npub fn value() -> i64 { 1 }"
+        for repo in ["first", "last"] {
+            if repo == "first" { ingest_tier1_file_edges(mut s, repo, "blood", "calc.blood", src, 1)? }
+            ingest_tier1_file_edges(mut s, repo, "blood", file, suite, 2)?
+            if repo == "last" { ingest_tier1_file_edges(mut s, repo, "blood", "calc.blood", src, 3)? }
+            let result = blood_impact(mut s, repo, "calc.blood", src)?
+            assert !result.widened_full_suite && result.must_run_tests.contains(file)
+        }
+    }
+}
+
+test "Blood namespace removal keeps other members and widens only for missing dependencies" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        let file = "checks/client.blood"
+        let suite = "namespace checks\ntest \"value\" { assert calc.value() == 1 }"
+        let src = "namespace calc\npub fn value() -> i64 { 1 }"
+        ingest_tier1_file_edges(mut s, "r", "blood", file, suite, 1)?
+        ingest_tier1_file_edges(mut s, "r", "blood", "a.blood", src, 2)?
+        ingest_tier1_file_edges(mut s, "r", "blood", "b.blood", "namespace calc", 3)?
+        s.replace_file("r", "b.blood", [], [])?
+        let result = blood_impact(mut s, "r", "a.blood", src)?
+        assert !result.widened_full_suite && result.must_run_tests.contains(file)
+        s.replace_file("r", "a.blood", [], [])?
+        assert blood_impact(mut s, "r", file, suite)?.widened_full_suite
+        ingest_tier1_file_edges(mut s, "r", "blood", "c.blood", src, 4)?
+        assert !blood_impact(mut s, "r", "c.blood", src)?.widened_full_suite
+    }
+}
+
+test "Blood registry markers resolve pending imports only while declared" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        let file = "outside/v_tests.blood"
+        let suite = "namespace outside\ntest \"login\" { auth.check() }"
+        let manifest = "Package { name: \"client\", deps: [Dep { name: \"auth\", source: .Blood }] }"
+        ingest_tier1_file_edges(mut s, "r", "blood", file, suite, 1)?
+        assert blood_impact(mut s, "r", file, suite)?.widened_full_suite
+        ingest_tier1_file_edges(mut s, "r", "blood", "client/package.blood", manifest, 2)?
+        assert !blood_impact(mut s, "r", file, suite)?.widened_full_suite
+        ingest_tier1_file_edges(mut s, "r", "blood", "client/package.blood", "Package { name: \"client\" }", 3)?
+        assert blood_impact(mut s, "r", file, suite)?.widened_full_suite
+        let local = "namespace outside\ntest \"login\" { let auth = client()\n auth.check() }"
+        ingest_tier1_file_edges(mut s, "r", "blood", file, local, 4)?
+        assert !blood_impact(mut s, "r", file, local)?.widened_full_suite
+    }
+}
+
+test "Blood imports follow indexed compiler modules in arbitrary directories" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        ingest_blood_map_json(mut s, "r", """
+{"deps":[],"defs":[{"module":"libraries/math/calc","file":"libraries/math/calc/lib.blood","name":"calc.value","kind":"fn"}]}
+""", 1)?
+        let file = "checks/v_tests.blood"
+        let suite = "namespace checks\ntest \"value\" { assert \"$${calc.value()}\" == \"1\" }"
+        ingest_tier1_file_edges(mut s, "r", "blood", file, suite, 2)?
+        let lib = "libraries/math/calc/lib.blood"
+        let result = compute_reverse_impact(mut s, "r", "blood", [lib.clone()], [(lib.clone(), "namespace calc")], "env", 3, 1)?
+        assert !result.widened_full_suite && result.must_run_tests.contains(file)
+    }
+}
+
+test "compiler definitions share one file node and keep topology without inventing digests" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        ingest_blood_map_json(mut s, "r", """
+{"deps":[],"defs":[
+{"module":"pkg/calc","file":"pkg/calc/a.blood","name":"calc.a","kind":"fn"},
+{"module":"pkg/calc","file":"pkg/calc/a.blood","name":"calc.b","kind":"fn"},
+{"module":"pkg/calc","file":"pkg/calc/a_tests.blood","name":"calc.check","kind":"test"}]}
+""", 1)?
+        let result = compute_reverse_impact(mut s, "r", "blood", ["pkg/calc/a.blood"], [("pkg/calc/a.blood", "namespace calc")], "env", 3, 1)?
+        assert !result.widened_full_suite && result.affected_nodes.contains("pkg/calc/a.blood")
+        assert result.must_run_tests.contains("calc.check") && result.reusable_certs.is_empty()
+        assert s.get_graph_stats("r")?.node_count == 6 && s.get_graph_stats("r")?.edge_count == 6
+        assert (try compute_input_digest(mut s, "r", "calc.check")).is_err()
+    }
+}
+
+test "workspace.blood is never indexed so edits always widen to full suite" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = GraphStore.open_and_migrate(d.join("graph.db")?)?
+        defer s.close()
+        let src = "namespace calc\npub fn value() -> i64 { 1 }"
+        let suite = "namespace calc\ntest \"ok\" { assert value() == 1 }"
+        let ws = "Workspace { members: [\"pkg/calc\"] }"
+        ingest_tier1_file_edges(mut s, "r", "blood", "workspace.blood", ws, 1)?
+        ingest_tier1_file_edges(mut s, "r", "blood", "sub/workspace.blood", ws, 1)?
+        ingest_tier1_file_edges(mut s, "r", "blood", "pkg/calc/lib.blood", src, 2)?
+        ingest_tier1_file_edges(mut s, "r", "blood", "pkg/calc/calc_tests.blood", suite, 3)?
+        let normal = blood_impact(mut s, "r", "pkg/calc/lib.blood", src)?
+        assert !normal.widened_full_suite && normal.must_run_tests.contains("pkg/calc/calc_tests.blood")
+        let ws_edit = compute_reverse_impact(mut s, "r", "blood", ["workspace.blood"], [("workspace.blood", ws.clone())], "env", 1, 1)?
+        assert ws_edit.widened_full_suite
+        let sub_ws = compute_reverse_impact(mut s, "r", "blood", ["sub/workspace.blood"], [("sub/workspace.blood", ws)], "env", 1, 1)?
+        assert sub_ws.widened_full_suite
+    }
+}

@@ -1,0 +1,166 @@
+namespace portal
+
+priv fn checks_page(mut ci: ci_control.CiStore, badges: RailBadges, repos: Vec<forge.Repo>, now: i64, kind: str, flash: str)
+    -> http.Response needs { std.sys.Fs } fails { ci_control.Error } {
+    let checks: Vec<CiCheckView> = []
+    let proposals: Vec<CiProposalView> = []
+    let options: Vec<str> = []
+    let names: Map<i64, str> = Map.new()
+    for repo in repos {
+        let slug = "${repo.owner}/${repo.name}"
+        options.push(slug.clone())
+        for c in ci.list_checks(repo.id)? {
+            names.insert(c.id, c.name.clone())
+            checks.push(CiCheckView {
+                id: c.id, repo_slug: slug.clone(), name: c.name.clone(), lang_tier: c.lang_tier, adapter: c.adapter.clone(),
+                owner: c.owner.clone(), tier: c.tier.clone(), command: c.command.clone(), budget_ms: c.budget_ms,
+                critical_invariant: c.critical_invariant, enabled: c.enabled, policy_version: c.policy_version,
+            })
+        }
+        for p in ci.list_check_changes(repo.id)? {
+            proposals.push(CiProposalView {
+                id: p.id, check_id: p.check_id, check_name: names.lookup(p.check_id) ?? "", repo_slug: slug.clone(),
+                proposer: p.proposer.clone(), direction: p.direction.clone(), rationale: p.rationale.clone(),
+                state: p.state.clone(), created_label: age_text(now, p.created_at),
+            })
+        }
+    }
+    html_response(render_ci_checks_page(badges, checks, proposals, options, kind, flash))
+}
+
+priv fn review_dollars(micros: u64) -> str {
+    if micros % 10000 == 0 { dollars(micros) } else { rate_dollars(micros) }
+}
+
+priv fn redact_reviewer_keys(value: str, key: str, env_key: str) -> str {
+    let text = value.clone()
+    if !key.is_empty() { text = text.replace(key, "[redacted]") }
+    if !env_key.is_empty() && env_key != key { text = text.replace(env_key, "[redacted]") }
+    text
+}
+
+priv fn reviewer_page(mut fs: forge.ForgeStore, mut ci: ci_control.CiStore, cfg: PortalConfig, badges: RailBadges,
+    repos: Vec<forge.Repo>, now: i64, kind: str, flash: str) -> http.Response needs { std.sys.Fs } fails { ci_control.Error, forge.Error } {
+    let (config, source) = load_reviewer_with_source(cfg) ?? return http.Response.status(500)
+    let env_key = cfg.reviewer.api_key.trim()
+    let admin = badges.viewer.is_admin
+    let spent = ci.sum_reviewer_spend_micros_since(now - now % 86400)?
+    let cap = config.daily_cap_usd_micros
+    let settings = ReviewerSettingsView {
+        enabled: config.enabled, provider: config.provider.clone(), model: redact_reviewer_keys(config.model, config.api_key, env_key),
+        endpoint_url: if admin { redact_reviewer_keys(config.endpoint_url, config.api_key, env_key) } else if config.endpoint_url.is_empty() { "" } else { "configured" },
+        api_key_source: if admin { source } else { "" },
+        daily_cap_usd: review_dollars(nat(cap)), per_review_cap_usd: review_dollars(nat(config.per_review_cap_usd_micros)),
+        spent_today_usd: review_dollars(nat(spent)), spent_pct: if spent >= cap { 100 } else { spent * 100 / cap },
+    }
+    let reviews: Vec<CiReviewView> = []
+    for repo in repos {
+        for r in ci.list_reviews(repo.id)? {
+            let link = ""
+            if r.remedy_cr_id > 0 && forge.valid_slug(repo.owner) && forge.valid_slug(repo.name) {
+                if fs.get_cr(r.remedy_cr_id)? is .Some(cr) && cr.repo_id == repo.id && cr.number > 0 {
+                    link = "/repos/${repo.owner}/${repo.name}/crs/${cr.number}"
+                }
+            }
+            let diagnosis = r.diagnosis_md.clone()
+            if !admin && !config.endpoint_url.is_empty() { diagnosis = diagnosis.replace(config.endpoint_url, "[endpoint]") }
+            reviews.push(CiReviewView {
+                id: r.id, repo_slug: "${repo.owner}/${repo.name}", trigger_kind: r.trigger_kind.clone(), ref_id: r.ref_id.clone(),
+                status: r.status.clone(), proposed_action: r.proposed_action.clone(), remedy_cr_url: link,
+                diagnosis_md: redact_reviewer_keys(diagnosis, config.api_key, env_key),
+                cost_usd: review_dollars(nat(r.token_cost_micros)), created_label: age_text(now, r.created_at),
+            })
+        }
+    }
+    html_response(render_ci_reviewer_page(badges, settings, reviews, kind, flash))
+}
+
+priv fn flakes_page(mut fs: forge.ForgeStore, mut ci: ci_control.CiStore, badges: RailBadges, repos: Vec<forge.Repo>,
+    now: i64, kind: str, flash: str) -> http.Response needs { std.sys.Fs, netffi.RawNet } fails { ci_control.Error, forge.Error } {
+    let flakes: Vec<FlakeCaseView> = []
+    let faults: Vec<FaultEntryView> = []
+    let rows: Vec<CheckRoiView> = []
+    let flags: Vec<HygieneFlagView> = []
+    for repo in repos {
+        let slug = "${repo.owner}/${repo.name}"
+        let checks = ci.list_checks(repo.id)?
+        let cases = ci.list_flake_cases(repo.id)?
+        let entries = ci.list_faults(repo.id)?
+        for item in cases {
+            flakes.push(FlakeCaseView {
+                id: item.id, repo_slug: slug.clone(), test_id: item.test_id.clone(), classification: item.classification.clone(),
+                error_sig: item.error_sig.clone(), onset_sha: item.onset_sha.clone(), branch_count: item.branch_count,
+                failure_rate_pct: "${item.failure_rate_bps / 100}.${item.failure_rate_bps % 100 / 10}%",
+                owner: item.owner.clone(), state: item.state.clone(),
+                sla_label: if item.sla_due_at <= now { "Overdue" } else { "Due in ${format_duration(nat(item.sla_due_at - now))}" },
+            })
+        }
+        for entry in entries {
+            faults.push(FaultEntryView {
+                id: entry.id, repo_slug: slug.clone(), bad_sha: entry.bad_sha.clone(), good_sha: entry.good_sha.clone(),
+                catching_test: entry.catching_test.clone(), severity: entry.severity.clone(), source: entry.source.clone(), verified_k: entry.verified_k,
+            })
+        }
+        let costs: Vec<(i64, i64)> = []
+        for c in checks {
+            let ms: i64 = 0
+            for obs in ci.list_observations(repo.id, c.name, 0)? {
+                ms += std.num.min(obs.duration_ms, std.i64.MAX - ms)
+            }
+            costs.push((c.id, ms / 60000))
+        }
+        for row in ci_control.compute_check_roi(checks, entries, cases, costs) {
+            rows.push(CheckRoiView {
+                check_id: row.check_id, check_name: row.name.clone(), repo_slug: slug.clone(), box_kind: row.category.clone(),
+                compute_mins: row.compute_mins, flake_tax: row.flake_tax, faults_caught: row.fault_count, critical_invariant: row.category == "exempt_critical",
+            })
+        }
+        for cr in fs.list_crs(repo.id)? {
+            if cr.state != "open" && cr.state != "needs_spec_fix" { continue }
+            let .Some(rev) = fs.get_revision(cr.id, cr.current_rev)? else { continue }
+            if !hygiene_flagged(repo, rev.commit_sha) { continue }
+            let diff = forge_cr.compute_cr_diff(mut fs, repo, cr.id, cr.current_rev, 0, "") ?? continue
+            let result = forge_api.check_cr_test_hygiene(diff.raw_unified)
+            flags.push(HygieneFlagView {
+                repo_slug: slug.clone(), cr_number: cr.number, cr_title: cr.title.clone(), test_lines: result.test_lines,
+                prod_lines: result.prod_lines, mock_count: result.mock_additions, reasons: std.text.join(result.reasons, ", "),
+            })
+        }
+    }
+    html_response(render_ci_flakes_page(badges, flakes, faults, rows, flags, kind, flash))
+}
+
+priv fn graph_page(mut fs: forge.ForgeStore, mut ci: ci_control.CiStore, cfg: PortalConfig, badges: RailBadges,
+    repos: Vec<forge.Repo>, kind: str, flash: str)
+    -> http.Response needs { std.sys.Fs, netffi.RawNet } fails { ci_control.Error, ci_graph.Error, forge.Error } {
+    let graph = ci_graph.GraphStore.open_and_migrate(ci_file(cfg, "ci_graph.db"))?
+    defer graph.close()
+    let rows: Vec<GraphRepoView> = []
+    let certs: i64 = 0
+    let ok = true
+    for repo in repos {
+        let stats = graph.get_graph_stats(repo.id)?
+        certs += stats.cert_count
+        let adapter = ""
+        for c in ci.list_checks(repo.id)? {
+            adapter = c.adapter.clone()
+            if c.lang_tier == 1 { break }
+        }
+        if adapter.is_empty() {
+            let names: Vec<str> = []
+            for item in forge.list_tree(repo.disk_path, repo.default_branch, "") ?? [] { names.push(item.name.clone()) }
+            adapter = ci_lang.detect_adapter_for_paths(names)
+        }
+        let canary = ""
+        if stats.last_canary_mismatches > 0 {
+            canary = "failed"
+            ok = false
+        } else if (fs.list_audit_events(repo.id)?.any { e => e.action == "ci.canary" }) { canary = "passed" }
+        rows.push(GraphRepoView {
+            repo_slug: "${repo.owner}/${repo.name}", lang_tier: ci_lang.adapter_tier(adapter), adapter, node_count: stats.node_count,
+            edge_count: stats.edge_count, cert_count: stats.cert_count, active_epsilon: stats.active_epsilon,
+            reuse_disabled: stats.reuse_disabled, canary_status: canary, last_canary_mismatches: stats.last_canary_mismatches,
+        })
+    }
+    html_response(render_ci_graph_page(badges, rows, certs, 0, ok, kind, flash))
+}

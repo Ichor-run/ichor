@@ -1,0 +1,337 @@
+namespace portal
+
+const ROUTE_CONNECTIONS: u32 = 104
+const ROUTE_CONNECTIONS_GITHUB: u32 = 105
+const ROUTE_CONNECTIONS_AZURE: u32 = 106
+const ROUTE_CONNECTIONS_AWS: u32 = 107
+const ROUTE_CONNECTIONS_AUTH: u32 = 108
+const ROUTE_CONNECTIONS_RUNTIME: u32 = 109
+const ROUTE_CONNECTIONS_ROTATE: u32 = 110
+
+priv fn register_settings_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/settings", ROUTE_CONNECTIONS)?
+    b.add(.Post, "/settings/github", ROUTE_CONNECTIONS_GITHUB)?
+    b.add(.Post, "/settings/azure", ROUTE_CONNECTIONS_AZURE)?
+    b.add(.Post, "/settings/aws", ROUTE_CONNECTIONS_AWS)?
+    b.add(.Post, "/settings/auth", ROUTE_CONNECTIONS_AUTH)?
+    b.add(.Post, "/settings/runtime", ROUTE_CONNECTIONS_RUNTIME)?
+    b.add(.Post, "/settings/runtime/rotate", ROUTE_CONNECTIONS_ROTATE)?
+}
+
+@derive(std.Json)
+priv struct PortalSettings {
+    github_saved: bool = false
+    github_org: str = ""
+    github_app_id: str = ""
+    github_installation_id: str = ""
+    azure_saved: bool = false
+    azure_tenant_id: str = ""
+    azure_subscription_id: str = ""
+    azure_client_id: str = ""
+    azure_resource_group: str = ""
+    azure_subnet_id: str = ""
+    azure_vmss_id: str = ""
+    azure_gallery_image_id: str = ""
+    azure_storage_account: str = ""
+    azure_storage_container: str = ""
+    aws_saved: bool = false
+    aws_access_key_id: str = ""
+    aws_region: str = ""
+    aws_ami_id: str = ""
+    aws_subnet_id: str = ""
+    aws_security_group_id: str = ""
+    auth_saved: bool = false
+    oidc_issuer: str = ""
+    oidc_client_id: str = ""
+    oidc_display_name: str = ""
+    admins: str = ""
+    default_owner: str = ""
+    runtime_saved: bool = false
+    enable_image_runner: bool = false
+}
+
+priv fn settings_file<T: std.Json>(file: str, move empty: T) -> Option<T> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(file) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Some(move empty)
+        _ => return .None
+    }
+    .Some(std.json.decode<T>(raw) ?? return .None)
+}
+
+priv fn saved_secrets(cfg: PortalConfig) -> Option<Map<str, str>> needs { std.sys.Fs } {
+    settings_file(ci_file(cfg, "settings.secrets.json"), Map.new<str, str>())
+}
+
+priv fn apply_secret(mut field: str, saved: Map<str, str>, name: str) {
+    if saved.get_view(name) is .Some(value) && !value.is_empty() { field = value.to_owned() }
+}
+
+pub fn effective_portal_config(cfg: PortalConfig) -> PortalConfig needs { std.sys.Fs } {
+    let live = cfg.clone()
+    let plain = settings_file(ci_file(cfg, "settings.json"), PortalSettings {})
+    let secrets = saved_secrets(cfg)
+    let (.Some(s), .Some(keys)) = (plain, secrets) else {
+        live.settings_unavailable = true
+        return live
+    }
+    if s.github_saved {
+        live.github_cfg.org = s.github_org.clone()
+        live.github_cfg.app_id = s.github_app_id.clone()
+        live.github_cfg.installation_id = s.github_installation_id.clone()
+    }
+    if s.azure_saved {
+        live.cloud_creds.azure_tenant_id = s.azure_tenant_id.clone()
+        live.cloud_creds.azure_subscription_id = s.azure_subscription_id.clone()
+        live.cloud_creds.azure_client_id = s.azure_client_id.clone()
+        live.cloud_creds.azure_resource_group = s.azure_resource_group.clone()
+        live.cloud_creds.azure_subnet_id = s.azure_subnet_id.clone()
+        live.cloud_creds.azure_vmss_id = s.azure_vmss_id.clone()
+        live.cloud_creds.azure_gallery_image_id = s.azure_gallery_image_id.clone()
+        live.cache_storage.azure_account = s.azure_storage_account.clone()
+        live.cache_storage.azure_container = s.azure_storage_container.clone()
+    }
+    if s.aws_saved {
+        live.cloud_creds.aws_access_key_id = s.aws_access_key_id.clone()
+        live.cloud_creds.aws_region = s.aws_region.clone()
+        live.cloud_creds.aws_ami_id = s.aws_ami_id.clone()
+        live.cloud_creds.aws_subnet_id = s.aws_subnet_id.clone()
+        live.cloud_creds.aws_security_group_id = s.aws_security_group_id.clone()
+    }
+    if s.auth_saved {
+        live.oidc_issuer = s.oidc_issuer.clone()
+        live.oidc_client_id = s.oidc_client_id.clone()
+        live.oidc_display_name = s.oidc_display_name.clone()
+        live.admins = s.admins.clone()
+        live.default_owner = s.default_owner.clone()
+    }
+    if s.runtime_saved { live.enable_image_runner = s.enable_image_runner }
+    apply_secret(mut live.github_cfg.private_key_pem, keys, "github_private_key_pem")
+    apply_secret(mut live.github_cfg.webhook_secret, keys, "github_webhook_secret")
+    apply_secret(mut live.github_token, keys, "github_token")
+    apply_secret(mut live.cloud_creds.azure_client_secret, keys, "azure_client_secret")
+    apply_secret(mut live.cloud_creds.azure_ssh_public_key, keys, "azure_ssh_public_key")
+    apply_secret(mut live.cache_storage.azure_account_key_b64, keys, "azure_storage_key")
+    apply_secret(mut live.cloud_creds.aws_secret_access_key, keys, "aws_secret_access_key")
+    apply_secret(mut live.oidc_client_secret, keys, "oidc_client_secret")
+    apply_secret(mut live.cache_token, keys, "cache_token")
+    apply_secret(mut live.agent_token, keys, "agent_token")
+    live.cloud_creds.cache_token = live.cache_token.clone()
+    live
+}
+
+priv fn secret_source(keys: Map<str, str>, name: str, effective: str) -> str {
+    if keys.get_view(name) is .Some(value) && !value.is_empty() { return "app" }
+    if effective.is_empty() { "" } else { "env" }
+}
+
+priv fn settings_view(cfg: PortalConfig, viewer: ViewerContext, keys: Map<str, str>) -> SettingsPageView {
+    let gh = cfg.github_cfg
+    let cloud = cfg.cloud_creds
+    let storage = cfg.cache_storage
+    SettingsPageView {
+        public_url: cfg.public_url.clone(),
+        github_connected: viewer.github_connected, mirror_connected: !cfg.github_token.is_empty(),
+        github_org: gh.org.clone(), github_app_id: gh.app_id.clone(), github_installation_id: gh.installation_id.clone(),
+        github_private_key_source: secret_source(keys, "github_private_key_pem", gh.private_key_pem),
+        github_webhook_secret_source: secret_source(keys, "github_webhook_secret", gh.webhook_secret),
+        github_token_source: secret_source(keys, "github_token", cfg.github_token),
+        azure_connected: viewer.azure_connected,
+        azure_cache_connected: !storage.azure_account.is_empty() && !storage.azure_account_key_b64.is_empty() && !storage.azure_container.is_empty(),
+        azure_tenant_id: cloud.azure_tenant_id.clone(), azure_subscription_id: cloud.azure_subscription_id.clone(),
+        azure_client_id: cloud.azure_client_id.clone(), azure_resource_group: cloud.azure_resource_group.clone(),
+        azure_vmss_id: cloud.azure_vmss_id.clone(), azure_subnet_id: cloud.azure_subnet_id.clone(),
+        azure_gallery_image_id: cloud.azure_gallery_image_id.clone(), azure_storage_account: storage.azure_account.clone(),
+        azure_storage_container: storage.azure_container.clone(),
+        azure_client_secret_source: secret_source(keys, "azure_client_secret", cloud.azure_client_secret),
+        azure_ssh_public_key_source: secret_source(keys, "azure_ssh_public_key", cloud.azure_ssh_public_key),
+        azure_storage_key_source: secret_source(keys, "azure_storage_key", storage.azure_account_key_b64),
+        aws_connected: viewer.aws_connected, aws_access_key_id: cloud.aws_access_key_id.clone(),
+        aws_region: cloud.aws_region.clone(), aws_ami_id: cloud.aws_ami_id.clone(),
+        aws_subnet_id: cloud.aws_subnet_id.clone(), aws_security_group_id: cloud.aws_security_group_id.clone(),
+        aws_secret_access_key_source: secret_source(keys, "aws_secret_access_key", cloud.aws_secret_access_key),
+        oidc_connected: oidc_enabled(cfg), oidc_issuer: cfg.oidc_issuer.clone(), oidc_client_id: cfg.oidc_client_id.clone(),
+        oidc_display_name: cfg.oidc_display_name.clone(), admins: cfg.admins.clone(), default_owner: cfg.default_owner.clone(),
+        oidc_client_secret_source: secret_source(keys, "oidc_client_secret", cfg.oidc_client_secret),
+        cache_token_source: secret_source(keys, "cache_token", cfg.cache_token),
+        agent_token_source: secret_source(keys, "agent_token", cfg.agent_token),
+        enable_image_runner: cfg.enable_image_runner,
+    }
+}
+
+priv fn valid_issuer(issuer: str) -> bool {
+    if issuer.is_empty() { return true }
+    if issuer.contains("?") || issuer.contains("#") || issuer.contains(" ") { return false }
+    let url = http.parse_url(issuer) ?? return false
+    if url.host.starts_with("[") { return true }
+    for label in url.host.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for i in 0..label.len() {
+            let b = label.byte(i)
+            if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') && b != '-' { return false }
+        }
+    }
+    true
+}
+
+priv fn update_section(mut s: PortalSettings, rid: u32, form: Map<str, str>, cfg: PortalConfig, user: SessionUser)
+    -> Result<Vec<str>, str> {
+    let cloud = cfg.cloud_creds
+    match rid {
+        ROUTE_CONNECTIONS_GITHUB => {
+            s.github_saved = true
+            s.github_org = form_get(form, "github_org", cfg.github_cfg.org)
+            s.github_app_id = form_get(form, "github_app_id", cfg.github_cfg.app_id)
+            s.github_installation_id = form_get(form, "github_installation_id", cfg.github_cfg.installation_id)
+            .Ok(["github_private_key_pem", "github_webhook_secret", "github_token"])
+        }
+        ROUTE_CONNECTIONS_AZURE => {
+            s.azure_saved = true
+            s.azure_tenant_id = form_get(form, "azure_tenant_id", cloud.azure_tenant_id)
+            s.azure_subscription_id = form_get(form, "azure_subscription_id", cloud.azure_subscription_id)
+            s.azure_client_id = form_get(form, "azure_client_id", cloud.azure_client_id)
+            s.azure_resource_group = form_get(form, "azure_resource_group", cloud.azure_resource_group)
+            s.azure_subnet_id = form_get(form, "azure_subnet_id", cloud.azure_subnet_id)
+            s.azure_vmss_id = form_get(form, "azure_vmss_id", cloud.azure_vmss_id)
+            s.azure_gallery_image_id = form_get(form, "azure_gallery_image_id", cloud.azure_gallery_image_id)
+            s.azure_storage_account = form_get(form, "azure_storage_account", cfg.cache_storage.azure_account)
+            s.azure_storage_container = form_get(form, "azure_storage_container", cfg.cache_storage.azure_container)
+            .Ok(["azure_client_secret", "azure_ssh_public_key", "azure_storage_key"])
+        }
+        ROUTE_CONNECTIONS_AWS => {
+            s.aws_saved = true
+            s.aws_access_key_id = form_get(form, "aws_access_key_id", cloud.aws_access_key_id)
+            s.aws_region = form_get(form, "aws_region", cloud.aws_region)
+            s.aws_ami_id = form_get(form, "aws_ami_id", cloud.aws_ami_id)
+            s.aws_subnet_id = form_get(form, "aws_subnet_id", cloud.aws_subnet_id)
+            s.aws_security_group_id = form_get(form, "aws_security_group_id", cloud.aws_security_group_id)
+            .Ok(["aws_secret_access_key"])
+        }
+        ROUTE_CONNECTIONS_AUTH => {
+            s.auth_saved = true
+            s.oidc_issuer = form_get(form, "oidc_issuer", cfg.oidc_issuer).trim()
+            if (try s.oidc_issuer.split_once("://")) is .Ok(parts) {
+                s.oidc_issuer = "${std.text.ascii_lower_str(parts.before)}://${parts.after}"
+            }
+            s.oidc_client_id = form_get(form, "oidc_client_id", cfg.oidc_client_id).trim()
+            s.oidc_display_name = form_get(form, "oidc_display_name", cfg.oidc_display_name).trim()
+            s.admins = form_get(form, "admins", cfg.admins).trim()
+            s.default_owner = form_get(form, "default_owner", cfg.default_owner).trim()
+            let next_oidc = !s.oidc_issuer.is_empty() && !s.oidc_client_id.is_empty()
+            if oidc_enabled(cfg) && !next_oidc && cfg.admin_token.is_empty() {
+                return .Err("Cannot disable SSO while ICHOR_ADMIN_TOKEN is unset.")
+            }
+            if !valid_issuer(s.oidc_issuer) { return .Err("Enter an HTTP or HTTPS issuer with a host and no credentials.") }
+            if !forge.valid_slug(s.default_owner) { return .Err("Enter a valid repository owner.") }
+            if next_oidc && split_csv(s.admins).is_empty() { return .Err("Add at least one admin before enabling SSO.") }
+            if user.via_oidc && !is_admin_identity(s.admins, user.username, "") {
+                return .Err("Keep your own username in Admins while single sign-on is configured.")
+            }
+            .Ok(["oidc_client_secret"])
+        }
+        ROUTE_CONNECTIONS_RUNTIME => {
+            s.runtime_saved = true
+            s.enable_image_runner = form_get(form, "enable_image_runner", "") == "1"
+            .Ok(["cache_token", "agent_token"])
+        }
+        _ => .Err("Unknown settings section.")
+    }
+}
+
+priv fn contains_plain_secret(defaults: PortalConfig, keys: Map<str, str>, form: Map<str, str>, fields: Vec<str>) -> bool {
+    let secrets: Vec<str> = [
+        defaults.github_cfg.private_key_pem.clone(), defaults.github_cfg.webhook_secret.clone(), defaults.github_token.clone(),
+        defaults.cloud_creds.azure_client_secret.clone(), defaults.cloud_creds.azure_ssh_public_key.clone(),
+        defaults.cache_storage.azure_account_key_b64.clone(), defaults.cloud_creds.aws_secret_access_key.clone(),
+        defaults.oidc_client_secret.clone(), defaults.cache_token.clone(), defaults.agent_token.clone(),
+    ]
+    for name in keys.keys_view() { secrets.push(form_get(keys, name, "")) }
+    for name in fields { secrets.push(form_get(form, name, "").trim()) }
+    for name in form.keys_view() {
+        if fields.contains(name) || name.starts_with("clear_") || name == "enable_image_runner" { continue }
+        let value = form_get(form, name, "")
+        for secret in secrets {
+            if !secret.is_empty() && value.contains(secret) { return true }
+        }
+    }
+    false
+}
+
+priv fn save_section(cfg: PortalConfig, defaults: PortalConfig, user: SessionUser, rid: u32, form: Map<str, str>, mut keys: Map<str, str>)
+    -> http.Response needs { std.sys.Fs } {
+    let file = ci_file(cfg, "settings.json")
+    let s = settings_file(file, PortalSettings {}) ?? return http.Response.status(503)
+    let fields = match update_section(mut s, rid, form, cfg, user) {
+        .Ok(names) => names
+        .Err(message) => return banner(cfg, "/settings", "err", message)
+    }
+    if contains_plain_secret(defaults, keys, form, fields) {
+        return banner(cfg, "/settings", "err", "Keep credentials in secret fields only.")
+    }
+    let changed = false
+    for name in fields {
+        let raw = form_get(form, name, "")
+        let value = if name == "github_private_key_pem" { raw.replace("\r\n", "\n") } else { raw.trim() }
+        let clear = form_get(form, "clear_$name", "") == "1"
+        if clear && !value.is_empty() {
+            return banner(cfg, "/settings", "err", "Choose either a new value or clear the saved value, not both.")
+        }
+        if clear {
+            let _ = keys.remove(name)
+            changed = true
+        } else if !value.is_empty() {
+            if name == "github_private_key_pem" {
+                let pem = value.trim()
+                let lines = pem.lines()
+                let first = if lines.is_empty() { "" } else { lines[0].trim() }
+                let last = if lines.len() < 2 { "" } else { lines[lines.len() - 1].trim() }
+                if value.contains("\r") || value.contains("\x00") ||
+                    !first.starts_with("-----BEGIN ") || !first.ends_with("PRIVATE KEY-----") ||
+                    !last.starts_with("-----END ") || !last.ends_with("PRIVATE KEY-----") {
+                    return banner(cfg, "/settings", "err", "Paste the entire PEM private key, including its BEGIN and END lines.")
+                }
+            }
+            keys.insert(name.clone(), move value)
+            changed = true
+        }
+    }
+    if changed && (try write_reviewer_key(ci_file(cfg, "settings.secrets.json"), std.json.encode(keys))).is_err() {
+        return banner(cfg, "/settings", "err", "Could not save secrets.")
+    }
+    if (try std.sys.Fs.write_durable(file, std.json.encode(s), .Stable)).is_err() {
+        return banner(cfg, "/settings", "err", "Could not save settings.")
+    }
+    banner(cfg, "/settings", "ok", "Settings saved.")
+}
+
+priv fn settings_route(cfg: PortalConfig, defaults: PortalConfig, user: SessionUser, badges: RailBadges, req: http.Request, kind: str, flash: str)
+    -> http.Response needs { std.sys.Fs, netffi.RawNet } {
+    let keys = saved_secrets(cfg) ?? return http.Response.status(503)
+    let rid = req.route_id()
+    if rid == ROUTE_CONNECTIONS {
+        return html_response(render_settings_page(badges, settings_view(cfg, badges.viewer, keys), kind, flash))
+            .with_header("Cache-Control", "no-store")
+    }
+    let body = std.text.from_utf8_slice(req.body_bytes()) ?? return http.Response.status(400)
+    let form = parse_form(body)
+    for name in form.keys_view() {
+        if name != "github_private_key_pem" && invalid_reviewer_field(form_get(form, name, "")) {
+            return banner(cfg, "/settings", "err", "Single-line fields cannot contain line breaks or NUL bytes.")
+        }
+    }
+    if rid != ROUTE_CONNECTIONS_ROTATE { return save_section(cfg, defaults, user, rid, form, mut keys) }
+    let target = form_get(form, "target", "")
+    let label = match target {
+        "cache_token" => "Cache token"
+        "agent_token" => "Agent token"
+        _ => return banner(cfg, "/settings", "err", "Choose the cache or agent token.")
+    }
+    let token = netffi.random_hex(32) ?? return banner(cfg, "/settings", "err", "Could not generate a token.")
+    keys.insert(target.clone(), token.clone())
+    if (try write_reviewer_key(ci_file(cfg, "settings.secrets.json"), std.json.encode(keys))).is_err() {
+        return banner(cfg, "/settings", "err", "Could not save the new token.")
+    }
+    let view = settings_view(cfg, badges.viewer, keys)
+    view.newly_rotated_label = label
+    view.newly_rotated_secret = token
+    html_response(render_settings_page(badges, view, "", "")).with_header("Cache-Control", "no-store")
+}

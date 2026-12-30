@@ -1,0 +1,246 @@
+namespace forge
+
+pub struct ForgeStorageConfig {
+    pub repos_dir: str
+    pub lfs_dir: str
+    pub hooks_dir: str
+    pub logs_dir: str
+}
+
+@derive(std.Json)
+pub struct BranchInfo {
+    pub name: str
+    pub sha: str
+    pub is_default: bool
+}
+
+@derive(std.Json)
+pub struct CommitInfo {
+    pub sha: str
+    pub parents: Vec<str>
+    pub author_name: str
+    pub author_email: str
+    pub timestamp: i64
+    pub subject: str
+    pub message: str
+    pub change_id: str
+}
+
+@derive(std.Json)
+pub struct TreeEntry {
+    pub name: str
+    pub mode: str
+    pub kind: str
+    pub sha: str
+    pub size: i64
+}
+
+pub fn valid_slug(name: str) -> bool {
+    if name.is_empty() || name.contains("..") || std.text.ascii_lower_str(name).ends_with(".git") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { continue }
+        if i == 0 || (b != '.' && b != '_' && b != '-') { return false }
+    }
+    true
+}
+
+priv fn now_seconds() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+priv fn new_id() -> str needs { netffi.RawNet } fails { Error } {
+    netffi.random_hex(16) catch { _ => fail Error.Io { detail: "random generation failed" } }
+}
+
+priv fn git_exec(disk: str, args: [str], input: str) -> netffi.ExecResult needs { netffi.RawNet } fails { Error } {
+    let argv: Vec<str> = ["git"]
+    for arg in args { argv.push(arg.clone()) }
+    let env: Vec<str> = ["GIT_CONFIG_NOSYSTEM=1", "HOME=/nonexistent", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"]
+    let data = std.bytes.of_str(input)
+    netffi.exec_pipe(argv, env, disk, data) catch { _ => fail Error.Git { detail: "cannot run git" } }
+}
+
+priv fn git_text(disk: str, args: [str], input: str) -> str needs { netffi.RawNet } fails { Error } {
+    let r = git_exec(disk, args, input)?
+    if r.exit_code != 0 {
+        fail Error.Git { detail: std.text.from_utf8(r.stderr) ?? "git command failed" }
+    }
+    std.text.from_utf8(r.stdout) catch { _ => fail Error.Git { detail: "non-UTF8 git output" } }
+}
+
+priv fn init_bare(disk: str, branch: str, hooks: str) needs { netffi.RawNet } fails { Error } {
+    let result = git_exec(disk, ["init", "--bare", "--initial-branch=$branch", "--ref-format=reftable"], "")?
+    if result.exit_code != 0 {
+        let message = std.text.from_utf8(result.stderr) ?? "git init failed"
+        if !message.contains("ref-format") && !message.contains("unknown ref storage format") {
+            fail Error.Git { detail: message }
+        }
+        let _ = git_text(disk, ["init", "--bare", "--initial-branch=$branch"], "")?
+    }
+    for setting in ["receive.fsckObjects", "receive.denyDeleteCurrent", "uploadpack.allowFilter",
+                    "uploadpack.allowReachableSHA1InWant", "core.commitGraph", "repack.writeBitmaps"] {
+        let _ = git_text(disk, ["config", setting.clone(), "true"], "")?
+    }
+    let _ = git_text(disk, ["config", "core.hooksPath", hooks.clone()], "")?
+}
+
+pub fn create_bare_repo(mut store: ForgeStore, config: ForgeStorageConfig, owner: str, name: str, description: str, visibility: str, default_branch: str) -> Repo needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { Error } {
+    if !valid_slug(owner) || !valid_slug(name) || (visibility != "public" && visibility != "private") {
+        fail Error.Invalid { detail: "invalid owner, name or visibility" }
+    }
+    if default_branch.is_empty() || default_branch.starts_with("-") || default_branch == "HEAD" {
+        fail Error.Invalid { detail: "invalid branch" }
+    }
+    let id = new_id()?
+    let shard = "${config.repos_dir}/${id[0..2]}"
+    let disk = "$shard/$id.git"
+    std.sys.Fs.make_dir_all(shard) catch { _ => fail Error.Io { detail: "cannot create repository shard" } }
+    std.sys.Fs.create_dir(disk) catch { _ => fail Error.Io { detail: "cannot reserve repository path" } }
+    errdefer { let _ = try std.sys.Fs.remove_tree(disk) }
+    let _ = git_text(disk, ["check-ref-format", "refs/heads/$default_branch"], "")?
+    init_bare(disk, default_branch, config.hooks_dir)?
+    let now = now_seconds()
+    let repo = Repo {
+        id, owner: owner.clone(), name: name.clone(), description: description.clone(),
+        visibility: visibility.clone(), default_branch: default_branch.clone(), disk_path: disk.clone(),
+        created_at: now, updated_at: now,
+    }
+    store.create_repo(repo)?
+    repo
+}
+
+pub fn list_branches(disk_path: str) -> Vec<BranchInfo> needs { netffi.RawNet } fails { Error } {
+    let data = git_text(disk_path, ["for-each-ref", "--format=%(refname:strip=2)%09%(objectname)%09%(HEAD)", "refs/heads/"], "")?
+    let branches: Vec<BranchInfo> = []
+    for line in data.lines() {
+        let parts = line.split("\t")
+        if parts.len() == 3 {
+            branches.push(BranchInfo { name: parts[0].clone(), sha: parts[1].clone(), is_default: parts[2] == "*" })
+        }
+    }
+    branches
+}
+
+priv fn resolve_commit(disk: str, rev: str) -> Option<str> needs { netffi.RawNet } fails { Error } {
+    if rev.is_empty() || rev.starts_with("-") || rev.contains(":") || rev.contains("\x00") || rev.contains("\n") {
+        fail Error.Invalid { detail: "invalid revision" }
+    }
+    let r = git_exec(disk, ["rev-parse", "--verify", "--quiet", "--end-of-options", "${rev}^{commit}"], "")?
+    if r.exit_code == 1 { return .None }
+    if r.exit_code != 0 { fail Error.Git { detail: "cannot resolve revision" } }
+    .Some((std.text.from_utf8(r.stdout) ?? "").trim())
+}
+
+priv fn parse_commit(sha: str, raw: str) -> CommitInfo {
+    let split = raw.find("\n\n") ?? raw.len()
+    let headers = raw[0..split].lines()
+    let message = if split < raw.len() { raw[split + 2..raw.len()].clone() } else { "" }
+    let info = CommitInfo {
+        sha: sha.clone(), parents: [], author_name: "", author_email: "", timestamp: 0,
+        subject: message[0..(message.find("\n") ?? message.len())].clone(), message: message.clone(), change_id: "",
+    }
+    for line in headers {
+        if line.starts_with("parent ") { info.parents.push(line[7..line.len()].clone()) }
+        if line.starts_with("change-id ") { info.change_id = line[10..line.len()].trim() }
+        if line.starts_with("author ") {
+            let left = line.find(" <") ?? line.len()
+            let right = line.find("> ") ?? line.len()
+            if left >= 7 && left + 2 <= right && right + 2 <= line.len() {
+                info.author_name = line[7..left].clone()
+                info.author_email = line[left + 2..right].clone()
+                let date = line[right + 2..line.len()].clone().split(" ")
+                if date.len() > 0 { info.timestamp = std.num.parse_i64(date[0]) ?? 0 }
+            }
+        }
+    }
+    if info.change_id.is_empty() {
+        let paragraphs = message.trim().split("\n\n")
+        if paragraphs.len() > 0 {
+            for line in paragraphs[paragraphs.len() - 1].lines() {
+                if std.text.ascii_lower_str(line).starts_with("change-id:") {
+                    info.change_id = line[10..line.len()].trim()
+                }
+            }
+        }
+    }
+    info
+}
+
+pub fn list_commits(disk_path: str, rev: str, limit: u64) -> Vec<CommitInfo> needs { netffi.RawNet } fails { Error } {
+    let commits: Vec<CommitInfo> = []
+    if limit == 0 { return commits }
+    let .Some(tip) = resolve_commit(disk_path, rev)? else { return commits }
+    let ids = git_text(disk_path, ["rev-list", "--max-count=$limit", tip, "--"], "")?
+    let batch = git_text(disk_path, ["cat-file", "--batch"], ids)?
+    let at: u64 = 0
+    while at < batch.len() {
+        let end = batch.find_from("\n", at) ?? batch.len()
+        let fields = batch[at..end].clone().split(" ")
+        if fields.len() != 3 || fields[1] != "commit" || end == batch.len() {
+            fail Error.Git { detail: "invalid cat-file response" }
+        }
+        let size = std.num.parse_u64(fields[2]) catch { _ => fail Error.Git { detail: "invalid object size" } }
+        at = end + 1
+        if size >= batch.len() - at || batch.byte(at + size) != '\n' {
+            fail Error.Git { detail: "truncated commit" }
+        }
+        commits.push(parse_commit(fields[0], batch[at..at + size]))
+        at += size + 1
+    }
+    commits
+}
+
+priv fn valid_subpath(path: str) -> bool {
+    if path.is_empty() || path.contains("\x00") { return false }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+pub fn list_tree(disk_path: str, rev: str, subpath: str) -> Vec<TreeEntry> needs { netffi.RawNet } fails { Error } {
+    let entries: Vec<TreeEntry> = []
+    let .Some(tip) = resolve_commit(disk_path, rev)? else { return entries }
+    if !subpath.is_empty() && !valid_subpath(subpath) { fail Error.Invalid { detail: "invalid tree path" } }
+    let data = git_text(disk_path, ["ls-tree", "-zl", "$tip:$subpath"], "")?
+    for record in data.split("\x00") {
+        let tab = record.find("\t") ?? record.len()
+        if tab == record.len() { continue }
+        let fields = record[0..tab].clone().split(" ")
+        if fields.len() < 4 { fail Error.Git { detail: "invalid tree entry" } }
+        entries.push(TreeEntry {
+            name: record[tab + 1..record.len()].clone(), mode: fields[0].clone(), kind: fields[1].clone(),
+            sha: fields[2].clone(), size: std.num.parse_i64(fields[fields.len() - 1]) ?? -1,
+        })
+    }
+    entries
+}
+
+pub fn read_blob(disk_path: str, rev: str, filepath: str) -> Option<str> needs { netffi.RawNet } fails { Error } {
+    if !valid_subpath(filepath) { fail Error.Invalid { detail: "invalid blob path" } }
+    let .Some(tip) = resolve_commit(disk_path, rev)? else { return .None }
+    let r = git_exec(disk_path, ["cat-file", "blob", "$tip:$filepath"], "")?
+    if r.exit_code != 0 { return .None }
+    let text = std.text.from_utf8(r.stdout) catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+pub fn read_readme(disk_path: str, rev: str) -> Option<str> needs { netffi.RawNet } fails { Error } {
+    let entries = list_tree(disk_path, rev, "")?
+    for name in ["readme.md", "readme", "readme.txt", "readme.rst", "readme.markdown"] {
+        for entry in entries {
+            if entry.kind == "blob" && std.text.ascii_lower_str(entry.name) == name {
+                let r = git_exec(disk_path, ["cat-file", "blob", entry.sha.clone()], "")?
+                if r.exit_code != 0 { return .None }
+                let text = std.text.from_utf8(r.stdout) catch { std.Malformed { .. } => return .None }
+                return .Some(text)
+            }
+        }
+    }
+    .None
+}
+
+pub fn run_maintenance(disk_path: str) needs { netffi.RawNet } fails { Error } {
+    let _ = git_text(disk_path, ["maintenance", "run", "--auto"], "")?
+}

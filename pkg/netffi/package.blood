@@ -1,0 +1,29 @@
+Package {
+    name: "netffi"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: [
+            "ichor_http_request",
+            "ichor_rs256_sign",
+            "ichor_rs256_verify",
+            "ichor_rs256_generate_test_keypair",
+            "ichor_exec_pipe",
+            "ichor_exec_pipe_files",
+            "ichor_take_buffer",
+            "ichor_gunzip",
+            "ichor_sha256_hex",
+            "ichor_sha256_file",
+            "ichor_random_hex"
+        ]
+        common: Link {
+            c_sources: ["csrc/netffi.c"]
+            libs: ["curl", "z"]
+        }
+        macos: Link {
+            frameworks: ["Security", "CoreFoundation"]
+        }
+        linux: Link {
+            libs: ["crypto", "ssl"]
+        }
+    }
+}

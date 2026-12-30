@@ -1,0 +1,109 @@
+namespace forge
+
+pub fn valid_oid(oid: str) -> bool {
+    if oid.len() != 64 { return false }
+    for i in 0..oid.len() {
+        let b = oid.byte(i)
+        if !(b >= 'a' && b <= 'f') && !(b >= '0' && b <= '9') { return false }
+    }
+    true
+}
+
+@derive(std.Json)
+pub struct LfsBatchObject {
+    pub oid: str
+    pub size: i64
+}
+
+priv fn object_dir(config: ForgeStorageConfig, oid: str) -> str {
+    "${config.lfs_dir}/objects/${oid[0..2]}/${oid[2..4]}"
+}
+
+priv fn file_matches(file: str, size: i64) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(file) catch { std.sys.IoError { .. } => return false }
+    stat.kind is .File && size >= 0 && stat.len == size.to_u64()
+}
+
+priv fn record_object(mut store: ForgeStore, repo_id: str, oid: str, size: i64) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    store.begin()?
+    errdefer { let _ = try store.rollback() }
+    if store.get_lfs_object(oid)? is .Some(object) {
+        if object.size_bytes != size { fail Error.Invalid { detail: "LFS size conflict" } }
+    } else {
+        store.create_lfs_object(LfsObject { oid: oid.clone(), size_bytes: size, created_at: now_seconds() })?
+    }
+    store.link_lfs_object(repo_id, oid)?
+    store.commit()?
+}
+
+pub fn lfs_put_object(mut store: ForgeStore, config: ForgeStorageConfig, repo_id: str, oid: str, expected_size: i64, bytes: [u8]) needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { Error } {
+    if !valid_oid(oid) || expected_size < 0 || bytes.len() != expected_size.to_u64() {
+        fail Error.Invalid { detail: "invalid LFS oid or size" }
+    }
+    let digest = netffi.sha256_hex(bytes) catch { _ => fail Error.Io { detail: "cannot hash LFS data" } }
+    if digest != oid { fail Error.Invalid { detail: "LFS hash mismatch" } }
+    let staging = "${config.lfs_dir}/tmp"
+    let temp = "$staging/${new_id()?}"
+    let dir = object_dir(config, oid)
+    try {
+        std.sys.Fs.make_dir_all(staging)?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(temp, bytes)?
+        errdefer { let _ = try std.sys.Fs.remove(temp) }
+        std.sys.Fs.rename(temp, "$dir/$oid")?
+    } catch { _ => fail Error.Io { detail: "cannot publish LFS object" } }
+    record_object(mut store, repo_id, oid, expected_size)?
+}
+
+pub fn lfs_get_object_path(mut store: ForgeStore, config: ForgeStorageConfig, repo_id: str, oid: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    if !valid_oid(oid) { return .None }
+    let .Some(object) = store.get_repo_lfs_object(repo_id, oid)? else { return .None }
+    let file = "${object_dir(config, oid)}/$oid"
+    if file_matches(file, object.size_bytes) { .Some(file) } else { .None }
+}
+
+priv fn batch_error(code: i64, message: str) -> str {
+    ",\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}"
+}
+
+priv fn batch_action(operation: str, href: str, auth: str) -> str {
+    let header = if auth.is_empty() { "" } else { ",\"header\":{\"Authorization\":${std.json.encode(auth)}}" }
+    ",\"actions\":{\"${operation}\":{\"href\":${std.json.encode(href)}$header,\"expires_in\":3600}}"
+}
+
+priv fn batch_object(mut store: ForgeStore, config: ForgeStorageConfig, repo_id: str, base: str, auth: str, operation: str, obj: LfsBatchObject) -> str needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { Error } {
+    if !valid_oid(obj.oid) || obj.size < 0 { return batch_error(422, "Invalid oid or size") }
+    let file = "${object_dir(config, obj.oid)}/${obj.oid}"
+    if operation == "download" {
+        let .Some(found) = store.get_repo_lfs_object(repo_id, obj.oid)? else { return batch_error(404, "Object not found") }
+        if !file_matches(file, found.size_bytes) { return batch_error(404, "Object not found") }
+        if found.size_bytes != obj.size { return batch_error(422, "Size mismatch") }
+    } else if file_matches(file, obj.size) {
+        let digest = netffi.sha256_file(file) catch { _ => fail Error.Io { detail: "cannot verify LFS object" } }
+        if digest == obj.oid {
+            record_object(mut store, repo_id, obj.oid, obj.size)?
+            return ""
+        }
+    } else if store.get_lfs_object(obj.oid)? is .Some(existing) {
+        if existing.size_bytes != obj.size { return batch_error(422, "Size mismatch") }
+    }
+    batch_action(operation, "$base/${obj.oid}", auth)
+}
+
+pub fn handle_lfs_batch_json(mut store: ForgeStore, config: ForgeStorageConfig, repo: Repo, public_base_url: str, auth_header_for_actions: str, operation: str, objects: [LfsBatchObject]) -> str needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { Error } {
+    if operation != "upload" && operation != "download" { fail Error.Invalid { detail: "unknown LFS operation" } }
+    if !valid_slug(repo.owner) || !valid_slug(repo.name) || auth_header_for_actions.contains("\n") || auth_header_for_actions.contains("\r") {
+        fail Error.Invalid { detail: "invalid LFS destination or header" }
+    }
+    let slash = if public_base_url.ends_with("/") { "" } else { "/" }
+    let base = "$public_base_url$slash${repo.owner}/${repo.name}.git/info/lfs/objects"
+    let json = "{\"transfer\":\"basic\",\"objects\":["
+    for i in 0..objects.len() {
+        if i > 0 { json.push(",") }
+        let obj = objects[i]
+        let result = batch_object(mut store, config, repo.id, base, auth_header_for_actions, operation, obj)?
+        json.push("{\"oid\":${std.json.encode(obj.oid)},\"size\":${obj.size}$result}")
+    }
+    json.push("]}")
+    json
+}

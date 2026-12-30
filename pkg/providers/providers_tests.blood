@@ -1,0 +1,231 @@
+namespace providers
+
+layer FakeCloudTransport: netffi.Transport {
+    fn request(
+        method: str,
+        url: str,
+        headers_nl: str,
+        body: str,
+        timeout_ms: u64,
+    ) -> netffi.HttpReply fails { netffi.Error } {
+        let _ = (method.len(), headers_nl.len(), body.len(), timeout_ms)
+        if url.contains("oauth2/v2.0/token") {
+            return netffi.HttpReply { status: 200, body: "{\"access_token\":\"az_tok_123\"}", headers: "" }
+        }
+        if url.contains("prices.azure.com") {
+            return netffi.HttpReply {
+                status: 200,
+                body: "{\"Items\":[{\"productName\":\"Virtual Machines Dalv6 Series\",\"meterName\":\"D4alds v6 Spot\",\"retailPrice\":0.0351}]}",
+                headers: "",
+            }
+        }
+        if url.contains("management.azure.com") {
+            if method == "DELETE" {
+                return netffi.HttpReply { status: 204, body: "", headers: "" }
+            }
+            return netffi.HttpReply { status: 201, body: "{\"id\":\"/subscriptions/sub/vm/br-az-1\"}", headers: "" }
+        }
+        if url.contains("amazonaws.com") {
+            return netffi.HttpReply {
+                status: 200,
+                body: "<RunInstancesResponse><instancesSet><item><instanceId>i-0abc123def456</instanceId></item></instancesSet></RunInstancesResponse>",
+                headers: "",
+            }
+        }
+        netffi.HttpReply { status: 200, body: "{\"ok\":true}", headers: "" }
+    }
+}
+
+test "aws runinstances parses exact instanceId and uses live utc timestamp" {
+    provide { FakeCloudTransport } {
+        let creds = CloudCredentials {
+            aws_access_key_id: "AKIAIOSFODNN7EXAMPLE",
+            aws_secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            aws_region: "us-east-1",
+            aws_ami_id: "ami-0123456789abcdef0",
+            aws_subnet_id: "subnet-12345",
+        }
+        let pool = core.RunnerPool {
+            id: "aws-use1-4vcpu-spot",
+            name: "AWS Heavy",
+            provider: .Aws,
+            os: "linux",
+            arch: "x64",
+            cloud_region: "us-east-1",
+            instance_type: "c7i.xlarge",
+            vcpu: 4,
+            ram_gb: 8,
+            hourly_usd_micros: 62_000,
+            spot: true,
+            max_concurrency: 40,
+            priority: 30,
+            labels: "ci-heavy",
+            enabled: true,
+        }
+        let spec = LaunchSpec {
+            runner_id: "r-aws-1",
+            runner_name: "br-aws-1",
+            pool,
+            jit_config: "JIT_TOKEN",
+            cache_url: "https://ci.example.com",
+            cache_token: "tok",
+            job_id: 99,
+            repo: "acme-app",
+            workflow: "CI",
+        }
+        let launched = launch_aws_instance(creds, spec, 1_798_560_000)?
+        assert launched.external_id == "i-0abc123def456"
+
+        let script = build_cloud_init_script(spec)
+        assert script.contains("su - ichor")
+        assert script.contains("ACTIONS_RUNNER_HOOK_JOB_STARTED")
+    }
+}
+
+test "azure vm payload includes ssh key, 2020-11-01 network api, spot and nvme disk" {
+    provide { FakeCloudTransport } {
+        let creds = CloudCredentials {
+            azure_tenant_id: "t1",
+            azure_client_id: "c1",
+            azure_client_secret: "s1",
+            azure_subscription_id: "sub1",
+            azure_subnet_id: "/subscriptions/sub1/subnets/runners",
+            azure_ssh_public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest ichor@local",
+        }
+        let tok = fetch_azure_token(creds)?
+        assert tok == "az_tok_123"
+
+        let spot_micros = fetch_azure_live_spot_micros("eastus2", "Standard_D4alds_v6")?
+        assert spot_micros == .Some(35_100)
+
+        let pool = core.RunnerPool {
+            id: "azure-eus2-4vcpu-spot",
+            name: "Azure Heavy",
+            provider: .Azure,
+            os: "linux",
+            arch: "x64",
+            cloud_region: "eastus2",
+            instance_type: "Standard_D4alds_v6",
+            vcpu: 4,
+            ram_gb: 8,
+            hourly_usd_micros: 35_100,
+            spot: true,
+            max_concurrency: 40,
+            priority: 20,
+            labels: "ci-heavy",
+            enabled: true,
+        }
+        let spec = LaunchSpec {
+            runner_id: "r-1",
+            runner_name: "br-az-1",
+            pool,
+            jit_config: "JIT123",
+            cache_url: "https://ci.example.com",
+            cache_token: "tok",
+            job_id: 99,
+            repo: "acme-app",
+            workflow: "CI",
+        }
+        let payload = build_azure_vm_payload(creds, spec)?
+        assert payload.contains("\"priority\":\"Spot\"")
+        assert payload.contains("\"placement\":\"NvmeDisk\"")
+        assert payload.contains("\"networkApiVersion\":\"2020-11-01\"")
+        assert payload.contains("ssh-ed25519")
+
+        let launched = launch_azure_vm(creds, tok, spec)?
+        assert launched.external_id == "br-az-1"
+        let deleted = delete_azure_vm(creds, tok, "br-az-1")?
+        assert deleted
+    }
+}
+
+test "reaper protects healthy long-running jobs while catching boot timeouts and draining retries" {
+    provide { std.sys.MemFs } {
+        let store = core.Store.open_memory()?
+        defer store.close()
+        store.seed_defaults(1_700_000_000)?
+        let policy = store.load_policy()?
+
+        // 1. Stuck booting past 180s -> candidate
+        store.upsert_runner(core.RunnerInstance {
+            id: "stuck-boot",
+            pool_id: "azure-eus2-4vcpu-spot",
+            provider: .Azure,
+            cloud_region: "eastus2",
+            external_id: "vm-stuck",
+            name: "br-stuck",
+            instance_type: "Standard_D4alds_v6",
+            state: .Booting,
+            github_job_id: 1,
+            repo: "acme-app",
+            workflow: "CI",
+            created_at_s: 1_700_000_000,
+            started_at_s: 0,
+            finished_at_s: 0,
+            last_heartbeat_s: 1_700_000_000,
+            hourly_usd_micros: 35_100,
+            billed_usd_micros: 0,
+            spot_evicted: false,
+            simulated: false,
+        })?
+
+        // 2. Healthy 10-minute running job (no extra heartbeat yet) -> MUST NOT BE REAPED!
+        store.upsert_runner(core.RunnerInstance {
+            id: "healthy-10m",
+            pool_id: "aws-use1-4vcpu-spot",
+            provider: .Aws,
+            cloud_region: "us-east-1",
+            external_id: "i-ok",
+            name: "br-ok",
+            instance_type: "c7i.xlarge",
+            state: .Running,
+            github_job_id: 2,
+            repo: "acme-app",
+            workflow: "CI",
+            created_at_s: 1_700_000_000,
+            started_at_s: 1_700_000_030,
+            finished_at_s: 0,
+            last_heartbeat_s: 1_700_000_030,
+            hourly_usd_micros: 62_000,
+            billed_usd_micros: 0,
+            spot_evicted: false,
+            simulated: false,
+        })?
+
+        // 3. Draining runner whose prior delete failed -> MUST BE RETRIED!
+        store.upsert_runner(core.RunnerInstance {
+            id: "retry-del",
+            pool_id: "azure-eus2-4vcpu-spot",
+            provider: .Azure,
+            cloud_region: "eastus2",
+            external_id: "vm-retry",
+            name: "br-retry",
+            instance_type: "Standard_D4alds_v6",
+            state: .Draining,
+            github_job_id: 3,
+            repo: "acme-app",
+            workflow: "CI",
+            created_at_s: 1_700_000_000,
+            started_at_s: 1_700_000_030,
+            finished_at_s: 0,
+            last_heartbeat_s: 1_700_000_500,
+            hourly_usd_micros: 35_100,
+            billed_usd_micros: 0,
+            spot_evicted: false,
+            simulated: false,
+        })?
+
+        let rep = find_reap_candidates(mut store, policy, 1_700_000_600)?
+        assert rep.reaped_boot_timeout == 1
+        assert rep.reaped_draining == 1
+        assert rep.candidates.len() == 2
+        policy.idle_reap_secs = 45
+        store.touch_runner_heartbeat("healthy-10m", 1_700_000_600)?
+        assert find_reap_candidates(mut store, policy, 1_700_000_689)?.reaped_draining == 1
+        let expired = find_reap_candidates(mut store, policy, 1_700_000_690)?
+        assert expired.reaped_draining == 2
+        for entry in expired.candidates {
+            if entry.runner_id == "healthy-10m" { assert entry.reason == "heartbeat_lost" }
+        }
+    }
+}

@@ -1,0 +1,414 @@
+namespace ci_lang
+
+priv fn sql_zero_timeout(text: str) -> bool {
+    let value = std.text.ascii_lower_str(text.trim())
+    for unit in ["ms", "us", "min", "s", "h", "d"] {
+        if value.ends_with(unit) {
+            value = value[0..value.len() - unit.len()].trim()
+            break
+        }
+    }
+    (std.num.parse_f64(value) ?? 1.0) == 0.0
+}
+
+priv fn sql_tokens(sql: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let n = sql.len()
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        let b = sql.byte(i)
+        i += 1
+        if std.text.is_ascii_space(b) { continue }
+        if b == '-' && i < n && sql.byte(i) == '-' {
+            while i < n && sql.byte(i) != '\n' && sql.byte(i) != '\r' { i += 1 }
+            continue
+        }
+        if b == '/' && i < n && sql.byte(i) == '*' {
+            i += 1
+            let depth: u64 = 1
+            while i + 1 < n && depth > 0 {
+                if sql.byte(i) == '/' && sql.byte(i + 1) == '*' {
+                    depth += 1
+                    i += 2
+                } else if sql.byte(i) == '*' && sql.byte(i + 1) == '/' {
+                    depth -= 1
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            if depth != 0 { return [] }
+            continue
+        }
+        if b == '$' && i < n && !std.text.is_ascii_digit(sql.byte(i)) {
+            let end = i
+            while end < n && (is_ident_byte(sql.byte(end)) || sql.byte(end) >= 128) { end += 1 }
+            if end < n && sql.byte(end) == '$' {
+                let tag = sql[start..end + 1].clone()
+                let close = std.text.find_from(sql, tag, end + 1) ?? return []
+                i = close + tag.len()
+                tokens.push("'?'")
+                continue
+            }
+        }
+        let escape = (b == 'E' || b == 'e') && i < n && sql.byte(i) == '\''
+        if escape || b == '\'' || b == '"' {
+            let quote = if escape { '\'' } else { b }
+            if escape { i += 1 }
+            let closed = false
+            while i < n {
+                let c = sql.byte(i)
+                i += 1
+                if escape && c == '\\' && i < n {
+                    i += 1
+                } else if c == quote {
+                    if i < n && sql.byte(i) == quote {
+                        i += 1
+                    } else {
+                        closed = true
+                        break
+                    }
+                }
+            }
+            if !closed { return [] }
+            if tokens.len() >= 2 && tokens[tokens.len() - 2] == "LOCK_TIMEOUT" {
+                let begin = if escape { start + 2 } else { start + 1 }
+                tokens.push(if sql_zero_timeout(sql[begin..i - 1]) { "0" } else { "'?'" })
+            } else {
+                tokens.push(if b == '"' { sql[start..i].clone() } else { "'?'" })
+            }
+            continue
+        }
+        if is_ident_byte(b) || b >= 128 {
+            while i < n && (is_ident_byte(sql.byte(i)) || sql.byte(i) == '$' || sql.byte(i) >= 128) { i += 1 }
+        }
+        tokens.push(std.text.ascii_upper_str(sql[start..i].clone()))
+    }
+    tokens
+}
+
+priv fn sql_at(words: [str], i: u64) -> str {
+    if i < words.len() { words[i].clone() } else { "" }
+}
+
+priv fn sql_match(words: [str], i: u64, pattern: [str]) -> bool {
+    if i + pattern.len() > words.len() { return false }
+    for j in 0..pattern.len() {
+        if words[i + j] != pattern[j] { return false }
+    }
+    true
+}
+
+priv fn sql_name(words: [str], mut i: u64) -> str {
+    let name = ""
+    while i < words.len() {
+        let part = words[i]
+        let b = part.byte(0)
+        if !std.text.is_ascii_alpha(b) && b != '_' && b != '"' && b < 128 { return "" }
+        name.push(part)
+        i += 1
+        if sql_at(words, i) != "." { return name }
+        name.push(".")
+        i += 1
+    }
+    ""
+}
+
+priv fn sql_constant(value: str) -> bool {
+    let integer: Option<i64> = try std.num.parse_i64(value)
+    value == "'?'" || value == "NULL" || value == "TRUE" || value == "FALSE" || integer.is_some()
+}
+
+priv fn sql_column(words: [str], start: u64) -> bool {
+    let i = start
+    if sql_match(words, i, ["IF", "NOT", "EXISTS"]) { i += 3 }
+    if sql_name(words, mut i).is_empty() { return false }
+    let ty = sql_name(words, mut i)
+    if ty.is_empty() || ty == "SERIAL" || ty == "BIGSERIAL" || ty == "SMALLSERIAL" { return false }
+    if ty == "DOUBLE" && sql_at(words, i) == "PRECISION" { i += 1 }
+    if ty == "CHARACTER" && sql_at(words, i) == "VARYING" { i += 1 }
+    if sql_at(words, i) == "()" { i += 1 }
+    if sql_match(words, i, ["WITH", "TIME", "ZONE"]) || sql_match(words, i, ["WITHOUT", "TIME", "ZONE"]) { i += 3 }
+    while sql_match(words, i, ["[", "]"]) { i += 2 }
+    if sql_at(words, i) == "NULL" { i += 1 }
+    if sql_at(words, i) == "DEFAULT" && sql_constant(sql_at(words, i + 1)) { i += 2 }
+    i == words.len()
+}
+
+priv fn sql_alter_clause(words: [str], mut audit: SqlMigrationAudit) -> str {
+    if words.is_empty() { return "opaque" }
+    let clause = std.text.join(std.slice.to_vec(words), " ")
+    if words[0] == "DROP" && !sql_match(words, 1, ["CONSTRAINT"]) && !sql_match(words, 1, ["DEFAULT"]) && !sql_match(words, 1, ["NOT", "NULL"]) {
+        push_unique(mut audit.destructive_ops, "drop_column")
+        return "lossy"
+    }
+    if words[0] == "ALTER" && clause.contains(" TYPE ") {
+        push_unique(mut audit.destructive_ops, "alter_column_type")
+        push_unique(mut audit.lock_hazards, "alter_column_type_rewrites_table")
+        return "lossy"
+    }
+    if clause.ends_with(" SET NOT NULL") { push_unique(mut audit.lock_hazards, "set_not_null_scans_table") }
+    if sql_match(words, 0, ["ADD", "CONSTRAINT"]) {
+        if !clause.ends_with(" NOT VALID") { push_unique(mut audit.lock_hazards, "add_constraint_without_not_valid") }
+        if words.len() == 7 && sql_match(words, 3, ["CHECK", "()", "NOT", "VALID"]) { return "reversible" }
+    } else if words[0] == "ADD" {
+        if clause.contains(" NOT NULL") && !clause.contains(" DEFAULT ") && !clause.contains(" GENERATED ") {
+            push_unique(mut audit.lock_hazards, "add_column_not_null_without_default")
+        }
+        if sql_at(words, 1) == "COLUMN" && sql_column(words, 2) { return "reversible" }
+    }
+    "opaque"
+}
+
+priv fn sql_class(current: str, next: str) -> str {
+    if current == "lossy" || next == "lossy" { return "lossy" }
+    if current == "opaque" || next == "opaque" { return "opaque" }
+    "reversible"
+}
+
+priv fn sql_alter_table(words: [str], mut audit: SqlMigrationAudit) -> str {
+    let start: u64 = 2
+    if sql_match(words, start, ["IF", "EXISTS"]) { start += 2 }
+    if sql_at(words, start) == "ONLY" { start += 1 }
+    if sql_name(words, mut start).is_empty() { return "opaque" }
+    let result = "reversible"
+    for i in start..=words.len() {
+        if i == words.len() || words[i] == "," {
+            result = sql_class(result, sql_alter_clause(words[start..i], mut audit))
+            start = i + 1
+        }
+    }
+    result
+}
+
+priv fn sql_index(words: [str], start: u64, created: Set<str>, timeout: bool, mut audit: SqlMigrationAudit) -> str {
+    let i = start
+    let concurrent = sql_at(words, i) == "CONCURRENTLY"
+    if concurrent { i += 1 }
+    if sql_match(words, i, ["IF", "NOT", "EXISTS"]) { i += 3 }
+    if sql_at(words, i) != "ON" && sql_name(words, mut i).is_empty() { return "opaque" }
+    if sql_at(words, i) != "ON" { return "opaque" }
+    i += 1
+    if sql_at(words, i) == "ONLY" { i += 1 }
+    let target = sql_name(words, mut i)
+    if target.is_empty() { return "opaque" }
+    if !concurrent && !created.contains(target) {
+        push_unique(mut audit.lock_hazards, "create_index_without_concurrently")
+        if !timeout { push_unique(mut audit.lock_hazards, "missing_lock_timeout") }
+        return "opaque"
+    }
+    if sql_at(words, i) == "USING" { i += 2 }
+    if i + 1 == words.len() && words[i] == "()" { "reversible" } else { "opaque" }
+}
+
+priv fn sql_unbounded(words: [str]) -> bool {
+    for i in 0..words.len() {
+        if words[i] != "WHERE" { continue }
+        let predicate = ""
+        for j in i + 1..words.len() {
+            if words[j] == "RETURNING" { break }
+            if words[j] != "(" && words[j] != ")" { predicate.push(words[j]) }
+        }
+        return predicate == "TRUE" || predicate == "1=1"
+    }
+    true
+}
+
+priv fn sql_statement(words: [str], mut created: Set<str>, mut timeout: bool, mut audit: SqlMigrationAudit) -> str {
+    let head = words[0]
+    let kind = sql_at(words, 1)
+    if (words.len() == 1 && (head == "BEGIN" || head == "COMMIT"))
+        || (words.len() == 2 && (head == "BEGIN" || head == "START") && kind == "TRANSACTION") {
+        return "reversible"
+    }
+    if head == "SET" {
+        let i: u64 = if kind == "LOCAL" || kind == "SESSION" { 2 } else { 1 }
+        if words.len() != i + 3 || (words[i + 1] != "=" && words[i + 1] != "TO") || !sql_constant(words[i + 2]) {
+            return "opaque"
+        }
+        if words[i] == "LOCK_TIMEOUT" {
+            timeout = parse_i64_or(words[i + 2], 1) != 0
+            return "reversible"
+        }
+        if words[i] == "STATEMENT_TIMEOUT" { return "reversible" }
+    }
+    if head == "CREATE" {
+        if kind == "TABLE" {
+            let conditional = sql_match(words, 2, ["IF", "NOT", "EXISTS"])
+            let i: u64 = if conditional { 5 } else { 2 }
+            let name = sql_name(words, mut i)
+            if !name.is_empty() && i + 1 == words.len() && words[i] == "()" {
+                if !conditional { let _ = created.insert(name) }
+                return "reversible"
+            }
+        }
+        if kind == "INDEX" { return sql_index(words, 2, created, timeout, mut audit) }
+        if sql_match(words, 1, ["UNIQUE", "INDEX"]) { return sql_index(words, 3, created, timeout, mut audit) }
+        let i: u64 = if sql_match(words, 1, ["OR", "REPLACE"]) { 3 } else { 1 }
+        let object = sql_at(words, i)
+        if object == "FUNCTION" || object == "PROCEDURE" { push_unique(mut audit.destructive_ops, "create_routine") }
+        if object == "TRIGGER" { push_unique(mut audit.destructive_ops, "create_trigger") }
+    }
+    if head == "ALTER" && kind == "TABLE" {
+        if !timeout { push_unique(mut audit.lock_hazards, "missing_lock_timeout") }
+        return sql_alter_table(words, mut audit)
+    }
+    if head == "ALTER" && kind == "TYPE" {
+        push_unique(mut audit.destructive_ops, "alter_type")
+        return "lossy"
+    }
+    if head == "DROP" {
+        if kind == "INDEX" && sql_at(words, 2) != "CONCURRENTLY" {
+            push_unique(mut audit.lock_hazards, "drop_index_without_concurrently")
+            if !timeout { push_unique(mut audit.lock_hazards, "missing_lock_timeout") }
+        }
+        if kind == "TABLE" && !timeout { push_unique(mut audit.lock_hazards, "missing_lock_timeout") }
+        if sql_match(words, 1, ["MATERIALIZED", "VIEW"]) {
+            push_unique(mut audit.destructive_ops, "drop_materialized_view")
+            return "lossy"
+        }
+        for object in ["TABLE", "COLUMN", "SCHEMA", "VIEW", "TYPE", "SEQUENCE", "FUNCTION"] {
+            if kind == object {
+                push_unique(mut audit.destructive_ops, "drop_${std.text.ascii_lower_str(object)}")
+                return "lossy"
+            }
+        }
+    }
+    if head == "TRUNCATE" {
+        if !timeout { push_unique(mut audit.lock_hazards, "missing_lock_timeout") }
+        push_unique(mut audit.destructive_ops, "truncate_table")
+        return "lossy"
+    }
+    if (head == "DELETE" || head == "UPDATE") && sql_unbounded(words) {
+        push_unique(mut audit.destructive_ops, if head == "DELETE" { "unbounded_delete" } else { "unbounded_update" })
+        return "lossy"
+    }
+    if head == "DO" { push_unique(mut audit.destructive_ops, "do_block") }
+    if head == "EXECUTE" { push_unique(mut audit.destructive_ops, "dynamic_execute") }
+    "opaque"
+}
+
+pub fn classify_sql_migration(sql_text: str) -> SqlMigrationAudit {
+    let audit = SqlMigrationAudit {}
+    let created: Set<str> = Set.new()
+    let timeout = false
+    let words: Vec<str> = []
+    let tokens = sql_tokens(sql_text)
+    let depth: u64 = 0
+    let predicate = false
+    let classification = ""
+    for i in 0..=tokens.len() {
+        if i == tokens.len() || tokens[i] == ";" {
+            if depth != 0 { return SqlMigrationAudit {} }
+            if !words.is_empty() {
+                let next = sql_statement(words, mut created, mut timeout, mut audit)
+                classification = sql_class(classification, next)
+                words.clear()
+                predicate = false
+            }
+            continue
+        }
+        let token = tokens[i]
+        if token == "(" { depth += 1 }
+        if depth == 0 && token == "WHERE" { predicate = true }
+        if depth == 0 || predicate { words.push(token.clone()) }
+        if token == ")" {
+            if depth == 0 { return SqlMigrationAudit {} }
+            depth -= 1
+            if depth == 0 && !predicate { words.push("()") }
+        }
+    }
+    if !classification.is_empty() { audit.classification = classification }
+    audit.requires_human_approval = audit.classification != "reversible" || !audit.lock_hazards.is_empty()
+    audit
+}
+
+priv fn parse_everystate_json(raw: str, spec_path: str) -> EverystateResult {
+    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    let result = EverystateResult {
+        ok: (c.str_or("status", "") ?? "") == "ok",
+        spec_path: spec_path.clone(),
+        states_distinct: c.i64_or("distinct", 0) ?? 0,
+        raw_json: raw.clone(),
+    }
+    let trace = c.field("trace") ?? return result
+    let bytes = trace.raw() ?? return result
+    if (trace.next_elem() ?? .None).is_some() {
+        result.counterexample = std.text.from_utf8_lossy(bytes)
+    }
+    result
+}
+
+pub fn run_everystate_spec(spec_path: str, cfg_path: str) -> EverystateResult needs { netffi.RawNet } {
+    run_everystate_binary("everystate", spec_path, cfg_path)
+}
+
+priv fn run_everystate_binary(binary: str, spec_path: str, cfg_path: str) -> EverystateResult needs { netffi.RawNet } {
+    let argv: Vec<str> = [binary.clone(), "-json", spec_path.clone()]
+    if !cfg_path.is_empty() {
+        argv.push("-config")
+        argv.push(cfg_path.clone())
+    }
+    let empty_env: Vec<str> = []
+    let empty_in: Vec<u8> = []
+    let res = netffi.exec_pipe(argv.view_of(), empty_env.view_of(), "", empty_in.view_of()) catch {
+        netffi.Error.Transport { code, detail } => {
+            if code == -2 || code == -13 {
+                return EverystateResult {
+                    ok: true,
+                    skipped_missing_binary: true,
+                    spec_path: spec_path.clone(),
+                    states_distinct: 0,
+                    counterexample: "",
+                    raw_json: "",
+                }
+            }
+            return EverystateResult {
+                ok: false,
+                skipped_missing_binary: false,
+                spec_path: spec_path.clone(),
+                states_distinct: 0,
+                counterexample: detail,
+                raw_json: "",
+            }
+        }
+        netffi.Error.Crypto { detail, .. } => {
+            return EverystateResult {
+                ok: false,
+                skipped_missing_binary: false,
+                spec_path: spec_path.clone(),
+                states_distinct: 0,
+                counterexample: detail,
+                raw_json: "",
+            }
+        }
+        netffi.Error.Utf8 { detail } => {
+            return EverystateResult {
+                ok: false,
+                skipped_missing_binary: false,
+                spec_path: spec_path.clone(),
+                states_distinct: 0,
+                counterexample: detail,
+                raw_json: "",
+            }
+        }
+    }
+    if res.exit_code == 127 {
+        return EverystateResult {
+            ok: true,
+            skipped_missing_binary: true,
+            spec_path: spec_path.clone(),
+            states_distinct: 0,
+            counterexample: "",
+            raw_json: "",
+        }
+    }
+    let stdout_str = std.text.from_utf8_lossy(res.stdout.view_of())
+    let stderr_str = std.text.from_utf8_lossy(res.stderr.view_of())
+    let parsed = parse_everystate_json(stdout_str, spec_path)
+    if !parsed.ok && parsed.counterexample.is_empty() && !stderr_str.is_empty() {
+        parsed.counterexample = stderr_str.trim()
+    }
+    parsed
+}

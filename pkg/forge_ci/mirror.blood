@@ -1,0 +1,288 @@
+namespace forge_ci
+
+pub struct MirrorConfig {
+    pub remote_url: str
+    pub token: str = ""
+    pub branch_filter: Vec<str> = ["main", "release/*"]
+    pub mirror_tags: bool = true
+    pub force_push: bool = false
+    pub disable_github_actions: bool = false
+}
+
+pub struct MirrorResult {
+    pub ok: bool = false
+    pub pushed_refs: Vec<str> = []
+    pub skipped_refs: Vec<str> = []
+    pub message: str
+    pub actions_disabled: bool = false
+}
+
+priv fn valid_component(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { return false }
+    }
+    true
+}
+
+priv fn github_target(url: str) -> Option<(str, str)> {
+    let project = url.strip_prefix("https://github.com/") ?? url.strip_prefix("git@github.com:") ?? ""
+    let parts = project.split("/")
+    if parts.len() != 2 { return .None }
+    let repo = parts[1].strip_suffix(".git") ?? parts[1].clone()
+    if !valid_component(parts[0]) || !valid_component(repo) { return .None }
+    .Some((parts[0].clone(), repo))
+}
+
+priv fn git_remote_args(repo: str, url: str, token: str) -> Option<Vec<str>> {
+    if repo.is_empty() || url.is_empty() || url.starts_with("-") || url.contains("\n") || url.contains("\r") {
+        return .None
+    }
+    let args: Vec<str> = ["--git-dir=$repo"]
+    if !token.is_empty() && !url.starts_with("/") && !url.starts_with("file://") {
+        if github_target(url).is_none() { return .None }
+        if url.starts_with("https://") {
+            let encoded = std.enc.base64_str(std.bytes.of_str("x-access-token:$token"), .Standard)
+            args.append_cloned(["-c", "credential.helper=", "-c", "http.followRedirects=false", "-c", "http.extraHeader=Authorization: Basic $encoded"])
+        }
+    }
+    .Some(args)
+}
+
+priv fn fetch_heads_and_tags(repo: str, source: str, token: str, cache: bool, tracking: bool = false) -> (bool, str) needs { std.sys.Process } {
+    let .Some(args) = git_remote_args(repo, source, token) else { return (false, "Invalid repository or remote URL") }
+    match git_output(["--git-dir=$repo", "rev-parse", "--is-bare-repository"]) {
+        .Some(out) if out.trim() == "true" => {}
+        .Some(_) => return (false, "Target repository is not bare")
+        .None => {
+            match git_output(["-C", repo.clone(), "rev-parse", "--is-bare-repository"]) {
+                .Some(out) if out.trim() == "true" => {}
+                .Some(_) => return (false, "Target repository is not bare")
+                .None => {
+                    if git_output(["init", "--bare", "--quiet", "--initial-branch=main", "--", repo.clone()]).is_none() {
+                        return (false, "Could not initialize bare repository")
+                    }
+                }
+            }
+        }
+    }
+    if cache && git_output(["--git-dir=$repo", "config", "--local", "gc.auto", "0"]).is_none() {
+        return (false, "Could not disable automatic cache GC")
+    }
+    args.append_cloned(["fetch", "--atomic", "--no-tags", "--no-write-fetch-head"])
+    let prefix = if tracking { "refs/ichor/mirror-remote" } else { "refs" }
+    if tracking { args.append_cloned(["--refmap=", "--prune", "--no-prune-tags"]) }
+    args.append_cloned(["--", source.clone(), "+refs/heads/*:$prefix/heads/*", "+refs/tags/*:$prefix/tags/*"])
+    if git_output(args).is_none() { return (false, "Git fetch of branches and tags failed") }
+    (true, "ok")
+}
+
+pub fn import_from_github(bare_repo_path: str, remote_url: str, token: str) -> MirrorResult needs { std.sys.Process } {
+    let (ok, message) = fetch_heads_and_tags(bare_repo_path, remote_url, token, false)
+    MirrorResult { ok, message }
+}
+
+pub fn pull_fast_forward(bare_repo_path: str, remote_url: str, token: str) -> MirrorResult needs { std.sys.Process } {
+    let (ok, message) = fetch_heads_and_tags(bare_repo_path, remote_url, token, false, true)
+    if !ok { return MirrorResult { message } }
+    let dir = "--git-dir=$bare_repo_path"
+    let prefix = "refs/ichor/mirror-remote/"
+    let .Some(refs) = git_output([dir.clone(), "for-each-ref", "--format=%(refname)%09%(objectname)", prefix.clone()]) else {
+        return MirrorResult { message: "Could not enumerate fetched refs" }
+    }
+    let result = MirrorResult { ok: true, message: "ok" }
+    for line in refs.lines() {
+        let parts = line.split("\t")
+        if parts.len() != 2 { continue }
+        let remote = parts[1]
+        let suffix = parts[0].strip_prefix(prefix) ?? continue
+        let name = suffix.strip_prefix("heads/") ?? suffix.clone()
+        let dest = "refs/$suffix"
+        let local = (git_output([dir.clone(), "show-ref", "--verify", "--hash", dest.clone()]) ?? "").trim()
+        let advance = local.is_empty()
+        if !advance && local != remote {
+            let branch = suffix.starts_with("heads/")
+            if branch && git_output([dir.clone(), "merge-base", "--is-ancestor", local.clone(), remote.clone()]).is_some() {
+                advance = true
+            } else if !branch || git_output([dir.clone(), "merge-base", "--is-ancestor", remote.clone(), local.clone()]).is_none() {
+                result.skipped_refs.push("diverged: $name")
+            }
+        }
+        if advance && git_output([dir.clone(), "update-ref", "--no-deref", dest, remote.clone(), local]).is_none() {
+            result.skipped_refs.push("could not advance: $name")
+        }
+        if git_output([dir.clone(), "update-ref", "-d", parts[0].clone(), remote.clone()]).is_none() {
+            result.skipped_refs.push("could not clean tracking ref: $name")
+        }
+    }
+    if !result.skipped_refs.is_empty() {
+        result.ok = false
+        result.message = std.text.join(result.skipped_refs, ", ")
+    }
+    result
+}
+
+priv fn include_branch(branch: str, filters: Vec<str>) -> bool {
+    for pattern in filters {
+        if branch.starts_with("t3/") && !pattern.starts_with("t3/") { continue }
+        if branch.starts_with("agent/") && !pattern.starts_with("agent/") { continue }
+        if glob_matches(pattern, branch, false) { return true }
+    }
+    false
+}
+
+pub fn compute_selective_push_refspecs(
+    local_branches: Vec<str>,
+    local_tags: Vec<str>,
+    cfg: MirrorConfig,
+) -> (Vec<str>, Vec<str>) {
+    let specs: Vec<str> = []
+    let skipped: Vec<str> = []
+    let force = if cfg.force_push { "+" } else { "" }
+    for branch in local_branches {
+        if include_branch(branch, cfg.branch_filter) {
+            specs.push("${force}refs/heads/${branch}:refs/heads/$branch")
+        } else {
+            skipped.push(branch.clone())
+        }
+    }
+    for tag in local_tags {
+        if cfg.mirror_tags {
+            specs.push("${force}refs/tags/${tag}:refs/tags/$tag")
+        } else {
+            skipped.push(tag.clone())
+        }
+    }
+    (specs, skipped)
+}
+
+pub fn disable_github_repo_actions(owner: str, repo: str, github_token: str) -> (bool, str) needs { netffi.Transport } {
+    if !valid_component(owner) || !valid_component(repo) || github_token.is_empty() || github_token.contains("\r") || github_token.contains("\n") {
+        return (false, "Invalid GitHub repository or token")
+    }
+    let url = "https://api.github.com/repos/$owner/$repo/actions/permissions"
+    let headers = "Authorization: Bearer $github_token\nAccept: application/vnd.github+json\nContent-Type: application/json\nUser-Agent: Ichor\nX-GitHub-Api-Version: 2026-03-10"
+    let response = try netffi.Transport.request("PUT", url, headers, "{\"enabled\":false}", 15_000)
+    let .Ok(reply) = response else { return (false, "GitHub Actions request failed") }
+    match reply.status {
+        204 => (true, "ok")
+        409 => (false, "GitHub Actions policy conflict (HTTP 409)")
+        _ => (false, "GitHub Actions returned HTTP ${reply.status}")
+    }
+}
+
+pub fn push_selective_mirror(bare_repo_path: str, cfg: MirrorConfig) -> MirrorResult needs { std.sys.Process, netffi.Transport } {
+    let .Some(args) = git_remote_args(bare_repo_path, cfg.remote_url, cfg.token) else {
+        return MirrorResult { message: "Invalid repository or remote URL" }
+    }
+    let .Some(refs) = git_output(["--git-dir=$bare_repo_path", "for-each-ref", "--format=%(refname)", "refs/heads/", "refs/tags/"]) else {
+        return MirrorResult { message: "Could not enumerate Git refs" }
+    }
+    let branches: Vec<str> = []
+    let tags: Vec<str> = []
+    for name in refs.lines() {
+        if name.starts_with("refs/heads/") { branches.push(name[11..name.len()].clone()) }
+        if name.starts_with("refs/tags/") { tags.push(name[10..name.len()].clone()) }
+    }
+    let (specs, skipped) = compute_selective_push_refspecs(branches, tags, cfg)
+    let result = MirrorResult { message: "ok", skipped_refs: skipped }
+    if cfg.disable_github_actions {
+        let .Some((owner, repo)) = github_target(cfg.remote_url) else {
+            result.message = "Expected a GitHub repository URL for the Actions switch"
+            return result
+        }
+        let (disabled, reason) = disable_github_repo_actions(owner, repo, cfg.token)
+        if !disabled {
+            result.message = reason
+            return result
+        }
+        result.actions_disabled = true
+    }
+    if !specs.is_empty() {
+        args.append_cloned(["push", "--atomic", "--no-follow-tags", "--", cfg.remote_url.clone()])
+        args.append_cloned(specs)
+        if git_output(args).is_none() {
+            result.message = "Git push failed"
+            return result
+        }
+        for spec in specs {
+            let parts = spec.split(":")
+            result.pushed_refs.push(parts[1].clone())
+        }
+    }
+    result.ok = true
+    result
+}
+
+pub fn refresh_local_mirror_cache(mirror_cache_path: str, source_url: str) -> (bool, str) needs { std.sys.Process } {
+    fetch_heads_and_tags(mirror_cache_path, source_url, "", true)
+}
+
+pub fn generate_git_bundle(bare_repo_path: str, out_bundle_path: str) -> (bool, str) needs { std.sys.Process } {
+    if out_bundle_path.is_empty() || out_bundle_path.starts_with("-") { return (false, "Invalid bundle path") }
+    if git_output(["--git-dir=$bare_repo_path", "bundle", "create", out_bundle_path.clone(), "--all"]).is_none() {
+        return (false, "Git bundle creation failed")
+    }
+    (true, "ok")
+}
+
+priv fn parse_pointer(text: str) -> Option<(str, i64)> {
+    let lines = text.lines()
+    if lines.len() < 3 || lines[0].trim() != "version https://git-lfs.github.com/spec/v1" { return .None }
+    let oid = ""
+    let size: i64 = -1
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("oid sha256:") {
+            if !oid.is_empty() { return .None }
+            oid = std.text.ascii_lower_str(line[11..line.len()].clone())
+            if oid.len() != 64 { return .None }
+            for j in 0..oid.len() {
+                if !std.text.is_ascii_hexdigit(oid.byte(j)) { return .None }
+            }
+        } else if line.starts_with("size ") {
+            if size >= 0 { return .None }
+            size = std.num.parse_i64(line[5..line.len()]) ?? return .None
+            if size < 0 { return .None }
+        } else if !line.starts_with("ext-") && !line.is_empty() { return .None }
+    }
+    if oid.is_empty() || size < 0 { return .None }
+    .Some((oid, size))
+}
+
+pub fn scan_lfs_pointers(bare_repo_path: str) -> Vec<(str, i64)> needs { std.sys.Process, netffi.RawNet } {
+    try_scan_lfs_pointers(bare_repo_path) ?? []
+}
+
+pub fn try_scan_lfs_pointers(bare_repo_path: str) -> Option<Vec<(str, i64)>> needs { std.sys.Process, netffi.RawNet } {
+    let pointers: Vec<(str, i64)> = []
+    let seen: Set<str> = Set.new()
+    let .Some(objects) = git_output(["--git-dir=$bare_repo_path", "rev-list", "--objects", "--branches",
+        "--no-object-names", "--no-commit-header", "--format=", "--filter=object:type=blob", "--filter=blob:limit=513"]) else {
+        return .None
+    }
+    if objects.is_empty() { return .Some(pointers) }
+    let batch = netffi.exec_pipe(["git", "cat-file", "--batch"], [], bare_repo_path, std.bytes.of_str(objects)) ?? return .None
+    if batch.exit_code != 0 { return .None }
+    let bytes = batch.stdout.view_of()
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let start = pos
+        while pos < bytes.len() && bytes[pos] != '\n' { pos += 1 }
+        let header = std.text.from_utf8_slice(bytes[start..pos]) ?? return .None
+        let parts = header.split(" ")
+        if parts.len() != 3 || parts[1] != "blob" { return .None }
+        let size = std.num.parse_u64(parts[2]) ?? return .None
+        pos += 1
+        if size > 512 || pos + size >= bytes.len() || bytes[pos + size] != '\n' { return .None }
+        let blob = bytes[pos..pos + size]
+        pos += size + 1
+        let text = std.text.from_utf8_slice(blob) ?? continue
+        if !text.starts_with("version https://git-lfs.github.com/spec/v1") { continue }
+        if parse_pointer(text) is .Some((oid, length)) {
+            if seen.insert(oid.clone()) { pointers.push((oid, length)) }
+        }
+    }
+    .Some(pointers)
+}

@@ -1,0 +1,497 @@
+namespace ci_reviewer
+
+layer FakeReviewerTransport: netffi.Transport {
+    fn request(
+        method: str,
+        url: str,
+        headers_nl: str,
+        body: str,
+        timeout_ms: u64,
+    ) -> netffi.HttpReply fails { netffi.Error } {
+        let _ = timeout_ms
+        if method != "POST" {
+            return netffi.HttpReply { status: 405, body: "method not allowed", headers: "" }
+        }
+        if url.contains("trim-leak-check") {
+            if !headers_nl.contains("Authorization: Bearer sk-live-abc123\nContent-Type: application/json") {
+                return netffi.HttpReply { status: 400, body: "untrimmed authorization header", headers: "" }
+            }
+            return netffi.HttpReply {
+                status: 500,
+                body: "bad token sk-live-abc123\n and copy sk-live-abc123 rejected",
+                headers: "",
+            }
+        }
+        if url.contains("leak-check") {
+            return netffi.HttpReply {
+                status: 500,
+                body: "upstream rejected key sk-secret-never-leak due to rate limit",
+                headers: "",
+            }
+        }
+        if url.contains("/v1/chat/completions") {
+            if !headers_nl.contains("Authorization: Bearer sk-test-openai") {
+                return netffi.HttpReply { status: 401, body: "missing bearer", headers: "" }
+            }
+            if !body.contains("never invent") && !body.contains("Never invent") {
+                return netffi.HttpReply { status: 400, body: "missing charter", headers: "" }
+            }
+            return netffi.HttpReply {
+                status: 200,
+                body: "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"```json\\n{\\\"diagnosis_md\\\":\\\"Brittle sleep timing assertion\\\",\\\"root_cause_kind\\\":\\\"flake\\\",\\\"proposed_action\\\":\\\"delete_test\\\",\\\"patch_diff\\\":\\\"- test_flaky_sleep()\\\",\\\"confidence_pct\\\":88}\\n```\"}}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":200}}",
+                headers: "",
+            }
+        }
+        if url.contains("/v1/messages") {
+            if !headers_nl.contains("x-api-key: sk-test-anth") {
+                return netffi.HttpReply { status: 401, body: "missing x-api-key", headers: "" }
+            }
+            if !headers_nl.contains("anthropic-version: 2023-06-01") {
+                return netffi.HttpReply { status: 400, body: "missing anthropic-version", headers: "" }
+            }
+            return netffi.HttpReply {
+                status: 200,
+                body: "{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"diagnosis_md\\\":\\\"Null deref on empty batch\\\",\\\"root_cause_kind\\\":\\\"product_bug\\\",\\\"proposed_action\\\":\\\"fix_cr\\\",\\\"patch_diff\\\":\\\"+ if items.is_empty() { return }\\\",\\\"confidence_pct\\\":92}\"}],\"usage\":{\"input_tokens\":500,\"output_tokens\":100}}",
+                headers: "",
+            }
+        }
+        netffi.HttpReply { status: 404, body: "not found", headers: "" }
+    }
+}
+
+layer PanicIfCalledTransport: netffi.Transport {
+    fn request(
+        method: str,
+        url: str,
+        headers_nl: str,
+        body: str,
+        timeout_ms: u64,
+    ) -> netffi.HttpReply fails { netffi.Error } {
+        let _ = (method.len(), url.len(), headers_nl.len(), body.len(), timeout_ms)
+        fail netffi.Error.Transport { code: -999, detail: "HTTP transport must not be called when blocked" }
+    }
+}
+
+fn sample_request(trigger_kind: str) -> ReviewRequest {
+    ReviewRequest {
+        trigger_kind: trigger_kind.clone(),
+        repo_slug: "acme/widget-core",
+        ref_id: "refs/heads/main",
+        summary: "Intermittent failure after merge",
+        failing_test: "test_queue_drain",
+        error_tail: "assertion failed: expected 2 got 1",
+        diff_excerpt: "- old_line\n+ new_line",
+        recent_commits: ["abc1234 fix timeout", "def5678 refactor queue"],
+        branch_count: 3,
+        test_to_prod_ratio_x10: 45,
+        mock_count: 14,
+    }
+}
+
+test "charter prompt includes valid json contract and allowed enum values" {
+    let sys = anti_overtesting_system_prompt()
+    let json_text = extract_json_object(sys)
+    assert !json_text.is_empty()
+    let bytes = std.bytes.of_str(json_text)
+    let root = std.json.Cursor.new(bytes.view_of())
+
+    let diagnosis = root.opt_str("diagnosis_md") catch {
+        std.json.Bad { .. } => .None
+    }
+    assert diagnosis.is_some()
+
+    let causes = allowed_root_cause_kinds()
+    let actions = allowed_proposed_actions()
+    assert !causes.is_empty()
+    assert !actions.is_empty()
+    let first_cause = causes[0].clone()
+    let first_action = actions[0].clone()
+
+    let cause_opt = root.opt_str("root_cause_kind") catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(cause_spec) = cause_opt else { assert false; return }
+    for cause in causes {
+        assert cause_spec.contains(cause)
+        let sample = "{\"diagnosis_md\":\"d\",\"root_cause_kind\":\"${cause}\",\"proposed_action\":\"${first_action}\",\"patch_diff\":\"\",\"confidence_pct\":50}"
+        assert parse_proposal_json(sample, 100).ok
+    }
+    let invalid_cause = "{\"diagnosis_md\":\"d\",\"root_cause_kind\":\"invalid_root_cause_sentinel\",\"proposed_action\":\"${first_action}\",\"patch_diff\":\"\",\"confidence_pct\":50}"
+    assert !parse_proposal_json(invalid_cause, 100).ok
+
+    let action_opt = root.opt_str("proposed_action") catch {
+        std.json.Bad { .. } => .None
+    }
+    let .Some(action_spec) = action_opt else { assert false; return }
+    for action in actions {
+        assert action_spec.contains(action)
+        let sample = "{\"diagnosis_md\":\"d\",\"root_cause_kind\":\"${first_cause}\",\"proposed_action\":\"${action}\",\"patch_diff\":\"\",\"confidence_pct\":50}"
+        assert parse_proposal_json(sample, 100).ok
+    }
+    let invalid_action = "{\"diagnosis_md\":\"d\",\"root_cause_kind\":\"${first_cause}\",\"proposed_action\":\"invalid_proposed_action_sentinel\",\"patch_diff\":\"\",\"confidence_pct\":50}"
+    assert !parse_proposal_json(invalid_action, 100).ok
+
+    let patch_opt = root.opt_str("patch_diff") catch {
+        std.json.Bad { .. } => .None
+    }
+    assert patch_opt.is_some()
+
+    let conf_opt = root.opt_i64("confidence_pct") catch {
+        std.json.Bad { .. } => .None
+    }
+    assert conf_opt.is_some()
+}
+
+test "all four trigger prompts format distinct framing and enforce truncation bounds" {
+    let triggers = ["cross_branch_outbreak", "needs_spec_fix", "test_bloat", "bisect_or_canary"]
+    let prompts: Vec<str> = []
+    for t in triggers {
+        assert is_valid_trigger(t)
+        let p = build_review_user_prompt(sample_request(t))
+        assert p.contains("Trigger: ${t}")
+        assert p.contains("Repo: acme/widget-core")
+        assert p.contains("Ref: refs/heads/main")
+        assert p.contains("Failing test: test_queue_drain")
+        prompts.push(p)
+    }
+    assert prompts[0] != prompts[1]
+    assert prompts[0] != prompts[2]
+    assert prompts[0] != prompts[3]
+    assert prompts[1] != prompts[2]
+    assert prompts[1] != prompts[3]
+    assert prompts[2] != prompts[3]
+    assert prompts[0].contains("3 branches")
+    assert prompts[2].contains("4.5x")
+    assert prompts[2].contains("14")
+
+    let huge = std.bytes.Bytes.with_capacity(9000)
+    for _ in 0..9000u64 {
+        huge.push_byte('x')
+    }
+    let huge_str = huge.to_str() ?? ""
+    let err_with_tail = huge_str.clone()
+    err_with_tail.push("END_ERR_SENTINEL")
+    let diff_with_head = "START_DIFF_SENTINEL\n"
+    diff_with_head.push(huge_str.clone())
+    let commits: Vec<str> = []
+    for i in 0..20i64 {
+        commits.push("commit_${i} touch file")
+    }
+    let req = ReviewRequest {
+        trigger_kind: "cross_branch_outbreak",
+        repo_slug: "acme/big-logs",
+        ref_id: "cr/42",
+        summary: huge_str,
+        failing_test: "test_huge",
+        error_tail: err_with_tail,
+        diff_excerpt: diff_with_head,
+        recent_commits: commits,
+        branch_count: 2,
+        test_to_prod_ratio_x10: 10,
+        mock_count: 0,
+    }
+    let capped = build_review_user_prompt(req)
+    assert capped.contains("[truncated]")
+    assert capped.contains("END_ERR_SENTINEL")
+    assert capped.contains("START_DIFF_SENTINEL")
+    assert capped.contains("commit_0")
+    assert !capped.contains("commit_19")
+    assert capped.len() < 16_000
+}
+
+test "reviewer authority blocks direct merges and unapproved check weakening" {
+    assert enforce_reviewer_authority("propose_cr", false).allowed
+    assert enforce_reviewer_authority("propose_policy", false).allowed
+    assert enforce_reviewer_authority("propose_delete_test", false).allowed
+
+    assert !enforce_reviewer_authority("merge_cr", false).allowed
+    assert !enforce_reviewer_authority("merge_cr", true).allowed
+    assert !enforce_reviewer_authority("push_protected", false).allowed
+    assert !enforce_reviewer_authority("push_protected", true).allowed
+
+    assert !enforce_reviewer_authority("weaken_check", false).allowed
+    assert enforce_reviewer_authority("weaken_check", true).allowed
+    assert !enforce_reviewer_authority("delete_check", false).allowed
+    assert enforce_reviewer_authority("delete_check", true).allowed
+    assert !enforce_reviewer_authority("delete_test", false).allowed
+    assert enforce_reviewer_authority("delete_test", true).allowed
+
+    assert !enforce_reviewer_authority("unknown_magic", true).allowed
+}
+
+test "parse_proposal_json unwraps code fences and rejects unknown enums" {
+    let fenced = "Here is the analysis:\n```json\n{\"diagnosis_md\":\"Stale mock\",\"root_cause_kind\":\"bad_test\",\"proposed_action\":\"delete_test\",\"patch_diff\":\"- old\",\"confidence_pct\":150}\n```"
+    let ok_p = parse_proposal_json(fenced, 1234)
+    assert ok_p.ok
+    assert ok_p.root_cause_kind == "bad_test"
+    assert ok_p.proposed_action == "delete_test"
+    assert ok_p.confidence_pct == 100
+    assert ok_p.estimated_cost_micros == 1234
+
+    let bad_action = "{\"diagnosis_md\":\"x\",\"root_cause_kind\":\"flake\",\"proposed_action\":\"force_merge\",\"patch_diff\":\"\",\"confidence_pct\":50}"
+    let rejected = parse_proposal_json(bad_action, 500)
+    assert !rejected.ok
+    assert rejected.raw_error.contains("unknown proposed_action")
+
+    let bad_cause = "{\"diagnosis_md\":\"x\",\"root_cause_kind\":\"aliens\",\"proposed_action\":\"fix_cr\",\"patch_diff\":\"\",\"confidence_pct\":50}"
+    let rejected_cause = parse_proposal_json(bad_cause, 500)
+    assert !rejected_cause.ok
+    assert rejected_cause.raw_error.contains("unknown root_cause_kind")
+}
+
+test "parse_proposal_json handles fenced code block inside diagnosis_md" {
+    let bare = "{\"diagnosis_md\":\"Repro:\\n```blood\\nfn f() {}\\n```\",\"root_cause_kind\":\"product_bug\",\"proposed_action\":\"fix_cr\",\"patch_diff\":\"+ fix\",\"confidence_pct\":85}"
+    let pretty = "{\n  \"diagnosis_md\": \"Repro:\\n```blood\\nfn f() {}\\n```\",\n  \"root_cause_kind\": \"product_bug\",\n  \"proposed_action\": \"fix_cr\",\n  \"patch_diff\": \"+ fix\",\n  \"confidence_pct\": 85\n}"
+    let outer_fenced = "```json\n{\n  \"diagnosis_md\": \"Repro:\\n```blood\\nfn f() {}\\n```\",\n  \"root_cause_kind\": \"product_bug\",\n  \"proposed_action\": \"fix_cr\",\n  \"patch_diff\": \"+ fix\",\n  \"confidence_pct\": 85\n}\n```"
+
+    let samples = [bare, pretty, outer_fenced]
+    for sample in samples {
+        let p = parse_proposal_json(sample, 420)
+        assert p.ok
+        assert p.diagnosis_md.contains("```blood")
+        assert p.diagnosis_md.contains("fn f() {}")
+        assert p.root_cause_kind == "product_bug"
+        assert p.proposed_action == "fix_cr"
+        assert p.confidence_pct == 85
+        assert p.estimated_cost_micros == 420
+    }
+}
+
+test "openai_compat provider parses fenced json and usage cost" {
+    provide { FakeReviewerTransport } {
+        let cfg = ReviewerConfig {
+            enabled: true,
+            provider: "openai_compat",
+            endpoint_url: "https://llm.internal.example",
+            model: "reviewer-v1",
+            api_key: "sk-test-openai",
+        }
+        let res = invoke_ci_reviewer(cfg, sample_request("cross_branch_outbreak"), 0)
+        assert res.ok
+        assert !res.blocked_by_budget
+        assert res.root_cause_kind == "flake"
+        assert res.proposed_action == "delete_test"
+        assert res.confidence_pct == 88
+        assert res.estimated_cost_micros == 6000
+    }
+}
+
+test "anthropic provider sends version header and parses text block" {
+    provide { FakeReviewerTransport } {
+        let cfg = ReviewerConfig {
+            enabled: true,
+            provider: "anthropic",
+            endpoint_url: "https://api.anthropic.example/",
+            model: "claude-reviewer",
+            api_key: "sk-test-anth",
+        }
+        let res = invoke_ci_reviewer(cfg, sample_request("bisect_or_canary"), 100_000)
+        assert res.ok
+        assert !res.blocked_by_budget
+        assert res.root_cause_kind == "product_bug"
+        assert res.proposed_action == "fix_cr"
+        assert res.confidence_pct == 92
+        assert res.estimated_cost_micros == 3000
+    }
+}
+
+test "budget cap and disabled config block before any http request" {
+    provide { PanicIfCalledTransport } {
+        let disabled_cfg = ReviewerConfig {
+            enabled: false,
+            provider: "openai_compat",
+            endpoint_url: "https://llm.internal.example",
+            model: "reviewer-v1",
+            api_key: "sk-test-openai",
+        }
+        let (ok1, _) = check_review_budget(disabled_cfg, 0)
+        assert !ok1
+        let r1 = invoke_ci_reviewer(disabled_cfg, sample_request("test_bloat"), 0)
+        assert !r1.ok
+        assert !r1.blocked_by_budget
+
+        let capped_cfg = ReviewerConfig {
+            enabled: true,
+            provider: "openai_compat",
+            endpoint_url: "https://llm.internal.example",
+            model: "reviewer-v1",
+            api_key: "sk-test-openai",
+            daily_cap_usd_micros: 1_000_000,
+        }
+        let (ok2, reason2) = check_review_budget(capped_cfg, 1_000_000)
+        assert !ok2
+        assert reason2.contains("budget")
+        let r2 = invoke_ci_reviewer(capped_cfg, sample_request("test_bloat"), 1_000_000)
+        assert !r2.ok
+        assert r2.blocked_by_budget
+
+        let zero_daily_cfg = ReviewerConfig {
+            enabled: true,
+            provider: "openai_compat",
+            endpoint_url: "https://llm.internal.example",
+            model: "reviewer-v1",
+            api_key: "sk-test-openai",
+            daily_cap_usd_micros: 0,
+            per_review_cap_usd_micros: 500_000,
+        }
+        let r3 = invoke_ci_reviewer(zero_daily_cfg, sample_request("test_bloat"), 0)
+        assert !r3.ok
+        assert r3.blocked_by_budget
+
+        let zero_per_cfg = ReviewerConfig {
+            enabled: true,
+            provider: "openai_compat",
+            endpoint_url: "https://llm.internal.example",
+            model: "reviewer-v1",
+            api_key: "sk-test-openai",
+            daily_cap_usd_micros: 5_000_000,
+            per_review_cap_usd_micros: 0,
+        }
+        let (ok4, reason4) = check_review_budget(zero_per_cfg, 0)
+        assert !ok4
+        assert reason4.contains("budget")
+        let r4 = invoke_ci_reviewer(zero_per_cfg, sample_request("test_bloat"), 0)
+        assert !r4.ok
+        assert r4.blocked_by_budget
+
+        let tiny_per_cfg = ReviewerConfig {
+            enabled: true,
+            provider: "openai_compat",
+            endpoint_url: "https://llm.internal.example",
+            model: "reviewer-v1",
+            api_key: "sk-test-openai",
+            daily_cap_usd_micros: 5_000_000,
+            per_review_cap_usd_micros: 100,
+        }
+        let r5 = invoke_ci_reviewer(tiny_per_cfg, sample_request("test_bloat"), 0)
+        assert !r5.ok
+        assert r5.blocked_by_budget
+        assert r5.estimated_cost_micros > 100
+
+        let tight_daily_cfg = ReviewerConfig {
+            enabled: true,
+            provider: "openai_compat",
+            endpoint_url: "https://llm.internal.example",
+            model: "reviewer-v1",
+            api_key: "sk-test-openai",
+            daily_cap_usd_micros: 100_000,
+            per_review_cap_usd_micros: 500_000,
+        }
+        let r6 = invoke_ci_reviewer(tight_daily_cfg, sample_request("test_bloat"), 99_900)
+        assert !r6.ok
+        assert r6.blocked_by_budget
+        assert r6.estimated_cost_micros > 100
+
+        let bad_trigger_cfg = ReviewerConfig {
+            enabled: true,
+            provider: "openai_compat",
+            endpoint_url: "https://llm.internal.example",
+            model: "reviewer-v1",
+            api_key: "sk-test-openai",
+        }
+        let r7 = invoke_ci_reviewer(bad_trigger_cfg, sample_request("invalid_kind"), 0)
+        assert !r7.ok
+        assert !r7.blocked_by_budget
+        assert r7.raw_error == "invalid trigger kind"
+
+        let ws_key_cfg = ReviewerConfig {
+            enabled: true,
+            provider: "openai_compat",
+            endpoint_url: "https://llm.internal.example",
+            model: "reviewer-v1",
+            api_key: "  \n\t ",
+        }
+        let r8 = invoke_ci_reviewer(ws_key_cfg, sample_request("test_bloat"), 0)
+        assert !r8.ok
+        assert !r8.blocked_by_budget
+    }
+}
+
+test "configurable token pricing scales usage cost and triggers per-review cap" {
+    provide { FakeReviewerTransport } {
+        let base_cfg = ReviewerConfig {
+            enabled: true,
+            provider: "openai_compat",
+            endpoint_url: "https://llm.internal.example",
+            model: "reviewer-default",
+            api_key: "sk-test-openai",
+            per_review_cap_usd_micros: 100_000,
+        }
+        let base_res = invoke_ci_reviewer(base_cfg, sample_request("cross_branch_outbreak"), 0)
+        assert base_res.ok
+        assert base_res.estimated_cost_micros == 6000
+
+        let zero_rate_cfg = ReviewerConfig {
+            enabled: true,
+            provider: "openai_compat",
+            endpoint_url: "https://llm.internal.example",
+            model: "reviewer-fallback",
+            api_key: "sk-test-openai",
+            per_review_cap_usd_micros: 100_000,
+            input_micros_per_token: 0,
+            output_micros_per_token: -5,
+        }
+        let fallback_res = invoke_ci_reviewer(zero_rate_cfg, sample_request("cross_branch_outbreak"), 0)
+        assert fallback_res.ok
+        assert fallback_res.estimated_cost_micros == 6000
+
+        let priced_cfg = ReviewerConfig {
+            enabled: true,
+            provider: "openai_compat",
+            endpoint_url: "https://llm.internal.example",
+            model: "reviewer-premium",
+            api_key: "sk-test-openai",
+            per_review_cap_usd_micros: 100_000,
+            input_micros_per_token: 10,
+            output_micros_per_token: 50,
+        }
+        let priced_res = invoke_ci_reviewer(priced_cfg, sample_request("cross_branch_outbreak"), 0)
+        assert priced_res.ok
+        assert priced_res.estimated_cost_micros == 20_000
+    }
+
+    provide { PanicIfCalledTransport } {
+        let expensive_cfg = ReviewerConfig {
+            enabled: true,
+            provider: "openai_compat",
+            endpoint_url: "https://llm.internal.example",
+            model: "reviewer-expensive",
+            api_key: "sk-test-openai",
+            per_review_cap_usd_micros: 100_000,
+            input_micros_per_token: 30,
+            output_micros_per_token: 150,
+        }
+        let blocked = invoke_ci_reviewer(expensive_cfg, sample_request("cross_branch_outbreak"), 0)
+        assert !blocked.ok
+        assert blocked.blocked_by_budget
+        assert blocked.estimated_cost_micros > 100_000
+    }
+}
+
+test "api key is redacted from http error responses" {
+    provide { FakeReviewerTransport } {
+        let cfg = ReviewerConfig {
+            enabled: true,
+            provider: "openai_compat",
+            endpoint_url: "https://leak-check.example/v1/chat/completions",
+            model: "reviewer-v1",
+            api_key: "sk-secret-never-leak",
+        }
+        let res = invoke_ci_reviewer(cfg, sample_request("needs_spec_fix"), 0)
+        assert !res.ok
+        assert !res.raw_error.contains("sk-secret-never-leak")
+        assert res.raw_error.contains("[REDACTED]")
+
+        let ws_cfg = ReviewerConfig {
+            enabled: true,
+            provider: "openai_compat",
+            endpoint_url: "https://trim-leak-check.example/v1/chat/completions",
+            model: "reviewer-v1",
+            api_key: "sk-live-abc123\n",
+        }
+        let ws_res = invoke_ci_reviewer(ws_cfg, sample_request("needs_spec_fix"), 0)
+        assert !ws_res.ok
+        assert !ws_res.raw_error.contains("sk-live-abc123")
+        assert ws_res.raw_error.contains("[REDACTED]")
+    }
+}

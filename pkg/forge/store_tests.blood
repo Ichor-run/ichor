@@ -1,0 +1,331 @@
+namespace forge
+
+priv fn config(root: str) -> ForgeStorageConfig {
+    ForgeStorageConfig {
+        repos_dir: "$root/repos", lfs_dir: "$root/lfs", hooks_dir: "$root/hooks", logs_dir: "$root/logs",
+    }
+}
+
+test "file store migrates twice and preserves linked review, checks, queue and audit" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let db = d.join("forge.db")?
+        let initial = ForgeStore.open_and_migrate(db)?
+        initial.close()
+        let s = ForgeStore.open_and_migrate(db)?
+        defer s.close()
+        s.create_repo(Repo { id: "aa", owner: "team", name: "demo", disk_path: "/repos/aa" })?
+        let other = ForgeStore.open(db)?
+        defer other.close()
+        assert std.sys.Fs.exists("$db-wal")?
+        let .Some(repo) = s.get_repo("team", "demo")? else {
+            assert false
+            return
+        }
+        assert repo.visibility == "private" && repo.default_branch == "main"
+        let duplicate = try s.create_repo(Repo { id: "ab", owner: "team", name: "demo" })
+        assert duplicate.is_err()
+        s.update_visibility("aa", "public", 2)?
+        s.update_mirror("aa", "origin", "push", "main", true, 3)?
+        let .Some(updated) = other.get_repo_by_id("aa")? else {
+            assert false
+            return
+        }
+        assert updated.visibility == "public" && updated.mirror_mode == "push" && updated.disable_github_actions
+        s.begin()?
+        updated.description = "temporary"
+        s.update_repo(updated)?
+        s.rollback()?
+        assert s.list_repos()?[0].description == ""
+        let cr = ChangeRequest { repo_id: "aa", number: 1, change_id: "I1", title: "one", head_branch: "t3/a" }
+        let id = s.create_cr(cr)?
+        let conflict = try s.create_cr(cr)
+        assert conflict.is_err()
+        let .Some(found) = s.get_cr_by_change_id("aa", "I1")? else {
+            assert false
+            return
+        }
+        assert found.id == id && found.number == 1
+        found.title = "changed"
+        s.update_cr(found)?
+        let .Some(numbered) = s.get_cr_by_number("aa", 1)? else {
+            assert false
+            return
+        }
+        assert numbered.title == "changed"
+        let rev = CrRevision { cr_id: id, rev_num: 1, commit_sha: "abc", base_sha: "def", insertions: 3 }
+        let _ = s.create_revision(rev)?
+        let duplicate_rev = try s.create_revision(rev)
+        assert duplicate_rev.is_err()
+        let _ = s.create_verdict(CrVerdict { cr_id: id, rev_num: 1, label: "Review", score_bps: -2, state: "changes_requested" })?
+        let comment_id = s.create_comment(CrComment { cr_id: id, rev_num: 1, body: "fix it", path: "a", line_num: 3 })?
+        assert s.list_revisions(id)?[0].insertions == 3
+        assert s.list_verdicts(id)?[0].score_bps == -2
+        assert s.list_comments(id)?[0].body == "fix it"
+        let .Some(comment) = s.get_comment(comment_id)? else {
+            assert false
+            return
+        }
+        comment.resolved = true
+        s.update_comment(comment)?
+        assert s.list_comments(id)?[0].resolved
+        let run = CheckRun { repo_id: "aa", cr_id: id, commit_sha: "abc", context: "ci" }
+        s.upsert_check_run(run)?
+        run.state = "passed"
+        s.upsert_check_run(run)?
+        let checks = s.list_check_runs("aa", "abc")?
+        assert checks.len() == 1 && checks[0].state == "passed"
+        let _ = s.create_queue_entry(QueueEntry { repo_id: "aa", cr_id: id, rev_num: 1, position: 1 })?
+        assert s.list_queue("aa")?[0].state == "queued"
+        let .Some(queue) = s.get_queue_entry(id)? else {
+            assert false
+            return
+        }
+        queue.state = "testing"
+        s.update_queue_entry(queue)?
+        assert s.list_queue("aa")?[0].state == "testing"
+        let _ = s.create_audit_event(AuditEvent { repo_id: "aa", action: "review", target: "1" })?
+        assert s.list_audit_events("aa")?[0].action == "review"
+        s.delete_repo("aa")?
+        assert s.list_repos()?.is_empty() && s.list_crs("aa")?.is_empty() && s.list_comments(id)?.is_empty()
+        let orphan = try s.create_cr(cr)
+        assert orphan.is_err()
+    }
+}
+
+test "bare repository serves real refs, trees, blobs and both change id formats" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = config(d.path())
+        assert valid_slug("abc_2.3-x")
+        for name in ["", ".git", "a..b", "x/y", "a.git", "x.GIT", "-t", "a\nb"] { assert !valid_slug(name) }
+        let s = ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let r = create_bare_repo(mut s, cfg, "team", "example", "description", "private", "main")?
+        let disk = r.disk_path
+        assert disk == "${cfg.repos_dir}/${r.id[0..2]}/${r.id}.git"
+        assert git_text(disk, ["config", "receive.fsckObjects"], "")?.trim() == "true"
+        assert git_text(disk, ["config", "core.hooksPath"], "")?.trim() == cfg.hooks_dir
+        for key in ["receive.denyDeleteCurrent", "uploadpack.allowFilter", "uploadpack.allowReachableSHA1InWant", "core.commitGraph", "repack.writeBitmaps"] {
+            assert git_text(disk, ["config", key.clone()], "")?.trim() == "true"
+        }
+        assert list_commits(disk, "HEAD", 1)?.is_empty()
+        let blob = git_text(disk, ["hash-object", "-w", "--stdin"], "hello\n")?.trim()
+        let nested = git_text(disk, ["mktree"], "100644 blob $blob\ta b.txt\n")?.trim()
+        let tree = git_text(disk, ["mktree"], "100644 blob $blob\tREADME.md\n040000 tree $nested\tsrc\n")?.trim()
+        let who = "A User <a@example.org> 1700000000 +0000"
+        let raw = "tree $tree\nauthor $who\ncommitter $who\nchange-id jj123\n\nfirst\n"
+        let first = git_text(disk, ["hash-object", "-t", "commit", "-w", "--stdin"], raw)?.trim()
+        let next = "tree $tree\nparent $first\nauthor $who\ncommitter $who\n\nsecond\n\nChange-Id: Iabc\n"
+        let second = git_text(disk, ["hash-object", "-t", "commit", "-w", "--stdin"], next)?.trim()
+        let _ = git_text(disk, ["update-ref", "refs/heads/main", second.clone()], "")?
+        let _ = git_text(disk, ["update-ref", "refs/heads/t3/a", first.clone()], "")?
+        let advertised = git_exec(disk, ["upload-pack", "--stateless-rpc", "--advertise-refs", "."], "")?
+        assert advertised.exit_code == 0 && advertised.stdout.len() > 40
+        let branches = list_branches(disk)?
+        assert branches.len() == 2 && branches[0].name == "main" && branches[0].is_default
+        assert branches[1].name == "t3/a" && branches[1].sha == first
+        let commits = list_commits(disk, "main", 10)?
+        assert commits.len() == 2 && commits[0].sha == second && commits[0].change_id == "Iabc"
+        assert commits[1].change_id == "jj123" && commits[1].author_name == "A User"
+        assert list_commits(disk, "main", 1)?.len() == 1
+        assert list_tree(disk, "HEAD", "")?.len() == 2
+        let files = list_tree(disk, "main", "src")?
+        assert files[0].name == "a b.txt" && files[0].size == 6 && files[0].kind == "blob"
+        assert read_blob(disk, "main", "src/a b.txt")? == .Some("hello\n")
+        assert read_readme(disk, "main")? == .Some("hello\n")
+        assert read_blob(disk, "main", "missing")?.is_none()
+        let invalid = try list_tree(disk, "--help", "")
+        assert invalid.is_err()
+        run_maintenance(disk)?
+    }
+}
+
+test "tokens enforce repository, scope, read-only, expiry, branch and descendant revocation" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let (parent, pat) = mint_token(mut s, TokenSpec { name: "human", scopes_json: "[\"*\"]", repos_json: "[\"*\"]" })?
+        assert pat.starts_with("ich_pat_") && pat.len() == 40 && !parent.token_hash.contains(pat)
+        let spec = TokenSpec {
+            parent_token_id: parent.id, kind: "agent", name: "child", branch_prefix: "t3/*",
+            scopes_json: "[\"git:read\",\"git:write\"]", repos_json: "[\"ab\"]",
+        }
+        let (child, key) = mint_token(mut s, spec)?
+        assert key.starts_with("ich_agt_") && key.len() == 40
+        assert branch_allowed(child, "refs/heads/t3/task")
+        assert !branch_allowed(child, "refs/heads/main") && !branch_allowed(child, "refs/tags/t3/task")
+        assert authenticate_token(mut s, key, "ab", "git:write")?.is_some()
+        let .Some(used) = s.get_token(child.id)? else {
+            assert false
+            return
+        }
+        assert used.last_used_at > 0
+        assert authenticate_token(mut s, key, "abc", "git:read")?.is_none()
+        assert authenticate_token(mut s, key, "ab", "admin")?.is_none()
+        spec.parent_token_id = child.id
+        spec.branch_prefix = ""
+        let broader = try mint_token(mut s, spec)
+        assert broader.is_err()
+        spec.branch_prefix = "t3/*"
+        spec.read_only = true
+        let (_, ro) = mint_token(mut s, spec)?
+        assert authenticate_token(mut s, ro, "ab", "git:write")?.is_none()
+        assert authenticate_token(mut s, ro, "ab", "git:read")?.is_some()
+        spec.expires_at = 1
+        let (_, expired) = mint_token(mut s, spec)?
+        assert authenticate_token(mut s, expired, "ab", "git:read")?.is_none()
+        revoke_token(mut s, parent.id, false)?
+        assert authenticate_token(mut s, key, "ab", "git:read")?.is_some()
+        revoke_token(mut s, parent.id, true)?
+        assert authenticate_token(mut s, pat, "ab", "git:read")?.is_none()
+        assert authenticate_token(mut s, key, "ab", "git:write")?.is_none()
+        assert authenticate_token(mut s, ro, "ab", "git:read")?.is_none()
+    }
+}
+
+test "LFS validates bytes, deduplicates uploads and isolates private downloads" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = config(d.path())
+        let s = ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let a = Repo { id: "aa", owner: "team", name: "one" }
+        let b = Repo { id: "bb", owner: "team", name: "two" }
+        s.create_repo(a)?
+        s.create_repo(b)?
+        let data: Vec<u8> = [0,255,13,10,0]
+        let oid = netffi.sha256_hex(data)?
+        assert valid_oid(oid) && !valid_oid("../bad") && !valid_oid(std.text.upper(oid))
+        let objects = [LfsBatchObject { oid: oid.clone(), size: 5 }]
+        let base = "https://git.test"
+        let auth = "Bearer example"
+        let upload = handle_lfs_batch_json(mut s, cfg, a, base, auth, "upload", objects)?
+        let response = std.bytes.of_str(upload)
+        let action = std.json.Cursor.new(response).field("objects")?.index(0)?.field("actions")?.field("upload")?
+        assert action.field("href")?.as_str()? == "https://git.test/team/one.git/info/lfs/objects/$oid"
+        assert action.field("header")?.field("Authorization")?.as_str()? == auth
+        assert action.field("expires_in")?.as_i64()? > 0
+        let wrong = try lfs_put_object(mut s, cfg, a.id, oid, 5, [0,0,0,0,0])
+        assert wrong.is_err()
+        let size = try lfs_put_object(mut s, cfg, a.id, oid, 3, data)
+        assert size.is_err() && lfs_get_object_path(mut s, cfg, a.id, oid)?.is_none()
+        lfs_put_object(mut s, cfg, a.id, oid, 5, data)?
+        let .Some(file) = lfs_get_object_path(mut s, cfg, a.id, oid)? else {
+            assert false
+            return
+        }
+        assert std.sys.Fs.read(file)? == data && netffi.sha256_file(file)? == oid
+        assert std.sys.Fs.list("${cfg.lfs_dir}/tmp")?.is_empty()
+        assert lfs_get_object_path(mut s, cfg, b.id, oid)?.is_none()
+        let missing = handle_lfs_batch_json(mut s, cfg, b, base, auth, "download", objects)?
+        assert missing.contains("404") && !missing.contains("actions") && !missing.contains(auth)
+        let wrong_size = [LfsBatchObject { oid: oid.clone(), size: 6 }]
+        assert handle_lfs_batch_json(mut s, cfg, b, base, auth, "upload", wrong_size)?.contains("422")
+        assert s.list_repo_lfs_objects(b.id)?.is_empty()
+        let dedup = handle_lfs_batch_json(mut s, cfg, b, base, auth, "upload", objects)?
+        assert !dedup.contains("actions") && !dedup.contains("error")
+        assert lfs_get_object_path(mut s, cfg, b.id, oid)? == .Some(file.clone())
+        let download = handle_lfs_batch_json(mut s, cfg, b, base, auth, "download", objects)?
+        assert download.contains("download") && download.contains("/team/two.git/") && download.contains(auth)
+        assert s.list_lfs_objects()?.len() == 1 && s.list_repo_lfs_objects(b.id)?.len() == 1
+        s.unlink_lfs_object(a.id, oid)?
+        assert lfs_get_object_path(mut s, cfg, a.id, oid)?.is_none()
+        assert lfs_get_object_path(mut s, cfg, b.id, oid)?.is_some()
+        std.sys.Fs.remove(file)?
+        assert handle_lfs_batch_json(mut s, cfg, b, base, auth, "download", objects)?.contains("404")
+    }
+}
+
+test "forge_crs migration adds needs_spec_fix and preserves sqlite_sequence" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let db_path = d.join("legacy.db")?
+        let raw = bsqlite.Database.open_rw(db_path)?
+        let res = try raw.exec("""
+PRAGMA foreign_keys=ON;
+CREATE TABLE forge_repos (
+    id TEXT NOT NULL PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL,
+    visibility TEXT NOT NULL CHECK (visibility IN ('public','private')), default_branch TEXT NOT NULL,
+    mirror_url TEXT NOT NULL, mirror_mode TEXT NOT NULL CHECK (mirror_mode IN ('none','pull','push','both')),
+    mirror_branch_filter TEXT NOT NULL, disable_github_actions INTEGER NOT NULL CHECK (disable_github_actions IN (0,1)),
+    merge_strategy TEXT NOT NULL CHECK (merge_strategy IN ('ff','squash','merge')), disk_path TEXT NOT NULL,
+    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(owner, name)
+);
+CREATE TABLE forge_tokens (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, parent_token_id INTEGER, token_hash TEXT NOT NULL, token_prefix TEXT NOT NULL,
+    name TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('pat','agent')), scopes_json TEXT NOT NULL,
+    repos_json TEXT NOT NULL, branch_prefix TEXT NOT NULL, read_only INTEGER NOT NULL CHECK (read_only IN (0,1)),
+    expires_at INTEGER NOT NULL, revoked_at INTEGER NOT NULL, created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL, UNIQUE(token_hash)
+);
+CREATE TABLE forge_crs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, repo_id TEXT NOT NULL REFERENCES forge_repos(id) ON DELETE CASCADE,
+    number INTEGER NOT NULL, change_id TEXT NOT NULL, stack_parent_id INTEGER REFERENCES forge_crs(id) ON DELETE SET NULL,
+    title TEXT NOT NULL, body TEXT NOT NULL, base_branch TEXT NOT NULL, head_branch TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('open','merged','closed')), current_rev INTEGER NOT NULL,
+    author_kind TEXT NOT NULL CHECK (author_kind IN ('human','agent')), author_label TEXT NOT NULL,
+    author_token_id INTEGER REFERENCES forge_tokens(id) ON DELETE SET NULL, agent_run_id TEXT NOT NULL,
+    merged_sha TEXT NOT NULL, merged_at INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+    UNIQUE(repo_id, number), UNIQUE(repo_id, change_id), UNIQUE(repo_id, id)
+);
+INSERT INTO forge_repos VALUES ('r1','team','app','','private','main','','none','',0,'ff','/tmp/r1',1,1);
+INSERT INTO forge_crs(repo_id,number,change_id,title,body,base_branch,head_branch,state,current_rev,author_kind,author_label,agent_run_id,merged_sha,merged_at,created_at,updated_at)
+VALUES ('r1',1,'c1','first','','main','b1','open',1,'human','op','','',0,1,1),
+       ('r1',2,'c2','second','','main','b2','open',1,'human','op','','',0,1,1);
+DELETE FROM forge_crs WHERE number=2;
+""")
+        bsqlite.Database.close(move raw)
+        let _ = res?
+        let s = ForgeStore.open_and_migrate(db_path)?
+        defer s.close()
+        let next_id = s.create_cr(ChangeRequest {
+            repo_id: "r1",
+            number: 3,
+            change_id: "c3",
+            title: "conflict",
+            base_branch: "main",
+            head_branch: "b3",
+            state: "needs_spec_fix",
+            current_rev: 1,
+            author_kind: "agent",
+            author_label: "bot",
+            created_at: 2,
+            updated_at: 2,
+        })?
+        assert next_id == 3
+        let .Some(loaded) = s.get_cr(next_id)? else {
+            assert false
+            return
+        }
+        assert loaded.state == "needs_spec_fix"
+    }
+}
+
+test "agent token parent cannot mint pat child token" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let (agent, _) = mint_token(mut s, TokenSpec {
+            name: "bot", kind: "agent", scopes_json: r#"["token:mint","git:write"]"#,
+            repos_json: r#"["*"]"#, branch_prefix: "agent/*",
+        })?
+        let escalated = try mint_token(mut s, TokenSpec {
+            name: "child-pat", kind: "pat", parent_token_id: agent.id,
+            scopes_json: r#"["git:write"]"#, repos_json: r#"["*"]"#, branch_prefix: "agent/*",
+        })
+        assert escalated.is_err()
+        let (child_agent, _) = mint_token(mut s, TokenSpec {
+            name: "child-agent", kind: "agent", parent_token_id: agent.id,
+            scopes_json: r#"["git:write"]"#, repos_json: r#"["*"]"#, branch_prefix: "agent/sub/*",
+        })?
+        assert child_agent.kind == "agent" && child_agent.parent_token_id == agent.id
+    }
+}

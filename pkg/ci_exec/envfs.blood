@@ -1,0 +1,110 @@
+namespace ci_exec
+
+pub fn compute_env_hash(inputs: [EnvManifestInput], toolchain_tag: str) -> str needs { netffi.RawNet } {
+    let manifest = std.slice.to_vec(inputs)
+    manifest.sort_by { a, b =>
+        if a.path == b.path { std.text.cmp(a.sha256, b.sha256) } else { std.text.cmp(a.path, b.path) }
+    }
+    digest("[${std.json.encode(toolchain_tag)},${std.json.encode(manifest)}]")
+}
+
+priv fn safe_relative(name: str) -> bool {
+    if name.is_empty() || name.contains("\x00") || name.contains("\\") || std.path.has_win_prefix(name) { return false }
+    for part in name.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+priv fn mount_path_ok(dir: str) -> bool {
+    !dir.is_empty() && !dir.starts_with("-") && !dir.contains("\x00") && !dir.contains(",") &&
+        !dir.contains(":") && !dir.contains("\\") && !dir.contains("\"")
+}
+
+pub fn plan_env_mount(env_hash: str, platform: str, kernel_minor_ge_12: bool, root_dir: str, tree_dir: str, sandbox_id: str, extra_env_vars: [str]) -> EnvMountSpec {
+    let spec = EnvMountSpec { env_hash: env_hash.clone(), platform: platform.clone() }
+    if !safe_relative(env_hash) || env_hash.contains("/") || !safe_relative(sandbox_id) || sandbox_id.contains("/") ||
+        tree_dir.is_empty() || tree_dir.starts_with("-") || root_dir.is_empty() || root_dir.starts_with("-") {
+        return spec
+    }
+    let base = "$root_dir/sandboxes/$sandbox_id"
+    let merged = "$base/merged"
+    if platform == "linux_erofs_overlay" {
+        let lower = "$root_dir/envs/$env_hash"
+        if !mount_path_ok(lower) || !mount_path_ok(tree_dir) || !mount_path_ok(base) { return spec }
+        let host_opts = if kernel_minor_ge_12 { "ro,nosuid,nodev" } else { "ro,loop,nosuid,nodev" }
+        let upper = "$base/tmpfs/upper"
+        let work = "$base/tmpfs/work"
+        let opts = "lowerdir=${tree_dir}:$lower,upperdir=$upper,workdir=$work,userxattr,nosuid,nodev,metacopy=off,redirect_dir=off,index=off"
+        spec.image_path = "$lower.erofs"
+        spec.host_mount_args = ["mount", "-t", "erofs", "-o", host_opts, spec.image_path.clone(), lower.clone()]
+        spec.tmpfs_mount_args = ["mount", "-t", "tmpfs", "-o", "nosuid,nodev", "tmpfs", "$base/tmpfs"]
+        spec.mount_args = ["mount", "-t", "overlay", "overlay", "-o", opts, merged.clone()]
+        spec.lower_dir = lower
+        spec.upper_dir = upper
+        spec.work_dir = work
+    } else if platform == "macos_apfs_clone" {
+        spec.mount_args = ["cp", "-c", "-R", "$tree_dir/.", merged.clone()]
+    } else {
+        spec.platform = "portable_copy"
+        spec.mount_args = ["cp", "-R", "$tree_dir/.", merged.clone()]
+    }
+    spec.merged_dir = merged
+    spec.env_vars = ["TMPDIR=/tmp"]
+    for entry in extra_env_vars { spec.env_vars.push(entry.clone()) }
+    spec
+}
+
+pub fn build_erofs_image_argv(source_dir: str, out_erofs_path: str) -> Vec<str> {
+    ["mkfs.erofs", "-zlz4hc,9", out_erofs_path.clone(), source_dir.clone()]
+}
+
+priv fn safe_parents(root: str, name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parts = name.split("/")
+    let dir = root.clone()
+    for i in 0..(parts.len() - 1) {
+        dir = std.path.join(dir, parts[i])
+        if !std.sys.Fs.exists(dir)? { return true }
+        if !(std.sys.Fs.lstat(dir)?.kind is .Dir) { return false }
+    }
+    true
+}
+
+priv fn copy_sandbox(tree_dir: str, overlay_files: [(str, str)], deleted_paths: [str], out_dir: str) -> bool
+    needs { std.sys.Fs, netffi.RawNet } fails { std.sys.IoError, netffi.Error, NotFound } {
+    if std.sys.Fs.exists(out_dir)? && (!(std.sys.Fs.lstat(out_dir)?.kind is .Dir) || !std.sys.Fs.list(out_dir)?.is_empty()) {
+        return false
+    }
+    let tree = std.sys.Fs.resolve(tree_dir)?
+    let out = std.sys.Fs.resolve(out_dir)?
+    if !(std.sys.Fs.lstat(tree)?.kind is .Dir) || out == tree || std.path.is_under_in(.Posix, out, tree) { return false }
+    let parent = std.path.parent(out)?
+    std.sys.Fs.make_dir_all(parent)?
+    let staging = "$parent/.sandbox-${netffi.random_hex(16)?}"
+    std.sys.Fs.create_dir_mode(staging, 448)?
+    let published = false
+    defer { if !published { let _ = try std.sys.Fs.remove_tree(staging) } }
+    let copied = netffi.exec_pipe(["/bin/cp", "-R", "-P", "$tree/.", staging.clone()], [], "", [])?
+    if copied.exit_code != 0 { return false }
+    for name in deleted_paths {
+        if !safe_parents(staging, name)? { return false }
+        std.sys.Fs.remove_tree(std.path.join(staging, name))?
+    }
+    for (name, contents) in overlay_files {
+        if !safe_parents(staging, name)? { return false }
+        let dest = std.path.join(staging, name)
+        if std.sys.Fs.exists(dest)? && !(std.sys.Fs.lstat(dest)?.kind is .File) { return false }
+        std.sys.Fs.make_dir_all(std.path.parent(dest)?)?
+        std.sys.write_text(dest, contents)?
+    }
+    std.sys.Fs.rename(staging, out)?
+    published = true
+    true
+}
+
+pub fn materialize_portable_sandbox(tree_dir: str, overlay_files: [(str, str)], deleted_paths: [str], out_dir: str) -> bool needs { std.sys.Fs, netffi.RawNet } {
+    if tree_dir.is_empty() || out_dir.is_empty() { return false }
+    for (name, _) in overlay_files { if !safe_relative(name) { return false } }
+    for name in deleted_paths { if !safe_relative(name) { return false } }
+    copy_sandbox(tree_dir, overlay_files, deleted_paths, out_dir) ?? false
+}

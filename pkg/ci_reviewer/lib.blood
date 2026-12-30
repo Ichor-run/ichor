@@ -1,0 +1,8 @@
+namespace ci_reviewer
+
+pub fn is_valid_trigger(trigger_kind: str) -> bool {
+    match trigger_kind {
+        "cross_branch_outbreak" | "needs_spec_fix" | "test_bloat" | "bisect_or_canary" => true,
+        _ => false,
+    }
+}

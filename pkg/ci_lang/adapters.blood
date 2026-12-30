@@ -1,0 +1,1505 @@
+namespace ci_lang
+
+priv fn find_opt(s: str, needle: str) -> Option<u64> {
+    let idx = std.text.find(s, needle) catch { NotFound { .. } => return .None }
+    .Some(idx)
+}
+
+priv fn rfind_opt(s: str, needle: str) -> Option<u64> {
+    let idx = std.text.rfind(s, needle) catch { NotFound { .. } => return .None }
+    .Some(idx)
+}
+
+priv fn parse_i64_or(s: str, fallback: i64) -> i64 {
+    std.num.parse_i64(s.trim()) catch {
+        std.Malformed { .. } => fallback
+        std.Overflow { .. } => fallback
+    }
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+priv fn push_unique(mut out: Vec<str>, item: str) {
+    if item.is_empty() || out.contains(item) { return }
+    out.push(item.clone())
+}
+
+priv fn push_unique_u64(mut out: Vec<u64>, item: u64) {
+    if out.contains(item) { return }
+    out.push(item)
+}
+
+priv fn dirname_of(path: str) -> str {
+    let .Some(slash) = rfind_opt(path, "/") else { return "." }
+    if slash == 0 { return "/" }
+    path[0..slash].clone()
+}
+
+priv fn basename_of(path: str) -> str {
+    let .Some(slash) = rfind_opt(path, "/") else { return path.clone() }
+    if slash + 1 >= path.len() { return "" }
+    path[slash + 1..path.len()].clone()
+}
+
+priv fn extract_ident_at(s: str, start: u64) -> str {
+    let n = s.len()
+    let i = start
+    while i < n && std.text.is_ascii_space(s.byte(i)) { i += 1 }
+    let begin = i
+    while i < n && (is_ident_byte(s.byte(i)) || s.byte(i) == '.') { i += 1 }
+    if i <= begin { return "" }
+    s[begin..i].clone()
+}
+
+priv fn extract_ident_after(s: str, marker: str) -> Option<str> {
+    let .Some(pos) = find_opt(s, marker) else { return .None }
+    let after = pos + marker.len()
+    if pos > 0 && is_ident_byte(s.byte(pos - 1)) { return .None }
+    let name = extract_ident_at(s, after)
+    if name.is_empty() { .None } else { .Some(name) }
+}
+
+priv fn extract_quoted_after(s: str, marker: str) -> Option<str> {
+    let .Some(pos) = find_opt(s, marker) else { return .None }
+    let i = pos + marker.len()
+    let n = s.len()
+    while i < n && s.byte(i) != '"' && s.byte(i) != '\'' { i += 1 }
+    if i >= n { return .None }
+    let quote = s.byte(i)
+    let start = i + 1
+    let j = start
+    while j < n && s.byte(j) != quote { j += 1 }
+    if j <= start || j >= n { return .None }
+    .Some(s[start..j].clone())
+}
+
+pub fn adapter_tier(adapter: str) -> i64 {
+    match adapter {
+        "blood" => 1
+        "typescript" => 1
+        "rust" => 1
+        "go" => 1
+        "swift" => 1
+        _ => 2
+    }
+}
+
+pub fn detect_adapter_for_paths(paths: [str]) -> str {
+    let c_blood: i64 = 0
+    let c_ts: i64 = 0
+    let c_rust: i64 = 0
+    let c_go: i64 = 0
+    let c_swift: i64 = 0
+    let c_py: i64 = 0
+
+    for p in paths {
+        let base = basename_of(p)
+        if p.ends_with(".blood") || base == "package.blood" || base == "workspace.blood" {
+            c_blood += 1
+        } else if p.ends_with(".ts") || p.ends_with(".tsx") || p.ends_with(".mts") || p.ends_with(".cts") || base == "tsconfig.json" {
+            c_ts += 1
+        } else if p.ends_with(".rs") || base == "Cargo.toml" || base == "Cargo.lock" {
+            c_rust += 1
+        } else if p.ends_with(".go") || base == "go.mod" || base == "go.sum" {
+            c_go += 1
+        } else if p.ends_with(".swift") || base == "Package.swift" || swift_project(p) {
+            c_swift += 1
+        } else if p.ends_with(".py") || p.ends_with(".pyi") || base == "pyproject.toml" || base == "uv.lock" || base == "requirements.txt" {
+            c_py += 1
+        }
+    }
+
+    let best = "generic_opaque"
+    let best_count: i64 = 0
+    if c_blood > best_count {
+        best = "blood"
+        best_count = c_blood
+    }
+    if c_ts > best_count {
+        best = "typescript"
+        best_count = c_ts
+    }
+    if c_rust > best_count {
+        best = "rust"
+        best_count = c_rust
+    }
+    if c_go > best_count {
+        best = "go"
+        best_count = c_go
+    }
+    if c_swift > best_count {
+        best = "swift"
+        best_count = c_swift
+    }
+    if c_py > best_count {
+        return "python_compat"
+    }
+    best
+}
+
+pub fn env_manifest_globs(adapter: str) -> Vec<str> {
+    match adapter {
+        "blood" => ["workspace.blood", "**/package.blood", "blood.lock"]
+        "typescript" => ["package.json", "package-lock.json", "pnpm-lock.yaml", "bun.lock", "bun.lockb", "tsconfig.json", "**/tsconfig.json"]
+        "rust" => ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "**/Cargo.toml"]
+        "go" => ["go.mod", "go.sum", "go.work", "go.work.sum"]
+        "swift" => ["Package.swift", "Package.resolved", "**/Package.swift", "**/*.xcodeproj/project.pbxproj"]
+        "python_compat" => ["pyproject.toml", "uv.lock", "requirements*.txt", "poetry.lock", "ty-baseline.json"]
+        _ => ["Makefile", "*.lock"]
+    }
+}
+
+priv fn make_guard(adapter: str, rule: str, is_agent: bool, file: str, line: i64, message: str, suggestion: str) -> Diagnostic {
+    let severity = if is_agent { "error" } else { "warning" }
+    Diagnostic {
+        adapter: adapter.clone(),
+        rule: rule.clone(),
+        severity,
+        file: file.clone(),
+        line,
+        col: 1,
+        message: message.clone(),
+        suggestion: suggestion.clone(),
+    }
+}
+
+priv fn parse_hunk_new_start(header: str) -> i64 {
+    let .Some(plus_pos) = find_opt(header, " +") else { return 1 }
+    let rest = header[plus_pos + 2..header.len()].clone()
+    let end: u64 = 0
+    while end < rest.len() && std.text.is_ascii_digit(rest.byte(end)) { end += 1 }
+    if end == 0 { return 1 }
+    parse_i64_or(rest[0..end].clone(), 1)
+}
+
+priv fn matches_source(adapter: str, file: str) -> bool {
+    match adapter {
+        "blood" => file.ends_with(".blood")
+        "typescript" => file.ends_with(".ts") || file.ends_with(".tsx") || file.ends_with(".mts") || file.ends_with(".cts")
+        "rust" => file.ends_with(".rs")
+        "go" => file.ends_with(".go")
+        "swift" => file.ends_with(".swift")
+        _ => false
+    }
+}
+
+priv struct SourceToken {
+    word: str
+    line: i64
+    added: bool
+}
+
+@derive(Copy)
+priv struct SourceState {
+    in_block_comment: bool = false
+    in_triple_quote: bool = false
+    raw_hashes: i64 = -1
+    template: bool = false
+    interpolated: bool = false
+}
+
+priv fn rust_char_at(code: str, i: u64) -> bool {
+    if i + 2 >= code.len() { return false }
+    if code.byte(i + 1) == '\\' { return i + 3 < code.len() && code.byte(i + 3) == '\'' }
+    let end = i + 2
+    while end < code.len() && end < i + 4 && !code.is_char_boundary(end) { end += 1 }
+    end < code.len() && code.byte(end) == '\''
+}
+
+priv fn triple_at(code: str, i: u64) -> bool {
+    i + 2 < code.len() && code.byte(i) == '"' && code.byte(i + 1) == '"' && code.byte(i + 2) == '"'
+}
+
+priv fn multiline_end(code: str, start: u64, mut state: SourceState) -> u64 {
+    let i = start
+    while i < code.len() {
+        if state.in_triple_quote {
+            if triple_at(code, i) {
+                state.in_triple_quote = false
+                return i + 3
+            }
+            if code.byte(i) == '\\' && i + 1 < code.len() { i += 1 }
+        } else if code.byte(i) == '"' {
+            let count: i64 = 0
+            while count < state.raw_hashes && i + 1 < code.len() && code.byte(i + 1) == '#' {
+                count += 1
+                i += 1
+            }
+            if count == state.raw_hashes {
+                state.raw_hashes = -1
+                return i + 1
+            }
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn source_line(adapter: str, code: str, line: i64, added: bool, mut state: SourceState, mut tokens: Vec<SourceToken>) -> str {
+    let comments = ""
+    let i: u64 = 0
+    if state.in_triple_quote || state.raw_hashes >= 0 {
+        i = multiline_end(code, i, mut state)
+    }
+    while i < code.len() {
+        let b = code.byte(i)
+        let begin = i
+        i += 1
+        if !state.in_block_comment && !state.template {
+            if (adapter == "blood" || adapter == "swift") && triple_at(code, begin) {
+                state.in_triple_quote = true
+                i = multiline_end(code, begin + 3, mut state)
+                tokens.push(SourceToken { word: "<string>", line, added })
+                continue
+            }
+            if adapter == "blood" && b == 'r' {
+                let j = i
+                while j < code.len() && code.byte(j) == '#' { j += 1 }
+                if j < code.len() && code.byte(j) == '"' {
+                    state.raw_hashes = (j - i).to_i64()
+                    i = multiline_end(code, j + 1, mut state)
+                    tokens.push(SourceToken { word: "<string>", line, added })
+                    continue
+                }
+            }
+        }
+        let tick = b == '\'' && (adapter != "rust" || rust_char_at(code, begin))
+        if state.template || (!state.in_block_comment && (b == '"' || tick || b == '`')) {
+            let quote = if state.template { '`' } else { b }
+            if state.template { i = begin } else { state.interpolated = false }
+            let closed = false
+            while i < code.len() {
+                let c = code.byte(i)
+                i += 1
+                if c == quote {
+                    closed = true
+                    break
+                }
+                if c == '\\' && i < code.len() { i += 1 }
+                if quote == '`' && c == '$' && i < code.len() && code.byte(i) == '{' { state.interpolated = true }
+            }
+            let continued = state.template
+            state.template = quote == '`' && !closed
+            if state.template { break }
+            let word = if state.interpolated || !closed {
+                "<expression>"
+            } else if continued {
+                "``"
+            } else {
+                code[begin..i].clone()
+            }
+            tokens.push(SourceToken { word, line, added })
+            continue
+        }
+        if state.in_block_comment || (b == '/' && i < code.len() && code.byte(i) == '*') {
+            if !state.in_block_comment { i += 1 } else { i = begin }
+            state.in_block_comment = true
+            while i + 1 < code.len() {
+                if code.byte(i) == '*' && code.byte(i + 1) == '/' {
+                    i += 2
+                    state.in_block_comment = false
+                    break
+                }
+                i += 1
+            }
+            if state.in_block_comment { i = code.len() }
+            comments.push(code[begin..i])
+            continue
+        }
+        if b == '/' && i < code.len() && code.byte(i) == '/' {
+            comments.push(code[begin..code.len()])
+            break
+        }
+        if std.text.is_ascii_space(b) { continue }
+        if is_ident_byte(b) || b == '$' || b >= 128 {
+            while i < code.len() && (is_ident_byte(code.byte(i)) || code.byte(i) == '$' || code.byte(i) >= 128) { i += 1 }
+        } else if b == '=' && i < code.len() && code.byte(i) == '>' {
+            i += 1
+        }
+        tokens.push(SourceToken { word: code[begin..i].clone(), line, added })
+    }
+    comments
+}
+
+priv fn token_at(tokens: [SourceToken], i: u64) -> str {
+    if i < tokens.len() { tokens[i].word.clone() } else { "" }
+}
+
+priv fn ts_list_start(tokens: [SourceToken], end: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let i = end
+    while i > 0 {
+        i -= 1
+        let word = tokens[i].word
+        if word == ">" || word == "]" || word == ")" || word == "}" { depth += 1 }
+        if word == "<" || word == "[" || word == "(" || word == "{" {
+            if depth == 0 {
+                if word == "<" || word == "[" { return .Some(i) }
+                break
+            }
+            depth -= 1
+        }
+        if depth == 0 && word == ";" { break }
+    }
+    .None
+}
+
+priv fn ts_type_alias(tokens: [SourceToken], equals: u64) -> bool {
+    let end = equals
+    if end > 0 && tokens[end - 1].word == ">" { end = ts_list_start(tokens, end - 1) ?? return false }
+    end >= 2 && tokens[end - 2].word == "type"
+}
+
+priv fn ts_type_position(tokens: [SourceToken], start: u64) -> bool {
+    let i = if start > 0 && tokens[start - 1].word == "readonly" { start - 1 } else { start }
+    if i == 0 { return false }
+    let prev = tokens[i - 1].word
+    if prev == "=" { return ts_type_alias(tokens, i - 1) }
+    prev == ":" || prev == "<" || prev == "|" || prev == "&" || prev == "=>" || prev == "as" || prev == "satisfies" || prev == "extends"
+}
+
+priv fn is_ts_any_type(tokens: [SourceToken], i: u64) -> bool {
+    if i == 0 || token_at(tokens, i + 1) == ":" { return false }
+    if ts_type_position(tokens, i) { return true }
+    let prev = tokens[i - 1].word
+    if prev == "[" { return ts_type_position(tokens, i - 1) }
+    if prev == "," || prev == "=" {
+        let open = ts_list_start(tokens, i - 1) ?? return false
+        if tokens[open].word == "[" { return prev == "," && ts_type_position(tokens, open) }
+        if prev == "," {
+            if open == 0 { return false }
+            let first = tokens[open - 1].word.byte(0)
+            if !std.text.is_ascii_alpha(first) && first != '_' && first != '$' && first < 128 { return false }
+            if ts_type_position(tokens, open - 1) { return true }
+        }
+        let depth: u64 = 0
+        for j in i + 1..tokens.len() {
+            let word = tokens[j].word
+            if word == "(" || word == "{" || word == "[" { depth += 1 }
+            if word == ")" || word == "}" || word == "]" {
+                if depth == 0 { break }
+                depth -= 1
+            }
+            if depth == 0 && word == ">" { return true }
+            if depth == 0 && word == ";" { break }
+        }
+        return false
+    }
+    if prev == "(" && token_at(tokens, i + 1) == ")" {
+        if token_at(tokens, i + 2) == "=>" { return true }
+        return ts_type_position(tokens, i - 1)
+    }
+    false
+}
+
+priv fn ts_specifiers(tokens: [SourceToken], brace: u64) -> bool {
+    let i = brace
+    if i >= 2 && tokens[i - 1].word == "," { i -= 2 }
+    if i > 0 && tokens[i - 1].word == "type" { i -= 1 }
+    i > 0 && (tokens[i - 1].word == "import" || tokens[i - 1].word == "export")
+}
+
+priv fn ts_literal_import(tokens: [SourceToken], i: u64) -> bool {
+    let arg = token_at(tokens, i + 2)
+    let after = token_at(tokens, i + 3)
+    (arg.starts_with("'") || arg.starts_with("\"") || arg.starts_with("`")) && (after == ")" || after == ",")
+}
+
+priv fn check_catch(tokens: [SourceToken], start: u64, file: str, is_agent: bool, mut out: Vec<Diagnostic>) -> u64 {
+    let depth: i64 = 0
+    let arm_line: i64 = 0
+    let handled = false
+    let binding = false
+    for i in start..=tokens.len() {
+        if i == tokens.len() || (depth == 0 && (tokens[i].word == "=>" || tokens[i].word == "}")) {
+            if binding && arm_line > 0 && !handled {
+                out.push(make_guard("blood", "blood_silent_catch", is_agent, file, arm_line,
+                    "catch binding swallows an error", "fail or return explicitly"))
+            }
+            if i == tokens.len() || tokens[i].word == "}" { return i }
+            if i == start { continue }
+            let name = tokens[i - 1]
+            binding = (std.text.is_ascii_alpha(name.word.byte(0)) || name.word.starts_with("_"))
+                && (i < 2 || tokens[i - 2].word != ".")
+            arm_line = if name.added { name.line } else if tokens[i].added { tokens[i].line } else { 0 }
+            handled = false
+            continue
+        }
+        let t = tokens[i]
+        if t.word == "{" { depth += 1 }
+        if t.word == "}" { depth -= 1 }
+        if t.word == "return" || t.word == "fail" { handled = true }
+        if binding && t.added && arm_line == 0 && t.word != "{" && t.word != "}" && token_at(tokens, i + 1) != "=>" { arm_line = t.line }
+    }
+    tokens.len()
+}
+
+priv fn rust_lint_line(tokens: [SourceToken], start: u64) -> i64 {
+    let bracket = if token_at(tokens, start + 1) == "!" { start + 2 } else { start + 1 }
+    if token_at(tokens, bracket) != "[" || token_at(tokens, bracket + 2) != "(" { return 0 }
+    let conditional = tokens[bracket + 1].word == "cfg_attr"
+    let depth: i64 = 0
+    for i in bracket + 1..tokens.len() {
+        let t = tokens[i]
+        if t.word == "]" { break }
+        if (t.word == "allow" || t.word == "expect") && token_at(tokens, i + 1) == "("
+            && (i == bracket + 1 || (conditional && depth == 1 && tokens[i - 1].word == ",")) {
+            if t.added { return t.line }
+            if tokens[start].added { return tokens[start].line }
+        }
+        if !conditional { break }
+        if t.word == "(" { depth += 1 }
+        if t.word == ")" { depth -= 1 }
+    }
+    0
+}
+
+priv fn check_tokens(adapter: str, tokens: [SourceToken], file: str, is_agent: bool, truncated: bool, mut out: Vec<Diagnostic>) {
+    let go_block = false
+    let specifiers = false
+    let braces: u64 = 0
+    let arm_end: u64 = 0
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        let word = t.word
+        let line = t.line
+        if adapter == "blood" {
+            if word == "catch" && token_at(tokens, i + 1) == "{" {
+                let _ = check_catch(tokens, i + 2, file, is_agent, mut out)
+            } else if truncated && braces == 0 && i >= arm_end && t.added && token_at(tokens, i + 1) == "=>"
+                && (i == 0 || tokens[i - 1].line != line) {
+                arm_end = check_catch(tokens, i, file, is_agent, mut out)
+            }
+            if word == "{" { braces += 1 }
+            if word == "}" && braces > 0 { braces -= 1 }
+        }
+        if adapter == "typescript" {
+            if word == "{" { specifiers = ts_specifiers(tokens, i) }
+            if word == "}" { specifiers = false }
+        }
+        if adapter == "rust" && word == "#" {
+            let lint = rust_lint_line(tokens, i)
+            if lint > 0 {
+                out.push(make_guard(adapter, "rust_allow_lint", is_agent, file, lint,
+                    "disallowed lint suppression", "fix the warning instead of silencing the lint"))
+            }
+        }
+        if adapter == "go" {
+            if word == "import" { go_block = token_at(tokens, i + 1) == "(" }
+            if word == ")" { go_block = false }
+        }
+        if adapter == "typescript" && word == "import" && token_at(tokens, i + 1) == "(" && !ts_literal_import(tokens, i) {
+            for j in i..tokens.len() {
+                if tokens[j].word == ")" { break }
+                if tokens[j].added {
+                    out.push(make_guard(adapter, "ts_dynamic_import", is_agent, file, tokens[j].line,
+                        "nonliteral dynamic import", "use a literal module specifier"))
+                    break
+                }
+            }
+        }
+        if adapter == "blood" && word == "allow_ffi" && basename_of(file) == "package.blood"
+            && token_at(tokens, i + 1) == ":" && token_at(tokens, i + 2) == "true"
+            && (t.added || tokens[i + 1].added || tokens[i + 2].added) {
+            out.push(make_guard(adapter, "blood_allow_ffi", is_agent, file, if t.added { line } else { tokens[i + 2].line },
+                "unauthorized allow_ffi expansion", "request explicit human approval for FFI access"))
+        }
+        if !t.added { continue }
+        match adapter {
+            "typescript" => {
+                if word == "any" && !specifiers && is_ts_any_type(tokens, i) {
+                    out.push(make_guard(adapter, "ts_no_any", is_agent, file, line,
+                        "disallowed any type", "use a concrete type or unknown with narrowing"))
+                }
+                if word == "require" && token_at(tokens, i + 1) == "(" {
+                    out.push(make_guard(adapter, "ts_no_require", is_agent, file, line,
+                        "disallowed CommonJS require()", "use a static ESM import"))
+                }
+            }
+            "rust" => {
+                if word == "unsafe" {
+                    out.push(make_guard(adapter, "rust_unisolated_unsafe", is_agent, file, line,
+                        "unaudited unsafe code", "request an explicit unsafe code audit"))
+                }
+            }
+            "go" => {
+                let bare = truncated && (i == 0 || tokens[i - 1].line != line)
+                    && (i + 1 == tokens.len() || tokens[i + 1].line != line)
+                if bare || go_block || (i > 0 && tokens[i - 1].word == "import") || (i > 1 && tokens[i - 2].word == "import" && tokens[i - 2].line == line) {
+                    if word == "\"unsafe\"" || word == "`unsafe`" {
+                        out.push(make_guard(adapter, "go_unsafe_import", is_agent, file, line,
+                            "disallowed unsafe import", "avoid unsafe pointer manipulation"))
+                    }
+                    if word == "\"C\"" || word == "`C`" {
+                        out.push(make_guard(adapter, "go_cgo_import", is_agent, file, line,
+                            "disallowed cgo import", "prefer pure Go or request human approval"))
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn check_directives(adapter: str, comments: str, file: str, line: i64, is_agent: bool, mut out: Vec<Diagnostic>) {
+    if adapter == "typescript" {
+        for (marker, rule) in [("@ts-ignore", "ts_ignore"), ("@ts-expect-error", "ts_expect_error"), ("@ts-nocheck", "ts_nocheck"), ("eslint-disable", "eslint_disable")] {
+            if comments.contains(marker) {
+                out.push(make_guard(adapter, rule, is_agent, file, line,
+                    "disallowed $marker directive", "resolve the underlying error"))
+            }
+        }
+    }
+    if adapter == "go" && comments.starts_with("//go:linkname") {
+        out.push(make_guard(adapter, "go_linkname", is_agent, file, line,
+            "disallowed //go:linkname directive", "remove linkname and use exported package APIs"))
+    }
+}
+
+priv fn check_swift_line(code: str, trimmed: str, file: str, line_no: i64, is_agent: bool, mut out: Vec<Diagnostic>) {
+    if trimmed.starts_with("//") { return }
+    if code.contains("@unchecked Sendable") {
+        out.push(make_guard("swift", "swift_unchecked_sendable", is_agent, file, line_no,
+            "disallowed `@unchecked Sendable` on added line", "use actor isolation or provably Sendable types"))
+    }
+    if code.contains("nonisolated(unsafe)") {
+        out.push(make_guard("swift", "swift_nonisolated_unsafe", is_agent, file, line_no,
+            "disallowed `nonisolated(unsafe)` on added line", "protect shared state with Swift 6 concurrency isolation"))
+    }
+}
+
+priv fn added_lines(lines: [str]) -> Set<i64> {
+    let added: Set<i64> = Set.new()
+    let removed: Map<str, u64> = Map.new()
+    for raw in lines {
+        if raw.starts_with("-") && !raw.starts_with("--- ") {
+            let text = raw[1..raw.len()].trim()
+            let count = removed.lookup(text) ?? 0
+            removed.insert(text, count + 1)
+        }
+    }
+    let line: i64 = 1
+    for raw in lines {
+        if raw.starts_with("@@ ") {
+            line = parse_hunk_new_start(raw)
+        } else if raw.starts_with(" ") {
+            line += 1
+        } else if raw.starts_with("+") {
+            let trimmed = raw[1..raw.len()].trim()
+            let count = removed.lookup(trimmed) ?? 0
+            if count > 0 {
+                removed.insert(trimmed, count - 1)
+            } else {
+                let _ = added.insert(line)
+            }
+            line += 1
+        }
+    }
+    added
+}
+
+priv fn check_file(adapter: str, file: str, lines: [str], added_set: Set<i64>, full: bool, is_agent: bool, mut diagnostics: Vec<Diagnostic>) {
+    if added_set.is_empty() { return }
+    let out: Vec<Diagnostic> = []
+    let line: i64 = 1
+    let state = SourceState {}
+    let reported_build = false
+    let tokens: Vec<SourceToken> = []
+    for raw in lines {
+        if !full {
+            if raw.starts_with("@@ ") {
+                check_tokens(adapter, tokens, file, is_agent, true, mut out)
+                tokens.clear()
+                state = SourceState {}
+                line = parse_hunk_new_start(raw)
+                continue
+            }
+            if !raw.starts_with("+") && !raw.starts_with(" ") { continue }
+        }
+        let code = if full { raw.clone() } else { raw[1..raw.len()].clone() }
+        let added = added_set.contains(line)
+        if added && adapter == "rust" && basename_of(file) == "build.rs" && !reported_build {
+            reported_build = true
+            out.push(make_guard(adapter, "rust_build_rs_edit", is_agent, file, line,
+                "unapproved edit to build.rs", "require human review for build scripts and proc macro changes"))
+        }
+        if adapter == "swift" {
+            if added { check_swift_line(code, code.trim(), file, line, is_agent, mut out) }
+        } else {
+            let comments = source_line(adapter, code, line, added, mut state, mut tokens)
+            if added && !comments.is_empty() { check_directives(adapter, comments, file, line, is_agent, mut out) }
+        }
+        line += 1
+    }
+    check_tokens(adapter, tokens, file, is_agent, !full, mut out)
+    out.sort_by { a, b => a.line.cmp(b.line) }
+    for d in out { diagnostics.push(d.clone()) }
+}
+
+priv fn git_diff_name(raw: str) -> str {
+    let name = raw.split("\t")[0].trim()
+    if name.len() < 2 || !name.starts_with("\"") || !name.ends_with("\"") { return name }
+    let bytes: Vec<u8> = []
+    let i: u64 = 1
+    let end = name.len() - 1
+    while i < end {
+        let b = name.byte(i)
+        i += 1
+        if b == '\\' && i < end {
+            let escape = name.byte(i)
+            if escape >= '0' && escape <= '3' && i + 3 <= end && name.is_char_boundary(i + 3) {
+                let octal = std.num.parse_u64_radix(name[i..i + 3], 8) ?? return name[1..end].clone()
+                bytes.push(octal.to_u8())
+                i += 3
+                continue
+            }
+            b = match escape {
+                'a' => 7
+                'b' => 8
+                't' => '\t'
+                'n' => '\n'
+                'v' => 11
+                'f' => 12
+                'r' => '\r'
+                _ => escape
+            }
+            i += 1
+        }
+        bytes.push(b)
+    }
+    std.text.from_utf8(bytes) ?? name[1..end].clone()
+}
+
+priv fn hunk_count(range: str) -> u64 {
+    let comma = range.find(",") ?? return 1
+    std.num.parse_u64(range[comma + 1..range.len()]) ?? 0
+}
+
+priv fn guardrail_files(adapter: str, lines: [str]) -> Vec<(str, u64, u64)> {
+    let files: Vec<(str, u64, u64)> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let raw = lines[i]
+        i += 1
+        if !raw.starts_with("+++ ") { continue }
+        let name = git_diff_name(raw[4..raw.len()])
+        let file = name.strip_prefix("b/") ?? name.clone()
+        let start = i
+        let old_rem: u64 = 0
+        let new_rem: u64 = 0
+        while i < lines.len() {
+            let line = lines[i]
+            if line.starts_with("diff ") || (old_rem == 0 && new_rem == 0 && line.starts_with("+++ ")) { break }
+            if line.starts_with("@@ ") {
+                let fields = line.split(" ")
+                if fields.len() >= 3 {
+                    old_rem = hunk_count(fields[1])
+                    new_rem = hunk_count(fields[2])
+                }
+            } else {
+                if old_rem > 0 && (line.starts_with("-") || line.starts_with(" ")) { old_rem -= 1 }
+                if new_rem > 0 && (line.starts_with("+") || line.starts_with(" ")) { new_rem -= 1 }
+            }
+            i += 1
+        }
+        if matches_source(adapter, file) { files.push((file, start, i)) }
+    }
+    files
+}
+
+pub fn check_dialect_guardrails(adapter: str, unified_diff: str, is_agent: bool) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    if adapter_tier(adapter) != 1 { return out }
+    let lines = unified_diff.lines()
+    for (file, start, end) in guardrail_files(adapter, lines) {
+        let patch = lines.view_of()[start..end]
+        check_file(adapter, file, patch, added_lines(patch), false, is_agent, mut out)
+    }
+    out
+}
+
+priv fn workdir_source(root: str, file: str) -> Option<str> needs { std.sys.Fs } {
+    if std.path.is_abs(file) || file.split("/").contains("..") { return .None }
+    let name = std.sys.Fs.resolve(std.path.join(root, file)) ?? return .None
+    if (root != "/" && !name.starts_with("$root/")) || !regular_file(name) { return .None }
+    try std.sys.Fs.read_text(name)
+}
+
+pub fn check_dialect_guardrails_in_workdir(adapter: str, workdir: str, unified_diff: str, is_agent: bool) -> Vec<Diagnostic> needs { std.sys.Fs } {
+    if workdir.is_empty() || adapter_tier(adapter) != 1 { return check_dialect_guardrails(adapter, unified_diff, is_agent) }
+    let root = std.sys.Fs.resolve(workdir) ?? return check_dialect_guardrails(adapter, unified_diff, is_agent)
+    let out: Vec<Diagnostic> = []
+    let lines = unified_diff.lines()
+    for (file, start, end) in guardrail_files(adapter, lines) {
+        let patch = lines.view_of()[start..end]
+        let added = added_lines(patch)
+        if added.is_empty() { continue }
+        if workdir_source(root, file) is .Some(source) {
+            check_file(adapter, file, source.lines(), added, true, is_agent, mut out)
+        } else {
+            check_file(adapter, file, patch, added, false, is_agent, mut out)
+        }
+    }
+    out
+}
+
+priv fn parse_file_line_col(loc: str) -> (str, i64, i64) {
+    let trimmed = loc.trim()
+    let .Some(c2) = rfind_opt(trimmed, ":") else { return (trimmed, 0, 0) }
+    let after2 = trimmed[c2 + 1..trimmed.len()].clone()
+    let head2 = trimmed[0..c2].clone()
+    let col_num = parse_i64_or(after2, -1)
+    if col_num < 0 { return (trimmed, 0, 0) }
+    let .Some(c1) = rfind_opt(head2, ":") else { return (head2, col_num, 0) }
+    let line_num = parse_i64_or(head2[c1 + 1..head2.len()].clone(), -1)
+    if line_num < 0 { return (head2, col_num, 0) }
+    (head2[0..c1].clone(), line_num, col_num)
+}
+
+priv fn parse_blood_diag_string(entry: str) -> Diagnostic {
+    let lines = entry.lines()
+    let first = if lines.is_empty() { entry.trim() } else { lines[0].trim() }
+    let severity = if first.contains("[warn]") || first.contains("warning:") { "warning" } else { "error" }
+    let rule = "blood_check"
+    let msg = first.clone()
+    let file = ""
+    let line: i64 = 0
+    let col: i64 = 0
+
+    if find_opt(first, "rejected ") is .Some(rpos) {
+        let rest = first[rpos + 9..first.len()].clone()
+        if find_opt(rest, ":") is .Some(colon) {
+            rule = rest[0..colon].trim()
+            msg = rest[colon + 1..rest.len()].trim()
+        } else {
+            msg = rest
+        }
+    }
+    if rfind_opt(msg, " at ") is .Some(apos) {
+        let tail = msg[apos + 4..msg.len()].trim()
+        let loc = if find_opt(tail, " ") is .Some(sp) { tail[0..sp].clone() } else { tail }
+        let (f, ln, cl) = parse_file_line_col(loc)
+        file = f
+        line = ln
+        col = cl
+        msg = msg[0..apos].trim()
+    }
+
+    let suggestion = ""
+    for i in 1..lines.len() {
+        let l = lines[i].trim()
+        if file.is_empty() && l.starts_with("--> ") {
+            let (f, ln, cl) = parse_file_line_col(l[4..l.len()].clone())
+            file = f
+            line = ln
+            col = cl
+        } else if suggestion.is_empty() && (l.starts_with("hint:") || l.starts_with("help:") || l.starts_with("fix:")) {
+            suggestion = l
+        }
+    }
+
+    Diagnostic { adapter: "blood", rule, severity, file, line, col, message: msg, suggestion }
+}
+
+pub fn parse_blood_check_json(json_str: str) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    let trimmed = json_str.trim()
+    if trimmed.is_empty() { return out }
+    let root = std.json.Cursor.new(std.bytes.of_str(trimmed))
+    if !(root.bool_or("ok", true) ?? true) {
+        let rule = root.str_or("error", "") ?? ""
+        let message = root.str_or("message", "") ?? ""
+        if !rule.is_empty() || !message.is_empty() {
+            out.push(Diagnostic { adapter: "blood", rule: if rule.is_empty() { "blood_check" } else { rule }, message })
+        }
+    }
+    let arr_opt = root.get_field("diagnostics") catch { std.json.Bad { .. } => return out }
+    let .Some(arr) = arr_opt else { return out }
+    loop () {
+        let next = arr.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(elem) = next else { break }
+        let text = elem.as_str() catch { std.json.Bad { .. } => continue }
+        out.push(parse_blood_diag_string(text))
+    }
+    out
+}
+
+pub fn parse_tsc_output(stdout_text: str) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    for raw in stdout_text.lines() {
+        let l = raw.trim()
+        if l.is_empty() { continue }
+        let file = ""
+        let line: i64 = 0
+        let col: i64 = 0
+        let rest = ""
+        let err_p = find_opt(l, "): error ")
+        let warn_p = find_opt(l, "): warning ")
+        let dash_err_p = find_opt(l, " - error ")
+        let dash_warn_p = find_opt(l, " - warning ")
+        if err_p is .Some(p) {
+            let head = l[0..p].clone()
+            let .Some(lparen) = rfind_opt(head, "(") else { continue }
+            file = head[0..lparen].clone()
+            let coords = head[lparen + 1..head.len()].clone().split(",")
+            if coords.len() >= 1 { line = parse_i64_or(coords[0], 0) }
+            if coords.len() >= 2 { col = parse_i64_or(coords[1], 0) }
+            rest = l[p + 3..l.len()].trim()
+        } else if warn_p is .Some(p) {
+            let head = l[0..p].clone()
+            let .Some(lparen) = rfind_opt(head, "(") else { continue }
+            file = head[0..lparen].clone()
+            let coords = head[lparen + 1..head.len()].clone().split(",")
+            if coords.len() >= 1 { line = parse_i64_or(coords[0], 0) }
+            if coords.len() >= 2 { col = parse_i64_or(coords[1], 0) }
+            rest = l[p + 3..l.len()].trim()
+        } else if dash_err_p is .Some(p) {
+            let (f, ln, cl) = parse_file_line_col(l[0..p].clone())
+            file = f
+            line = ln
+            col = cl
+            rest = l[p + 3..l.len()].trim()
+        } else if dash_warn_p is .Some(p) {
+            let (f, ln, cl) = parse_file_line_col(l[0..p].clone())
+            file = f
+            line = ln
+            col = cl
+            rest = l[p + 3..l.len()].trim()
+        } else {
+            continue
+        }
+        let severity = if rest.starts_with("warning") { "warning" } else { "error" }
+        let rule = "tsc"
+        let message = rest.clone()
+        if find_opt(rest, ":") is .Some(cidx) {
+            let tag = rest[0..cidx].trim()
+            if find_opt(tag, " ") is .Some(sp) {
+                rule = tag[sp + 1..tag.len()].trim()
+            } else {
+                rule = tag
+            }
+            message = rest[cidx + 1..rest.len()].trim()
+        }
+        out.push(Diagnostic { adapter: "typescript", rule, severity, file, line, col, message, suggestion: "" })
+    }
+    out
+}
+
+priv fn parse_cargo_message_line(line: str) -> Option<Diagnostic> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("{") { return .None }
+    let root = std.json.Cursor.new(std.bytes.of_str(trimmed))
+    let reason = (root.opt_str("reason") catch { std.json.Bad { .. } => return .None }) ?? return .None
+    if reason != "compiler-message" { return .None }
+    let msg_obj = (root.get_field("message") catch { std.json.Bad { .. } => return .None }) ?? return .None
+    let level = (msg_obj.opt_str("level") catch { std.json.Bad { .. } => return .None }) ?? ""
+    if level != "error" && level != "warning" { return .None }
+    let message = (msg_obj.opt_str("message") catch { std.json.Bad { .. } => return .None }) ?? ""
+
+    let rule = "rustc"
+    let code_obj_opt = msg_obj.get_field("code") catch { std.json.Bad { .. } => .None }
+    if code_obj_opt is .Some(code_obj) {
+        if (code_obj.opt_str("code") catch { std.json.Bad { .. } => .None }) is .Some(c) {
+            if !c.is_empty() { rule = c }
+        }
+    }
+
+    let file = ""
+    let line_no: i64 = 0
+    let col_no: i64 = 0
+    let suggestion = ""
+    let spans_opt = msg_obj.get_field("spans") catch { std.json.Bad { .. } => .None }
+    if spans_opt is .Some(spans) {
+        let got_any = false
+        loop () {
+            let elem_opt = spans.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(sp) = elem_opt else { break }
+            let is_primary = (sp.opt_bool("is_primary") catch { std.json.Bad { .. } => .None }) ?? false
+            if !got_any || is_primary {
+                file = (sp.opt_str("file_name") catch { std.json.Bad { .. } => .None }) ?? file
+                line_no = (sp.opt_i64("line_start") catch { std.json.Bad { .. } => .None }) ?? line_no
+                col_no = (sp.opt_i64("column_start") catch { std.json.Bad { .. } => .None }) ?? col_no
+                if (sp.opt_str("suggested_replacement") catch { std.json.Bad { .. } => .None }) is .Some(sr) {
+                    if !sr.is_empty() { suggestion = sr }
+                }
+                got_any = true
+                if is_primary { break }
+            }
+        }
+    }
+
+    .Some(Diagnostic {
+        adapter: "rust",
+        rule,
+        severity: level,
+        file,
+        line: line_no,
+        col: col_no,
+        message,
+        suggestion,
+    })
+}
+
+pub fn parse_cargo_check_json(jsonl: str) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    for line in jsonl.lines() {
+        if parse_cargo_message_line(line) is .Some(d) {
+            out.push(d)
+        }
+    }
+    out
+}
+
+pub fn parse_go_vet_output(text: str) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    for raw in text.lines() {
+        let l = raw.trim()
+        if l.is_empty() || l.starts_with("#") { continue }
+        let .Some(idx) = find_opt(l, ": ") else { continue }
+        let loc = l[0..idx].trim()
+        let (file, line_no, col_no) = parse_file_line_col(loc)
+        if file.is_empty() || line_no <= 0 { continue }
+        let body = l[idx + 2..l.len()].trim()
+        let rule = "go_vet"
+        let message = body.clone()
+        if find_opt(body, ": ") is .Some(ridx) {
+            let candidate = body[0..ridx].trim()
+            if !candidate.contains(" ") && !candidate.is_empty() {
+                rule = candidate
+                message = body[ridx + 2..body.len()].trim()
+            }
+        }
+        out.push(Diagnostic {
+            adapter: "go",
+            rule,
+            severity: "error",
+            file,
+            line: line_no,
+            col: col_no,
+            message,
+            suggestion: "",
+        })
+    }
+    out
+}
+
+pub fn parse_swift_output(text: str) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    for raw in text.lines() {
+        let l = raw.trim()
+        if l.is_empty() { continue }
+        let severity = ""
+        let marker = ""
+        if l.contains(": error: ") {
+            severity = "error"
+            marker = ": error: "
+        } else if l.contains(": warning: ") {
+            severity = "warning"
+            marker = ": warning: "
+        } else {
+            continue
+        }
+        let .Some(mpos) = find_opt(l, marker) else { continue }
+        let (file, line_no, col_no) = parse_file_line_col(l[0..mpos].trim())
+        let message = l[mpos + marker.len()..l.len()].trim()
+        out.push(Diagnostic {
+            adapter: "swift",
+            rule: "swiftc",
+            severity,
+            file,
+            line: line_no,
+            col: col_no,
+            message,
+            suggestion: "",
+        })
+    }
+    out
+}
+
+priv fn parse_python_compat_output(text: str) -> Vec<Diagnostic> {
+    let out: Vec<Diagnostic> = []
+    for raw in text.lines() {
+        let l = raw.trim()
+        if l.is_empty() || l.starts_with("Found ") { continue }
+        let .Some(idx) = find_opt(l, ": ") else { continue }
+        let (file, line_no, col_no) = parse_file_line_col(l[0..idx].trim())
+        if file.is_empty() || line_no <= 0 { continue }
+        let body = l[idx + 2..l.len()].trim()
+        let rule = "python_lint"
+        let message = body.clone()
+        if find_opt(body, " ") is .Some(sp) {
+            rule = body[0..sp].trim()
+            message = body[sp + 1..body.len()].trim()
+        }
+        out.push(Diagnostic {
+            adapter: "python_compat",
+            rule,
+            severity: "warning",
+            file,
+            line: line_no,
+            col: col_no,
+            message,
+            suggestion: "",
+        })
+    }
+    out
+}
+
+pub fn compute_tango_sig64(label: str) -> u64 {
+    std.hash.fnv1a(label.trim())
+}
+
+pub fn wildcard_lane_sig64() -> u64 {
+    compute_tango_sig64("*")
+}
+
+priv fn blood_purity(content: str) -> (bool, bool) {
+    let tokens: Vec<SourceToken> = []
+    let state = SourceState {}
+    for line in content.lines() {
+        let _ = source_line("blood", line, 0, false, mut state, mut tokens)
+    }
+    let found = false
+    let signature = false
+    for i in 0..tokens.len() {
+        let word = tokens[i].word
+        if word == "fn" || word == "layer" { signature = true }
+        if signature && word == "needs" {
+            if token_at(tokens, i + 1) != "{" || token_at(tokens, i + 2) != "}" { return (true, false) }
+        }
+        if signature && word == "{" && (i == 0 || (tokens[i - 1].word != "needs" && tokens[i - 1].word != "fails")) {
+            found = true
+            signature = false
+        }
+    }
+    (found, !signature && !state.in_block_comment && !state.in_triple_quote && state.raw_hashes < 0)
+}
+
+priv fn swift_project(p: str) -> bool {
+    for part in p.split("/") {
+        if part.ends_with(".xcodeproj") || part.ends_with(".xcworkspace") { return true }
+    }
+    false
+}
+
+priv fn swift_import_module(tokens: [SourceToken], start: u64) -> str {
+    let word = token_at(tokens, start)
+    match word {
+        "typealias" | "struct" | "class" | "enum" | "protocol" | "let" | "var" | "func" | "actor" | "macro" => token_at(tokens, start + 1)
+        _ => word
+    }
+}
+
+priv fn is_swift_darwin_target(changed_paths: [str], file_contents: [(str, str)]) -> bool {
+    for p in changed_paths {
+        if swift_project(p) { return true }
+    }
+    let portable = false
+    let frameworks: Vec<str> = [
+        "UIKit", "SwiftUI", "AppKit", "Cocoa", "WatchKit", "Metal", "CoreGraphics",
+        "CoreAnimation", "Combine", "AVFoundation", "MapKit", "SwiftData", "CryptoKit",
+        "CoreData", "OSLog", "Darwin", "Security", "QuartzCore", "CoreLocation", "HealthKit",
+        "CloudKit", "FoundationModels", "WebKit", "Vision", "StoreKit", "Network", "ObjectiveC",
+    ]
+    for (p, content) in file_contents {
+        if swift_project(p) { return true }
+        if !p.ends_with(".swift") { continue }
+        let manifest = basename_of(p) == "Package.swift"
+        let state = SourceState {}
+        let tokens: Vec<SourceToken> = []
+        for line in content.lines() {
+            if !manifest { tokens.clear() }
+            let start = tokens.len()
+            let _ = source_line("swift", line, 0, false, mut state, mut tokens)
+            for i in start..tokens.len() {
+                if tokens[i].word == "import" && frameworks.contains(swift_import_module(tokens, i + 1)) { return true }
+            }
+        }
+        if !manifest { continue }
+        for i in 0..tokens.len() {
+            if tokens[i].word == "Package" && token_at(tokens, i + 1) == "(" { portable = true }
+            if tokens[i].word != "platforms" || token_at(tokens, i + 1) != ":" || token_at(tokens, i + 2) != "[" { continue }
+            for j in i + 3..tokens.len() {
+                if tokens[j].word == "]" { break }
+                if tokens[j].word != "." { continue }
+                match token_at(tokens, j + 1) {
+                    "iOS" | "tvOS" | "watchOS" | "visionOS" => return true
+                    _ => {}
+                }
+            }
+        }
+    }
+    !portable
+}
+
+priv fn add_impact_blood(content: str, mut symbols: Vec<str>, mut targets: Vec<str>) {
+    let markers: Vec<str> = ["pub fn ", "pub struct ", "pub enum ", "pub trait ", "pub service ", "pub layer "]
+    for raw in content.lines() {
+        let l = raw.trim()
+        if l.starts_with("//") { continue }
+        if l.starts_with("namespace ") {
+            push_unique(mut targets, extract_ident_at(l, 10))
+        }
+        for mk in markers {
+            if extract_ident_after(l, mk) is .Some(name) {
+                push_unique(mut symbols, name)
+            }
+        }
+    }
+}
+
+priv fn add_impact_ts(content: str, mut symbols: Vec<str>, mut targets: Vec<str>) {
+    let markers: Vec<str> = ["export function ", "export async function ", "export class ", "export interface ", "export type ", "export const ", "export enum "]
+    for raw in content.lines() {
+        let l = raw.trim()
+        if l.starts_with("//") { continue }
+        for mk in markers {
+            if extract_ident_after(l, mk) is .Some(name) {
+                push_unique(mut symbols, name)
+            }
+        }
+        if l.starts_with("import ") && extract_quoted_after(l, " from ") is .Some(mod_name) {
+            push_unique(mut targets, mod_name)
+        }
+    }
+}
+
+priv fn add_impact_rust(content: str, mut symbols: Vec<str>, mut targets: Vec<str>) {
+    let markers: Vec<str> = ["pub fn ", "pub async fn ", "pub struct ", "pub enum ", "pub trait "]
+    for raw in content.lines() {
+        let l = raw.trim()
+        if l.starts_with("//") { continue }
+        for mk in markers {
+            if extract_ident_after(l, mk) is .Some(name) {
+                push_unique(mut symbols, name)
+            }
+        }
+        if extract_ident_after(l, "mod ") is .Some(m) {
+            push_unique(mut targets, m)
+        }
+    }
+}
+
+priv fn add_impact_go(content: str, mut symbols: Vec<str>, mut targets: Vec<str>) {
+    for raw in content.lines() {
+        let l = raw.trim()
+        if l.starts_with("//") { continue }
+        if l.starts_with("package ") {
+            push_unique(mut targets, extract_ident_at(l, 8))
+        }
+        if extract_ident_after(l, "func ") is .Some(name) {
+            if !name.is_empty() && std.text.is_ascii_upper(name.byte(0)) {
+                push_unique(mut symbols, name)
+            }
+        }
+        if extract_ident_after(l, "type ") is .Some(name) {
+            if !name.is_empty() && std.text.is_ascii_upper(name.byte(0)) {
+                push_unique(mut symbols, name)
+            }
+        }
+        if l.starts_with("import ") && extract_quoted_after(l, "import ") is .Some(imp) {
+            push_unique(mut targets, imp)
+        }
+    }
+}
+
+priv fn add_impact_swift(content: str, mut symbols: Vec<str>, mut targets: Vec<str>) {
+    let markers: Vec<str> = ["public func ", "public struct ", "public class ", "public final class ", "public enum ", "public protocol ", "public actor ", "actor "]
+    for raw in content.lines() {
+        let l = raw.trim()
+        if l.starts_with("//") { continue }
+        if l.starts_with("import ") {
+            push_unique(mut targets, extract_ident_at(l, 7))
+        }
+        for mk in markers {
+            if extract_ident_after(l, mk) is .Some(name) {
+                push_unique(mut symbols, name)
+            }
+        }
+    }
+}
+
+pub fn extract_static_impact(adapter: str, changed_paths: [str], file_contents: [(str, str)]) -> ImpactDelta {
+    let tier = adapter_tier(adapter)
+    let symbols: Vec<str> = []
+    let targets: Vec<str> = []
+    let sigs: Vec<u64> = [wildcard_lane_sig64()]
+
+    let target_platform = match adapter {
+        "swift" => if is_swift_darwin_target(changed_paths, file_contents) { "darwin" } else { "linux" }
+        "blood" => "any"
+        "generic_opaque" => "any"
+        _ => "linux"
+    }
+
+    if tier != 1 {
+        push_unique(mut targets, "*")
+        for p in changed_paths {
+            push_unique(mut targets, dirname_of(p))
+        }
+        return ImpactDelta {
+            adapter: adapter.clone(),
+            tier,
+            touched_symbols: symbols,
+            affected_targets: targets,
+            signatures_u64: sigs,
+            is_pure_static: false,
+            target_platform,
+        }
+    }
+
+    let modules: Vec<str> = []
+    let saw_declaration = false
+    let pure = adapter == "blood"
+    for p in changed_paths {
+        push_unique(mut targets, dirname_of(p))
+        if pure && p.ends_with(".blood") {
+            let provided = for (name, _) in file_contents {
+                if name == p { break true }
+            } else { false }
+            if !provided { pure = false }
+        }
+    }
+    for (path, content) in file_contents {
+        push_unique(mut targets, dirname_of(path))
+        match adapter {
+            "blood" => {
+                add_impact_blood(content, mut symbols, mut modules)
+                if pure && path.ends_with(".blood") {
+                    let (found, valid) = blood_purity(content)
+                    saw_declaration = saw_declaration || found
+                    pure = valid
+                }
+            }
+            "typescript" => add_impact_ts(content, mut symbols, mut modules)
+            "rust" => add_impact_rust(content, mut symbols, mut modules)
+            "go" => add_impact_go(content, mut symbols, mut modules)
+            "swift" => add_impact_swift(content, mut symbols, mut modules)
+            _ => {}
+        }
+    }
+
+    for name in modules {
+        let label = name.trim()
+        if label.is_empty() || label == "." { continue }
+        push_unique(mut targets, label)
+        push_unique_u64(mut sigs, compute_tango_sig64(label))
+    }
+    for sym in symbols {
+        push_unique_u64(mut sigs, compute_tango_sig64(sym))
+    }
+
+    ImpactDelta {
+        adapter: adapter.clone(),
+        tier,
+        touched_symbols: symbols,
+        affected_targets: targets,
+        signatures_u64: sigs,
+        is_pure_static: pure && saw_declaration,
+        target_platform,
+    }
+}
+
+priv fn regular_file(name: str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(name) ?? return false
+    info.kind is .File
+}
+
+priv fn newer_toolchain(name: str, current: str) -> bool {
+    let a = (name.strip_prefix("v") ?? name.clone()).split(".")
+    let b = (current.strip_prefix("v") ?? current.clone()).split(".")
+    for i in 0..a.len() {
+        let x = parse_i64_or(a[i], -1)
+        let y = if i < b.len() { parse_i64_or(b[i], -1) } else { -1 }
+        if x != y { return x > y }
+    }
+    name > current
+}
+
+priv fn blood_binary() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BLOOD_BIN") is .Some(bin) && regular_file(bin) { return bin }
+    if std.sys.Env.var("PATH") is .Some(search) {
+        for dir in search.split(":") {
+            let bin = std.path.join(dir, "blood")
+            if regular_file(bin) { return bin }
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let bin = "$home/.blood/default/blood"
+        if regular_file(std.sys.Fs.resolve(bin) ?? bin.clone()) { return bin }
+        let root = "$home/.blood/toolchains"
+        let installed = std.sys.Fs.list(root) ?? return "blood"
+        let newest = ""
+        for entry in installed {
+            if newer_toolchain(entry.name, newest) && regular_file("$root/${entry.name}/blood") {
+                newest = entry.name.clone()
+            }
+        }
+        if !newest.is_empty() { return "$root/$newest/blood" }
+    }
+    "blood"
+}
+
+priv fn exec_adapter(argv: [str], workdir: str) -> netffi.ExecResult needs { std.sys.Env, netffi.RawNet } fails { netffi.Error } {
+    let env: Vec<str> = []
+    for name in ["HOME", "PATH", "TMPDIR", "BLOOD_DB", "GOCACHE", "GOPATH", "CARGO_HOME", "RUSTUP_HOME"] {
+        if std.sys.Env.var(name) is .Some(value) { env.push("$name=$value") }
+    }
+    netffi.exec_pipe(argv, env, workdir, b"")?
+}
+
+priv fn adapter_cli_argv(adapter: str, workdir: str, changed_paths: [str]) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    match adapter {
+        "blood" => {
+            let argv = [blood_binary(), "--json", "check"]
+            for p in changed_paths {
+                if !p.ends_with(".blood") || basename_of(p) == "package.blood" || basename_of(p) == "workspace.blood" { continue }
+                if !regular_file(std.path.join(workdir, p)) { continue }
+                if argv.len() == 3 { argv.push("--") }
+                argv.push(p.clone())
+            }
+            argv
+        }
+        "typescript" => ["tsc", "--noEmit", "--incremental", "false"]
+        "rust" => ["cargo", "check", "--message-format=json", "--offline"]
+        "go" => ["go", "vet", "./..."]
+        "swift" => ["swift", "build", "--build-tests"]
+        "python_compat" => ["ruff", "check", "--output-format=concise", "."]
+        _ => []
+    }
+}
+
+priv fn parse_cli_output(adapter: str, stdout_str: str, stderr_str: str) -> Vec<Diagnostic> {
+    match adapter {
+        "blood" => {
+            let diags = parse_blood_check_json(stdout_str)
+            if diags.is_empty() && !stderr_str.is_empty() {
+                parse_blood_check_json(stderr_str)
+            } else {
+                diags
+            }
+        }
+        "typescript" => parse_tsc_output(stdout_str)
+        "rust" => parse_cargo_check_json(stdout_str)
+        "go" => {
+            let combined = "$stdout_str\n$stderr_str"
+            parse_go_vet_output(combined)
+        }
+        "swift" => {
+            let combined = "$stdout_str\n$stderr_str"
+            parse_swift_output(combined)
+        }
+        "python_compat" => parse_python_compat_output(stdout_str)
+        _ => []
+    }
+}
+
+priv fn has_error_diagnostic(diags: [Diagnostic]) -> bool {
+    for d in diags {
+        if d.severity == "error" { return true }
+    }
+    false
+}
+
+pub fn run_adapter_push_check(
+    adapter: str,
+    workdir: str,
+    changed_paths: [str],
+    unified_diff: str,
+    is_agent: bool,
+) -> CheckResult needs { std.sys.Env, std.sys.Fs, netffi.RawNet } {
+    let tier = adapter_tier(adapter)
+    let diags = check_dialect_guardrails_in_workdir(adapter, workdir, unified_diff, is_agent)
+    let argv = adapter_cli_argv(adapter, workdir, changed_paths)
+    if argv.is_empty() {
+        let ok = !has_error_diagnostic(diags)
+        return CheckResult {
+            adapter: adapter.clone(),
+            tier,
+            ok,
+            skipped_missing_tool: false,
+            diagnostics: diags,
+            summary: "opaque adapter: no static compiler push check",
+        }
+    }
+
+    let res = exec_adapter(argv, workdir) catch {
+        netffi.Error.Transport { code, detail } => {
+            if code == -2 || code == -13 {
+                let ok = !has_error_diagnostic(diags)
+                return CheckResult {
+                    adapter: adapter.clone(),
+                    tier,
+                    ok,
+                    skipped_missing_tool: true,
+                    diagnostics: diags,
+                    summary: "skipped missing tool for $adapter",
+                }
+            }
+            return CheckResult {
+                adapter: adapter.clone(),
+                tier,
+                ok: false,
+                skipped_missing_tool: false,
+                diagnostics: diags,
+                summary: detail,
+            }
+        }
+        netffi.Error.Crypto { detail, .. } => {
+            return CheckResult {
+                adapter: adapter.clone(),
+                tier,
+                ok: false,
+                skipped_missing_tool: false,
+                diagnostics: diags,
+                summary: detail,
+            }
+        }
+        netffi.Error.Utf8 { detail } => {
+            return CheckResult {
+                adapter: adapter.clone(),
+                tier,
+                ok: false,
+                skipped_missing_tool: false,
+                diagnostics: diags,
+                summary: detail,
+            }
+        }
+    }
+
+    if res.exit_code == 127 {
+        let ok = !has_error_diagnostic(diags)
+        return CheckResult {
+            adapter: adapter.clone(),
+            tier,
+            ok,
+            skipped_missing_tool: true,
+            diagnostics: diags,
+            summary: "skipped missing tool for $adapter",
+        }
+    }
+
+    let stdout_str = std.text.from_utf8_lossy(res.stdout.view_of())
+    let stderr_str = std.text.from_utf8_lossy(res.stderr.view_of())
+    let cli_diags = parse_cli_output(adapter, stdout_str, stderr_str)
+    for d in cli_diags {
+        diags.push(d.clone())
+    }
+    let has_err = has_error_diagnostic(diags)
+    let ok = !has_err && (res.exit_code == 0 || (adapter == "python_compat" && !has_err))
+    let summary = if ok {
+        "$adapter push check passed (${diags.len()} diagnostics)"
+    } else {
+        "$adapter push check failed (exit ${res.exit_code}, ${diags.len()} diagnostics)"
+    }
+    CheckResult {
+        adapter: adapter.clone(),
+        tier,
+        ok,
+        skipped_missing_tool: false,
+        diagnostics: diags,
+        summary,
+    }
+}

@@ -1,0 +1,176 @@
+namespace portal
+
+pub layer HookApp(db: str, secret: str): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Process, netffi.RawNet } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/internal/hooks/pre-receive", 1)?
+        b.add(.Post, "/internal/hooks/post-receive", 2)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if secret.is_empty() || !std.crypto.ct_eq(req.header("x-ichor-hook-secret") ?? "", secret) {
+            return http.Response.status(403)
+        }
+        let body = std.text.from_utf8_slice(req.body_bytes()) ?? return http.Response.status(400)
+        let event = forge_http.parse_hook_payload(body) ?? return http.Response.status(400)
+        let store = forge.ForgeStore.open(db) ?? return http.Response.status(500)
+        defer store.close()
+        let found = store.get_repo_by_id(event.repo_id) ?? return http.Response.status(500)
+        let .Some(repo) = found else { return http.Response.status(404) }
+        if req.route_id() == 1 {
+            let decision = forge_http.evaluate_pre_receive_payload(mut store, repo, body, 10_485_760)
+            if decision.allow && !decision.message.is_empty() {
+                let flags = std.json.decode<ReceiveFlags>(body) ?? return http.Response.status(400)
+                if flags.proc_receive && !save_push_diagnostics(repo, event, decision.message) {
+                    return http.Response.text(500, "Could not store push diagnostics.")
+                }
+            }
+            return http.Response.text(if decision.allow { 200 } else { 403 }, decision.message)
+        }
+        let jobs = core.Store.open(db) ?? return http.Response.status(500)
+        defer jobs.close()
+        post_receive(mut store, mut jobs, repo, event) catch {
+            forge.Error.Db { .. } | forge.Error.Git { .. } | forge.Error.Io { .. } | forge.Error.Invalid { .. } =>
+                return http.Response.text(500, "Ichor could not finish post-receive processing")
+        }
+        http.Response.empty(204)
+    }
+}
+
+priv fn follow_up(mut store: forge.ForgeStore, repo: forge.Repo, branch: str, sha: str)
+    -> Option<forge_cr.CrUpsertInput> needs { std.sys.Fs, netffi.RawNet } fails { forge.Error } {
+    let changes = store.list_crs(repo.id)?
+    let found: Option<forge.ChangeRequest> = for cr in changes {
+        if cr.state == "open" && cr.head_branch == branch { break .Some(cr.clone()) }
+    } else { .None }
+    if found.is_none() && !changes.is_empty() {
+        let commits = forge.list_commits(repo.disk_path, sha, 1)?
+        if commits.is_empty() || commits[0].change_id.is_empty() { return .None }
+        found = store.get_cr_by_change_id(repo.id, commits[0].change_id)?
+    }
+    let .Some(cr) = found else { return .None }
+    if cr.state != "open" { return .None }
+    let parent = if cr.stack_parent_id == 0 { 0i64 } else {
+        let .Some(row) = store.get_cr(cr.stack_parent_id)? else { fail forge.Error.Invalid { detail: "Missing stack parent." } }
+        row.number
+    }
+    .Some(forge_cr.CrUpsertInput {
+        repo_id: repo.id.clone(), head_branch: branch.clone(), base_branch: cr.base_branch.clone(),
+        title: cr.title.clone(), body: cr.body.clone(), change_id: cr.change_id.clone(), stack_parent_number: parent,
+    })
+}
+
+priv fn post_receive(mut store: forge.ForgeStore, mut jobs: core.Store, repo: forge.Repo, event: forge_http.PostReceiveEvent)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, netffi.RawNet } fails { forge.Error } {
+    let opts = event.opts
+    let agent = event.token_id != 0 && (store.get_token(event.token_id)? ?? forge.TokenRecord {}).kind == "agent"
+    let base = if opts.cr_base.is_empty() { repo.default_branch.clone() } else { opts.cr_base.clone() }
+    for update in event.updates {
+        let branch = update.ref_name.strip_prefix("refs/heads/") ?? continue
+        if update.new_sha == "0000000000000000000000000000000000000000" { continue }
+        let id: i64 = 0
+        let input: Option<forge_cr.CrUpsertInput> = if !opts.cr_create {
+            follow_up(mut store, repo, branch, update.new_sha)?
+        } else if branch != base {
+            .Some(forge_cr.CrUpsertInput {
+                repo_id: repo.id.clone(), head_branch: branch.clone(), base_branch: base.clone(),
+                title: if opts.cr_title.is_empty() { branch.clone() } else { opts.cr_title.clone() },
+                body: opts.cr_description.clone(), author_label: event.actor_label.clone(),
+                author_token_id: event.token_id, author_kind: if agent { "agent" } else { "human" },
+            })
+        } else { .None }
+        if input is .Some(change) {
+            let (cr, _) = forge_cr.upsert_cr(mut store, repo, change)?
+            id = cr.id
+            let _ = forge_api.dispatch_repo_event_to_ci(mut store, mut jobs, repo, "pull_request", cr.base_branch, update.new_sha, id, opts.ci_mode)
+        }
+        let _ = forge_api.dispatch_repo_event_to_ci(mut store, mut jobs, repo, "push", branch, update.new_sha, id, opts.ci_mode)
+    }
+    store.update_repo(forge.Repo { updated_at: std.sys.Clock.wall().ns / 1_000_000_000, ..repo.clone() })?
+    let _ = try forge.run_maintenance(repo.disk_path)
+}
+
+priv fn dispatch_batch(mut store: forge.ForgeStore, mut jobs: core.Store, repo: forge.Repo, target: str, sha: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, netffi.RawNet } {
+    let result = forge_api.dispatch_repo_event_to_ci(mut store, mut jobs, repo, "merge_group", target, sha, 0, "full")
+    if result.workflows_matched == 0 {
+        result = forge_api.dispatch_repo_event_to_ci(mut store, mut jobs, repo, "push", target, sha, 0, "full")
+    }
+    result.notes.is_empty()
+}
+
+priv fn queue_tick(mut store: forge.ForgeStore, mut jobs: core.Store, repo: forge.Repo)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, netffi.RawNet } fails { forge.Error } {
+    let seen: Set<str> = Set.new()
+    let queued = false
+    for row in store.list_queue(repo.id)? {
+        if row.state == "queued" { queued = true }
+        if row.state != "testing" || seen.contains(row.batch_id) { continue }
+        seen.insert(row.batch_id.clone())
+        let .Some(cr) = store.get_cr(row.cr_id)? else { continue }
+        let target = if cr.base_branch.is_empty() { repo.default_branch.clone() } else { cr.base_branch.clone() }
+        if !dispatch_batch(mut store, mut jobs, repo, target, row.test_sha) { continue }
+        let checks = store.list_check_runs(repo.id, row.test_sha)?
+        if checks.is_empty() { continue }
+        let result = "success"
+        let tail = ""
+        let pending = false
+        for check in checks {
+            match check.state {
+                "success" | "passed" | "skipped" => ()
+                "failure" | "failed" | "error" | "cancelled" | "spot_preempted" => {
+                    result = if check.state == "spot_preempted" && result != "failure" { "spot_preempted" } else { "failure" }
+                    tail = check.log_tail.clone()
+                }
+                _ => pending = true
+            }
+        }
+        if pending { continue }
+        let outcome = forge_cr.resolve_batch_result(mut store, repo, row.batch_id, result, tail)?
+        for batch in outcome.split_batches {
+            let _ = dispatch_batch(mut store, mut jobs, repo, batch.target_branch, batch.test_sha)
+        }
+    }
+    if queued {
+        if forge_cr.assemble_next_batch(mut store, repo, forge_cr.QueueConfig {})? is .Some(plan) {
+            let _ = dispatch_batch(mut store, mut jobs, repo, plan.target_branch, plan.test_sha)
+        }
+    }
+}
+
+priv fn tick_merge_queues(db: str, mut jobs: core.Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, netffi.RawNet } {
+    let store = forge.ForgeStore.open(db) ?? return
+    defer store.close()
+    for repo in store.list_repos() ?? [] {
+        let _ = try queue_tick(mut store, mut jobs, repo)
+    }
+}
+
+@derive(std.Json)
+priv struct ReceiveFlags {
+    proc_receive: bool = false
+}
+
+@derive(std.Json)
+priv struct PushDiagnostics {
+    new_oid: str
+    collision_cr_ids: Vec<i64>
+    hygiene_flagged: bool
+}
+
+priv fn save_push_diagnostics(repo: forge.Repo, event: forge_http.PostReceiveEvent, message: str) -> bool needs { std.sys.Fs } {
+    let dir = "${repo.disk_path}/ichor-diagnostics"
+    for line in message.lines() {
+        let note = std.json.decode<PushDiagnostics>(line) ?? continue
+        if !(event.updates.any { update => update.new_sha == note.new_oid }) { continue }
+        std.sys.Fs.make_dir_all(dir) ?? return false
+        std.sys.Fs.write_atomic("$dir/${note.new_oid}.json", std.json.encode(note)) ?? return false
+    }
+    true
+}
+
+priv fn hygiene_flagged(repo: forge.Repo, sha: str) -> bool needs { std.sys.Fs } {
+    if sha.is_empty() || !forge.valid_slug(sha) { return false }
+    let raw = std.sys.Fs.read_text("${repo.disk_path}/ichor-diagnostics/$sha.json") ?? return false
+    let note = std.json.decode<PushDiagnostics>(raw) ?? return false
+    note.new_oid == sha && note.hygiene_flagged
+}

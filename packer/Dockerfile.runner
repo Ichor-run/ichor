@@ -1,0 +1,13 @@
+FROM ubuntu:24.04
+
+RUN useradd -m -s /bin/bash ichor \
+    && apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl git jq zstd build-essential docker.io \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/actions-runner
+RUN curl -fsSL https://github.com/actions/runner/releases/download/v2.323.0/actions-runner-linux-x64-2.323.0.tar.gz | tar xz \
+    && chown -R ichor:ichor /opt/actions-runner
+
+USER ichor
+ENTRYPOINT ["/opt/actions-runner/run.sh"]

@@ -1,0 +1,1333 @@
+namespace portal
+
+layer FakePortalTransport: netffi.Transport {
+    fn request(
+        method: str,
+        url: str,
+        headers_nl: str,
+        body: str,
+        timeout_ms: u64,
+    ) -> netffi.HttpReply fails { netffi.Error } {
+        let _ = (method.len(), headers_nl.len(), body.len(), timeout_ms)
+        if url.contains("oauth2/v2.0/token") {
+            return netffi.HttpReply { status: 200, body: "{\"access_token\":\"az_tok\"}", headers: "" }
+        }
+        if url.contains("management.azure.com") {
+            if method == "DELETE" {
+                return netffi.HttpReply { status: 202, body: "", headers: "" }
+            }
+            return netffi.HttpReply { status: 201, body: "{\"id\":\"vm-az\"}", headers: "" }
+        }
+        netffi.HttpReply { status: 200, body: "{\"ok\":true}", headers: "" }
+    }
+}
+
+layer FakePortalRs256: netffi.Rs256 {
+    fn sign(pem: str, message: [u8]) -> Vec<u8> fails { netffi.Error } {
+        let _ = (pem.len(), message.len())
+        [1u8, 2u8, 3u8, 4u8]
+    }
+
+    fn verify(pem: str, message: [u8], sig: [u8]) -> bool fails { netffi.Error } {
+        let _ = (pem.len(), message.len(), sig.len())
+        true
+    }
+}
+
+test "portal router compiles cleanly with all public endpoints" {
+    let b = http.RouterBuilder.new()
+    register_routes(mut b)?
+    let r = b.compile()?
+    assert r.len() == 110
+}
+
+test "form parsing and url decoding handle special chars" {
+    let m = parse_form("mode=economy&repo=Acme%2Facme-app&labels=self-hosted%2Clinux%2Cci-heavy&job_name=backend+shard")
+    assert form_get(m, "mode", "") == "economy"
+    assert form_get(m, "repo", "") == "Acme/acme-app"
+    assert form_get(m, "labels", "") == "self-hosted,linux,ci-heavy"
+    assert form_get(m, "job_name", "") == "backend shard"
+}
+
+test "drain_queued_jobs preserves unique burst ids, spills to azure, and retains draining on 202 delete" {
+    provide { std.sys.MemFs, FakePortalTransport, FakePortalRs256 } {
+        let store = core.Store.open_memory()?
+        defer store.close()
+        let now_s = 1_798_560_000i64
+        store.seed_defaults(now_s)?
+
+        // Bring the local Linux node online with 6 slots
+        store.upsert_local_node(core.LocalNode {
+            id: "node-local-linux",
+            name: "local-linux",
+            os: "linux",
+            arch: "x64",
+            endpoint: "http://linux-runner.local:9410",
+            max_slots: 6,
+            active_slots: 0,
+            cpu_pct: 10,
+            mem_used_gb: 8,
+            mem_total_gb: 64,
+            load_1m_x100: 200,
+            last_heartbeat_s: now_s,
+            online: true,
+        })?
+
+        let cfg = PortalConfig {
+            db_path: ":memory:",
+            cache_dir: "/tmp/ichor-cache-test",
+            public_url: "http://localhost:8080",
+            cache_token: "tok",
+            cache_storage: cache.BlobStorageConfig {},
+            github_cfg: github.AppConfig {
+                app_id: "",
+                installation_id: "",
+                private_key_pem: "",
+                webhook_secret: "",
+                org: "acme-org",
+            },
+            cloud_creds: providers.CloudCredentials {
+                azure_tenant_id: "t1",
+                azure_client_id: "c1",
+                azure_client_secret: "s1",
+                azure_subscription_id: "sub1",
+                azure_subnet_id: "/sub/subnet",
+                azure_ssh_public_key: "ssh-ed25519 AAAAC3Test ichor",
+            },
+        }
+
+        // Enqueue 8 same-second burst jobs with distinct GitHub job IDs
+        for i in 0..8u64 {
+            let added = store.enqueue_job_if_new(core.JobRecord {
+                github_job_id: 5000 + i.to_i64(),
+                run_id: 9000,
+                repo: "acme-org/acme-app",
+                workflow: "CI",
+                job_name: "backend-shard-$i",
+                labels_csv: "self-hosted,linux,ci-heavy",
+                status: "queued",
+                pool_id: "",
+                runner_id: "",
+                queued_at_s: now_s,
+                started_at_s: 0,
+                completed_at_s: 0,
+                cost_usd_micros: 0,
+            })?
+            assert added
+        }
+
+        // Duplicate delivery is ignored cleanly
+        let dup = store.enqueue_job_if_new(core.JobRecord {
+            github_job_id: 5000,
+            run_id: 9000,
+            repo: "acme-org/acme-app",
+            workflow: "CI",
+            job_name: "backend-shard-0",
+            labels_csv: "self-hosted,linux,ci-heavy",
+            status: "queued",
+            pool_id: "",
+            runner_id: "",
+            queued_at_s: now_s,
+            started_at_s: 0,
+            completed_at_s: 0,
+            cost_usd_micros: 0,
+        })?
+        assert !dup
+
+        // Drain all 8 in the same second: 6 local + 2 Azure Spot, all distinct runner IDs
+        let count = drain_queued_jobs(mut store, cfg, now_s * 1_000_000_000, now_s, 10)
+        assert count == 8
+        let summary = store.cost_summary(now_s)?
+        assert summary.active_local_runners == 6
+        assert summary.active_azure_runners == 2
+
+        // Stopping an Azure runner when ARM returns 202 Accepted keeps it Draining (not Terminated!)
+        let active = store.list_active_runners()?
+        let az_id: str = ""
+        for r in active {
+            if r.provider is .Azure {
+                az_id = r.id.clone()
+                break
+            }
+        }
+        assert !az_id.is_empty()
+        drain_and_terminate_runner(mut store, cfg, az_id, false, now_s + 10)
+        let after = store.get_runner(az_id)?
+        assert after.state is .Draining
+    }
+}
+
+test "operator prices retain exact decimal units and legacy inputs" {
+    let form = parse_form("daily_budget_usd=15.00&monthly_budget_usd=150&linux_rate_usd_per_min=0.008&old=777")
+    assert money(form, "daily_budget_usd", "old", 2, 0) == .Some(1500)
+    assert money(form, "monthly_budget_usd", "old", 2, 0) == .Some(15000)
+    assert money(form, "linux_rate_usd_per_min", "old", 6, 0) == .Some(8000)
+    assert money(form, "absent", "old", 2, 0) == .Some(777)
+    for invalid in ["1.123", "", ".", "1.2.3", "-2", "+1", "x", "18446744073709551616"] {
+        assert money(parse_form("usd=$invalid"), "usd", "old", 2, 15).is_none()
+    }
+}
+
+test "month pace uses the UTC date including leap days" {
+    assert month_day_pct(core.epoch_from_utc_date(2024, 2, 29)) == 100
+    assert month_day_pct(core.epoch_from_utc_date(2025, 2, 14)) == 50
+    assert month_day_pct(core.epoch_from_utc_date(2025, 4, 1)) == 3
+}
+
+const TEST_ISSUER: str = "https://idp.example.org/realms/ichor"
+const TEST_CALLBACK: str = "https://ichor.example/auth/callback"
+
+priv fn sso_config(root: str) -> PortalConfig {
+    PortalConfig {
+        db_path: "$root/test.db", cache_dir: "$root/cache", public_url: "https://ichor.example",
+        forge_storage: forge.ForgeStorageConfig {
+            repos_dir: "$root/repos", lfs_dir: "$root/lfs", hooks_dir: "$root/hooks", logs_dir: "$root/logs",
+        },
+        cache_token: "", cache_storage: cache.BlobStorageConfig {},
+        github_cfg: github.AppConfig { app_id: "", installation_id: "", private_key_pem: "", webhook_secret: "", org: "" },
+        cloud_creds: providers.CloudCredentials {},
+        oidc_issuer: TEST_ISSUER, oidc_client_id: "ichor", oidc_client_secret: "test+secret&1",
+        session_secret: "test-signing-key", session_id: "test-fallback",
+    }
+}
+
+layer FakeOidcTransport: netffi.Transport {
+    fn request(method: str, url: str, headers_nl: str, body: str, timeout_ms: u64)
+        -> netffi.HttpReply fails { netffi.Error } {
+        let failure = netffi.HttpReply { status: 400, body: "invalid request", headers: "" }
+        if !headers_nl.contains("User-Agent: Ichor/1.0") || timeout_ms == 0 { return failure }
+        if method == "POST" && url == "$TEST_ISSUER/protocol/openid-connect/token" {
+            let fields = parse_form(body)
+            if form_get(fields, "code", "") == "profile" {
+                return netffi.HttpReply { status: 200, headers: "", body: "{\"access_token\":\"no-profile\"}" }
+            }
+            let verifier = form_get(fields, "code_verifier", "")
+            let digest = netffi.base64url_encode(std.crypto.sha256(std.bytes.of_str(verifier)))
+            if !headers_nl.contains("Content-Type: application/x-www-form-urlencoded") ||
+                form_get(fields, "grant_type", "") != "authorization_code" ||
+                form_get(fields, "client_id", "") != "ichor" || form_get(fields, "client_secret", "") != "test+secret&1" ||
+                form_get(fields, "redirect_uri", "") != TEST_CALLBACK || verifier.len() != 64 ||
+                form_get(fields, "code", "") != "code+&$digest" { return failure }
+            return netffi.HttpReply { status: 200, headers: "", body: "{\"access_token\":\"test-access\",\"expires_in\":300,\"token_type\":\"Bearer\"}" }
+        }
+        if method == "GET" && url == "$TEST_ISSUER/protocol/openid-connect/userinfo" &&
+            headers_nl.contains("Authorization: Bearer test-access") && body.is_empty() {
+            return netffi.HttpReply { status: 200, headers: "",
+                body: "{\"sub\":\"id-1\",\"email_verified\":true,\"preferred_username\":\"alex\",\"email\":\"alex@example.org\",\"name\":\"Alex Rivera\"}" }
+        }
+        failure
+    }
+}
+
+priv fn test_cookie(response: http.Response, name: str) -> str {
+    for line in response.headers.lines() {
+        let rest = line.strip_prefix("Set-Cookie: $name=") ?? continue
+        return rest.split(";")[0].clone()
+    }
+    ""
+}
+
+priv fn test_body(response: http.Response) -> str {
+    let .Text(html) = response.body else { return "" }
+    html.clone()
+}
+
+priv fn test_signed(payload: str, key: str = "test-signing-key") -> str {
+    let encoded = netffi.base64url_encode(std.bytes.of_str(payload))
+    let mac = std.crypto.HmacSha256.new(std.bytes.of_str(key))
+    mac.update(std.bytes.of_str(encoded))
+    "$encoded.${netffi.hex_encode(mac.finish())}"
+}
+
+priv fn test_payload(cookie: str) -> str {
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(cookie.split(".")[0]), .UrlNoPad) ?? return ""
+    std.text.from_utf8(bytes) ?? ""
+}
+
+test "SSO redirects protected GETs and completes Keycloak S256 with two cookies and an admin session" {
+    provide { std.sys.Host, netffi.RawNet, FakeOidcTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = sso_config(dir.path())
+        assert cfg.oidc_display_name == "SSO" && cfg.admins.is_empty()
+        cfg.oidc_display_name = "AcmeID"
+        cfg.admins = "alex"
+        let store = core.Store.open_and_migrate(cfg.db_path)?
+        defer store.close()
+        let fs = forge.ForgeStore.open_and_migrate(cfg.db_path)?
+        defer fs.close()
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        store.seed_defaults(now)?
+        provide { PortalApp(cfg.clone()) } {
+            let root = http.call(.Get, "/")
+            assert root.status == 302 && root.header("Location") == .Some("/auth/login?next=%2F")
+            let login_page = http.call(.Get, "/login")
+            assert login_page.status == 200
+            assert test_body(login_page).contains("<a href=\"/auth/login\" class=\"btn main\">Sign in with AcmeID</a>")
+            assert !test_body(login_page).contains("name=\"token\"")
+            assert http.call(.Get, "/?err=denied").status == 401
+            assert http.call(.Post, "/policy").status == 401
+            let start = http.call(.Get, "/auth/login?next=%2Frepos%3Ftab%3Dcode")
+            let url = start.header("Location") ?? ""
+            assert start.status == 302 && url.starts_with("$TEST_ISSUER/protocol/openid-connect/auth?")
+            assert url.contains("scope=openid+profile+email") && !url.contains("secret")
+            let fields = parse_form(url.split_once("?")?.after)
+            assert form_get(fields, "client_id", "") == "ichor" && form_get(fields, "redirect_uri", "") == TEST_CALLBACK
+            assert form_get(fields, "response_type", "") == "code" && form_get(fields, "code_challenge_method", "") == "S256"
+            let state = form_get(fields, "state", "")
+            let challenge = form_get(fields, "code_challenge", "")
+            assert state.len() == 32 && challenge.len() == 43 && !challenge.contains("=")
+            let pending = test_cookie(start, "ichor_oidc")
+            let raw = test_payload(pending)
+            let parts = raw.split("|")
+            assert pending == test_signed(raw) && parts.len() == 4
+            assert parts[0] == state && parts[1].len() == 64 && parts[3] == "/repos?tab=code"
+            assert std.num.parse_i64(parts[2])? >= now + 600
+            assert challenge == std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(parts[1])), .UrlNoPad)
+            assert start.headers.contains("Max-Age=600") && start.headers.contains("HttpOnly; SameSite=Lax; Path=/; Secure")
+            let callback = "/auth/callback?code=code%2B%26$challenge&state=$state"
+            let bad = http.call(.Get, callback, "Cookie: ichor_oidc=${pending}x")
+            assert bad.status == 401 && !bad.headers.contains("ichor_session=")
+            let expired = test_signed("$state|${parts[1]}|$now|/")
+            let timeout = http.call(.Get, callback, "Cookie: ichor_oidc=$expired")
+            assert timeout.status == 401 && test_body(timeout).contains("Your sign-in session expired. Please try again.")
+            assert http.call(.Get, "${callback}x", "Cookie: ichor_oidc=$pending").status == 401
+            let failed = http.call(.Get, "/auth/callback?code=wrong&state=$state", "Cookie: ichor_oidc=$pending")
+            assert failed.status == 401 && test_body(failed).contains("AcmeID token exchange failed.")
+            let profile = http.call(.Get, "/auth/callback?code=profile&state=$state", "Cookie: ichor_oidc=$pending")
+            assert profile.status == 401 && test_body(profile).contains("Could not load your AcmeID profile.")
+            let done = http.call(.Get, callback, "Cookie: other=value; ichor_oidc=$pending")
+            assert done.status == 303 && done.header("Location") == .Some("/repos?tab=code")
+            assert done.headers.contains("ichor_oidc=; Max-Age=0") && done.headers.contains("Max-Age=604800")
+            assert done.headers.contains("HttpOnly; SameSite=Lax; Path=/; Secure") && !done.headers.contains("test-access")
+            let session = test_cookie(done, "ichor_session")
+            let identity = test_payload(session)
+            assert session == test_signed(identity) && identity.starts_with("alex|alex@example.org|1|")
+            assert std.num.parse_i64(identity.split("|")[3])? >= now + 604800
+            let auth = "Cookie: ichor_session=$session"
+            assert http.call(.Post, "/policy", auth, "idle_reap_secs=123").status == 303
+            assert store.load_policy()?.idle_reap_secs == 123
+            let overview = test_body(http.call(.Get, "/", auth))
+            assert overview.contains("alex") && overview.contains(">Admin<") && overview.contains("Sign out")
+            let minted = http.call(.Post, "/tokens/mint", auth, "name=ci&repos=*")
+            assert minted.status == 200 && test_body(minted).contains("name=\"next\" value=\"/tokens\"")
+            assert fs.list_tokens()?.len() == 1
+            assert test_body(http.call(.Get, "/", auth)).contains("1 of 4 done")
+            assert http.call(.Get, "/", "${auth}x").status == 302
+            let stale = test_signed("alex||1|$now")
+            assert http.call(.Get, "/", "Cookie: ichor_session=$stale").status == 302
+            for method in [http.Method.Get, http.Method.Post] {
+                let logout = http.call(method, "/auth/logout", auth)
+                assert logout.status == 303 && logout.headers.contains("ichor_session=; Max-Age=0")
+                assert logout.header("Location") == .Some("$TEST_ISSUER/protocol/openid-connect/logout?client_id=ichor&post_logout_redirect_uri=https%3A%2F%2Fichor.example%2Flogin")
+            }
+        }
+        cfg.admins = "someone-else"
+        provide { PortalApp(cfg.clone()) } {
+            let old = test_signed("alex|alex@example.org|1|${now + 600}")
+            assert http.call(.Post, "/policy", "Cookie: ichor_session=$old").status == 403
+        }
+    }
+}
+
+test "SSO members can read, create and review under their own names, with anonymous public repos" {
+    provide { std.sys.Host, netffi.RawNet, FakeOidcTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = sso_config(dir.path())
+        let store = core.Store.open_and_migrate(cfg.db_path)?
+        defer store.close()
+        let fs = forge.ForgeStore.open_and_migrate(cfg.db_path)?
+        defer fs.close()
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        store.seed_defaults(now)?
+        let member = test_signed("jdoe|jdoe@example.org|0|${now + 600}")
+        let auth = "Cookie: ichor_session=$member"
+        provide { PortalApp(cfg.clone()) } {
+            for target in ["/", "/policy", "/tokens", "/repos", "/pools", "/crs"] {
+                assert http.call(.Get, target, auth).status == 200
+            }
+            for target in ["/policy", "/mode", "/pools/toggle", "/pools/sync-prices", "/runners/stop", "/runners/reap",
+                "/caches/prune", "/images/build", "/github/plan", "/github/rules", "/github/rules/toggle",
+                "/github/rules/delete", "/github/quick-allocate", "/repos/acme/demo/delete", "/repos/import", "/repos/acme/demo/visibility",
+                "/repos/acme/demo/settings", "/repos/acme/demo/mirror-sync", "/crs/approve-enqueue", "/repos/acme/demo/crs/1/close",
+                "/tokens/mint", "/tokens/revoke"] {
+                let denied = http.call(.Post, target, auth)
+                assert denied.status == 403 && denied.content_type.contains("text/html")
+                assert test_body(denied).contains("Admins only") && test_body(denied).contains("jdoe")
+            }
+            assert http.call(.Get, "/healthz").status == 200
+            assert http.call(.Post, "/api/route", "", "invalid").status == 400
+            assert http.call(.Post, "/repos/create", auth, "owner=acme&name=demo&visibility=public").status == 303
+            let .Some(repo) = fs.get_repo("acme", "demo")? else {
+                assert false
+                return
+            }
+            let events = fs.list_audit_events(repo.id)?
+            assert events.len() == 1 && events[0].actor_label == "jdoe"
+            let page = http.call(.Get, "/repos/acme/demo?tab=settings")
+            assert page.status == 200 && test_body(page).contains("<div class=\"guest\">") && !test_body(page).contains("<form")
+            assert !test_body(http.call(.Get, "/repos/acme/demo", auth)).contains("<div class=\"guest\">")
+            let id = fs.create_cr(forge.ChangeRequest { repo_id: repo.id.clone(), number: 1, change_id: "change" })?
+            let _ = fs.create_revision(forge.CrRevision { cr_id: id, rev_num: 1 })?
+            let cr = "/repos/acme/demo/crs/1"
+            assert http.call(.Post, "$cr/review", auth, "verdict=approve").status == 303
+            assert http.call(.Post, "$cr/comments", auth, "body=hello&actor_label=admin").status == 303
+            assert fs.list_verdicts(id)?[0].actor_label == "jdoe"
+            let comments = fs.list_comments(id)?
+            assert comments.len() == 1 && comments[0].actor_label == "jdoe"
+            assert http.call(.Post, "$cr/comments/resolve", auth, "comment_id=${comments[0].id}").status == 303
+            assert fs.list_comments(id)?[0].resolved
+            repo.visibility = "private"
+            fs.update_repo(repo)?
+            assert http.call(.Get, "/repos/acme/demo").status == 302
+        }
+    }
+}
+
+test "SSO rejects unsafe return targets and keeps admin token and local modes working" {
+    assert is_admin_identity(" other, team, Alex@Example.ORG ", "user", "alex@example.org")
+    assert is_admin_identity(" Alex ,other", "alex", "")
+    assert !is_admin_identity("alex, ,", "ale", "")
+    provide { std.sys.Host, netffi.RawNet, FakeOidcTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = sso_config(dir.path())
+        cfg.session_secret = ""
+        cfg.admin_token = "operator"
+        cfg.oidc_display_name = "Acme & Co"
+        let store = core.Store.open_and_migrate(cfg.db_path)?
+        defer store.close()
+        let fs = forge.ForgeStore.open_and_migrate(cfg.db_path)?
+        defer fs.close()
+        store.seed_defaults(10)?
+        provide { PortalApp(cfg.clone()) } {
+            let html = test_body(http.call(.Get, "/login"))
+            assert html.contains("<details>") && html.contains("Sign in with Acme &amp; Co")
+            for target in ["%2F%2Fexample.org", "%2F%5Cexample.org", "%2F%0A%2Fexample.org", "https%3A%2F%2Fexample.org"] {
+                let start = http.call(.Get, "/auth/login?next=$target")
+                let pending = test_cookie(start, "ichor_oidc")
+                let raw = test_payload(pending)
+                assert raw.ends_with("|/") && test_signed(raw, cfg.session_id) == pending
+            }
+            let bad = http.call(.Post, "/login", "Cookie: ichor_theme=dark", "token=wrong&next=%2Fpools")
+            assert bad.status == 401 && test_body(bad).contains("<details open>")
+            assert test_body(bad).contains("Invalid admin token.") && test_body(bad).contains("data-theme=\"dark\"")
+            assert test_body(bad).contains("name=\"next\" value=\"/pools\"")
+            assert http.call(.Get, "/login?next=%2Fpolicy", "Cookie: ichor_session=test-fallback").header("Location") == .Some("/policy")
+            assert http.call(.Post, "/login", "", "token=operator&next=%2Fpools").header("Location") == .Some("/pools")
+            let fallback = http.call(.Post, "/login", "", "token=operator")
+            assert fallback.status == 303 && fallback.headers.contains("ichor_session=test-fallback; HttpOnly; SameSite=Lax; Path=/; Secure")
+            assert http.call(.Post, "/mode", "Cookie: ichor_session=test-fallback").status == 303
+            assert http.call(.Post, "/mode", "Authorization: Bearer operator").status == 303
+        }
+        cfg.oidc_client_id = ""
+        provide { PortalApp(cfg.clone()) } {
+            let denied = http.call(.Get, "/")
+            assert denied.status == 401 && test_body(denied).contains("Admin token") && !test_body(denied).contains("/auth/login")
+            assert http.call(.Get, "/auth/logout").header("Location") == .Some("/login")
+        }
+        cfg.admin_token = ""
+        provide { PortalApp(cfg.clone()) } {
+            let local = test_body(http.call(.Get, "/"))
+            assert local.contains("Local operator") && !local.contains("Sign out")
+            assert http.call(.Get, "/login").status == 303
+            assert http.call(.Post, "/mode").status == 303
+        }
+    }
+}
+
+test "viewer theme, safe same page mode, signed single use flash and styled missing pages" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = sso_config(dir.path())
+        let store = core.Store.open_and_migrate(cfg.db_path)?
+        defer store.close()
+        let fs = forge.ForgeStore.open_and_migrate(cfg.db_path)?
+        defer fs.close()
+        store.seed_defaults(10)?
+        cfg.github_cfg.org = "acme-org"
+        cfg.github_cfg.app_id = "app"
+        cfg.github_cfg.private_key_pem = "key"
+        cfg.cloud_creds.azure_subscription_id = "sub"
+        cfg.cloud_creds.azure_client_secret = "secret"
+        cfg.cloud_creds.aws_access_key_id = "id"
+        cfg.cloud_creds.aws_secret_access_key = "secret"
+        let auth = "Cookie: ichor_session=test-fallback"
+        provide { PortalApp(cfg.clone()) } {
+            let phishing = test_body(http.call(.Get, "/?flash_kind=err&flash=phish", auth))
+            assert phishing.contains("All three are connected.")
+            assert !phishing.contains("phish") && !phishing.contains("flash_kind=")
+            assert test_body(http.call(.Get, "/policy?ok=policy_saved", auth)).contains("Routing and budget policy saved.")
+            let clean = test_body(http.call(.Get, "/crs?state=queued&flash=phish&ok=bogus&flash_kind=err", auth))
+            assert clean.contains("name=\"next\" value=\"/crs?state=queued\"") && !clean.contains("phish")
+            for (value, label) in [("performance", "Fast"), ("balanced", "Balanced"), ("economy", "Economy")] {
+                let change = http.call(.Post, "/mode", auth, "mode=$value&next=%2Fcrs%3Fstate%3Dqueued")
+                assert change.status == 303 && change.header("Location") == .Some("/crs?state=queued")
+                let cookie = test_cookie(change, "ichor_flash")
+                let message = "Routing mode is now $label."
+                assert test_payload(cookie) == "ok|$message"
+                let mac = std.crypto.HmacSha256.new(std.bytes.of_str(cfg.session_secret))
+                mac.update(std.bytes.of_str("ok|$message"))
+                assert cookie.ends_with(".${netffi.hex_encode(mac.finish())}")
+                assert change.headers.contains("Max-Age=60; HttpOnly; SameSite=Lax; Path=/; Secure")
+                let page = http.call(.Get, "/crs?state=queued", "$auth; ichor_flash=$cookie")
+                assert test_body(page).contains(message) && page.headers.contains("ichor_flash=; Max-Age=0")
+                assert !test_body(http.call(.Get, "/", "$auth; ichor_flash=${cookie}x")).contains(message)
+                assert !test_body(http.call(.Get, "/", auth)).contains(message)
+            }
+            let fallback = http.call(.Post, "/mode", auth, "next=%2F%2Fevil")
+            assert fallback.header("Location") == .Some("/")
+            let member = "Cookie: ichor_session=${test_signed("member||0|4102444800")}"
+            let theme = http.call(.Post, "/theme", member, "theme=dark&next=%2Fpolicy")
+            assert theme.status == 303 && theme.header("Location") == .Some("/policy")
+            assert theme.headers.contains("ichor_theme=dark; Max-Age=31536000; SameSite=Lax; Path=/; Secure")
+            let themed = "$member; ichor_theme=${test_cookie(theme, "ichor_theme")}"
+            let page = http.call(.Get, "/policy", themed)
+            assert page.status == 200 && test_body(page).contains("data-theme=\"dark\"")
+            assert http.call(.Post, "/theme", member, "theme=blue").status == 400
+            assert http.call(.Post, "/theme", member, "theme=auto&next=%2F%2Fevil").header("Location") == .Some("/")
+            for target in ["/missing", "/repos/missing/repo", "/repos/missing/repo/crs/1"] {
+                let missing = http.call(.Get, target, themed)
+                assert missing.status == 404 && test_body(missing).contains("Page not found")
+                assert test_body(missing).contains("data-theme=\"dark\"") && test_body(missing).contains(">Member<")
+            }
+        }
+    }
+}
+
+test "member dry runs and API use online pools, queue drain spills offline Linux jobs to Spot" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = sso_config(dir.path())
+        cfg.cloud_creds = providers.CloudCredentials {
+            azure_tenant_id: "t1", azure_client_id: "c1", azure_client_secret: "s1", azure_subscription_id: "sub1",
+            azure_subnet_id: "subnet", azure_ssh_public_key: "ssh-ed25519 test",
+        }
+        let store = core.Store.open_and_migrate(cfg.db_path)?
+        defer store.close()
+        let fs = forge.ForgeStore.open_and_migrate(cfg.db_path)?
+        defer fs.close()
+        store.seed_defaults(10)?
+        let auth = "Cookie: ichor_session=${test_signed("member||0|4102444800")}"
+        provide { PortalApp(cfg.clone()) } {
+            let sim = http.call(.Post, "/runners/simulate", auth, "repo=dev&job_name=build")
+            assert sim.status == 200 && test_body(sim).contains("would use azure-eus2-4vcpu-spot")
+            assert !test_body(sim).contains("would use local-linux-std")
+            let url = "/github?test_repo=org%2Fdemo&test_workflow=Demo&test_job=compile&test_os=linux&test_min=12"
+            let page = http.call(.Get, url, auth)
+            assert page.status == 200 && test_body(page).contains("id=\"route-result\"")
+            assert test_body(page).contains("next slot: azure-eus2-4vcpu-spot") && !test_body(page).contains("next slot: local-linux-std")
+            assert test_body(page).contains("value=\"compile\"") && test_body(page).contains("value=\"Demo\"")
+            let fallback = http.call(.Post, "/github/test-route", auth, "repo=org%2Fdemo&workflow=Demo&job_name=compile")
+            assert fallback.status == 200 && test_body(fallback).contains("next slot: azure-eus2-4vcpu-spot")
+            let api = http.call(.Post, "/api/route", "", "{\"repo\":\"org/demo\"}")
+            assert api.status == 200 && test_body(api).contains("next slot: azure-eus2-4vcpu-spot")
+            assert store.list_active_runners()?.is_empty()
+            let job = test_job(9000, "", "queued")
+            assert store.enqueue_job_if_new(job)?
+            assert drain_queued_jobs(mut store, cfg, 10000000000, 10, 1) == 1
+            assert store.list_active_runners()?[0].provider is .Azure
+            for pool in store.list_pools()? {
+                if !(pool.provider is .Local) { store.set_pool_enabled(pool.id, false)? }
+            }
+            assert test_body(http.call(.Get, url, auth)).contains("No eligible Ichor pool")
+            let unavailable = http.call(.Post, "/api/route", "", "{\"repo\":\"org/demo\"}")
+            assert test_body(unavailable).contains("no eligible online pool")
+            assert test_body(http.call(.Post, "/runners/simulate", auth)).contains("no eligible online pool")
+        }
+    }
+}
+
+test "invalid dollars preserve policy and plan, empty Azure results report failure" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = sso_config(dir.path())
+        let store = core.Store.open_and_migrate(cfg.db_path)?
+        defer store.close()
+        store.seed_defaults(10)?
+        let auth = "Cookie: ichor_session=test-fallback"
+        let old = store.load_policy()?
+        let plan = store.load_github_plan()?
+        provide { PortalApp(cfg.clone()) } {
+            for (route, field) in [("/policy", "daily_budget_usd=15.999"), ("/policy", "monthly_budget_usd=-1"),
+                ("/github/plan", "included_credit_usd=15.999"), ("/github/plan", "linux_rate_usd_per_min=0.0000001"),
+                ("/github/plan", "windows_rate_usd_per_min=abc"), ("/github/plan", "macos_rate_usd_per_min=18446744073709551616")] {
+                let bad = http.call(.Post, route, auth, "$field&idle_reap_secs=121&reserve_pct=17")
+                assert bad.status == 303 && test_payload(test_cookie(bad, "ichor_flash")) == "err|Invalid dollar amount: use up to 2 decimals."
+            }
+            assert store.load_policy()?.idle_reap_secs == old.idle_reap_secs && store.load_github_plan()?.reserve_pct == plan.reserve_pct
+            let sync = http.call(.Post, "/pools/sync-prices", auth)
+            assert test_payload(test_cookie(sync, "ichor_flash")) == "err|No Azure Spot prices found for region '${old.azure_region}'."
+        }
+    }
+}
+
+
+priv fn binary_put(target: str, data: [u8]) -> http.TestRes needs { http.App } {
+    http.call_req(http.TestReq.put(target).body_bytes(data))
+}
+
+test "cache v2 stages raw blocks and publishes only complete binary block lists in XML order" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = sso_config(dir.path())
+        let store = core.Store.open_and_migrate(cfg.db_path)?
+        defer store.close()
+        provide { PortalApp(cfg.clone()) } {
+            let url = "/api/cache/blob/v2/test.tzst"
+            let absent = "<BlockList><Latest>absent</Latest></BlockList>"
+            assert http.call(.Put, "$url?comp=blocklist", "", absent).status == 400
+            let first: Vec<u8> = [0, 255, 66, 128]
+            let second: Vec<u8> = [7, 10, 13, 0]
+            assert binary_put("$url?comp=block&blockid=b%2B%2F%3D", second).status == 201
+            assert binary_put("$url?blockid=one&comp=block", first).status == 201
+            assert http.call(.Get, url).status == 404
+            assert http.call(.Put, "$url?comp=blocklist", "", "<BlockList><Latest>one</Latest><Latest>absent</Latest></BlockList>").status == 400
+            assert http.call(.Get, url).status == 404
+            let list = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<BlockList><Latest>one</Latest>\n<Uncommitted>b+/=</Uncommitted></BlockList>"
+            assert http.call(.Put, "$url?comp=blocklist", "", list).status == 201
+            let got = http.call_req(http.TestReq.get(url))
+            assert got.status == 200 && got.content_type() == .Some("application/octet-stream")
+            let expected: Vec<u8> = [0, 255, 66, 128, 7, 10, 13, 0]
+            assert got.body == expected
+            assert http.call(.Put, "$url?comp=blocklist", "", list).status == 400
+            assert std.sys.Fs.read("${cfg.cache_dir}/test.tzst")? == expected
+            assert binary_put("$url?comp=block&blockid=two", second).status == 201
+            assert http.call(.Put, "$url?comp=blocklist", "", "<BlockList><Committed>two</Committed></BlockList>").status == 201
+            assert std.sys.Fs.read("${cfg.cache_dir}/test.tzst")? == second
+            assert binary_put(url, first).status == 200
+            assert std.sys.Fs.read("${cfg.cache_dir}/test.tzst")? == first
+            assert binary_put("$url?comp=block", first).status == 400
+            assert binary_put("$url?comp=unknown", first).status == 400
+            assert binary_put("/api/cache/blob/v2/bad..file", first).status == 400
+        }
+    }
+}
+
+test "only admins delete repositories and their bare storage through the UI and API" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = sso_config(dir.path())
+        cfg.admin_token = "operator"
+        let store = core.Store.open_and_migrate(cfg.db_path)?
+        defer store.close()
+        store.seed_defaults(10)?
+        let fs = forge.ForgeStore.open_and_migrate(cfg.db_path)?
+        defer fs.close()
+        let member = "Cookie: ichor_session=${test_signed("member||0|4102444800")}"
+        let ui = forge.create_bare_repo(mut fs, cfg.forge_storage, "dev", "ui", "", "private", "main")?
+        let api = forge.create_bare_repo(mut fs, cfg.forge_storage, "dev", "api", "", "private", "main")?
+        let other = forge.ForgeStorageConfig { repos_dir: "${dir.path()}/other/repos", ..cfg.forge_storage.clone() }
+        let keep = forge.create_bare_repo(mut fs, other, "dev", "keep", "", "private", "main")?
+        provide { PortalApp(cfg.clone()) } {
+            assert http.call(.Post, "/repos/dev/ui/delete", member).status == 403
+            assert http.call(.Delete, "/api/v1/repos/dev/api", member).status == 403
+            assert std.sys.Fs.exists(ui.disk_path)? && std.sys.Fs.exists(api.disk_path)?
+            assert http.call(.Post, "/repos/dev/keep/delete", "Cookie: ichor_session=test-fallback").status == 400
+            assert std.sys.Fs.exists(keep.disk_path)? && fs.get_repo("dev", "keep")?.is_some()
+            let deleted = http.call(.Post, "/repos/dev/ui/delete", "Cookie: ichor_session=test-fallback")
+            assert deleted.status == 303 && deleted.header("Location") == .Some("/repos")
+            assert test_payload(test_cookie(deleted, "ichor_flash")).starts_with("ok|")
+            assert fs.get_repo("dev", "ui")?.is_none() && !std.sys.Fs.exists(ui.disk_path)?
+            assert http.call(.Delete, "/api/v1/repos/dev/api", "Authorization: Bearer operator").status == 204
+            assert fs.get_repo("dev", "api")?.is_none() && !std.sys.Fs.exists(api.disk_path)?
+        }
+    }
+}
+
+priv fn fixture_git(repo: forge.Repo, args: [str], input: str = "") -> str needs { netffi.RawNet } fails { forge.Error } {
+    let argv: Vec<str> = ["git"]
+    for arg in args { argv.push(arg.clone()) }
+    let process = netffi.exec_pipe(argv, ["GIT_CONFIG_NOSYSTEM=1", "HOME=/nonexistent"], repo.disk_path, std.bytes.of_str(input)) catch {
+        _ => fail forge.Error.Git { detail: "git failed" }
+    }
+    if process.exit_code != 0 { fail forge.Error.Git { detail: std.text.from_utf8(process.stderr) ?? "git failed" } }
+    (std.text.from_utf8(process.stdout) ?? "").trim()
+}
+
+priv fn fixture_commit(repo: forge.Repo, branch: str, parent: str, tree: str, message: str) -> str
+    needs { netffi.RawNet } fails { forge.Error } {
+    let who = "Tester <test@example.org> 1700000000 +0000"
+    let ancestry = if parent.is_empty() { "" } else { "parent $parent\n" }
+    let raw = "tree $tree\n${ancestry}author $who\ncommitter $who\n\n$message\n"
+    let sha = fixture_git(repo, ["hash-object", "-t", "commit", "-w", "--stdin"], raw)?
+    let _ = fixture_git(repo, ["update-ref", "refs/heads/$branch", sha.clone()])?
+    sha
+}
+
+test "post receive updates an open change without push options and release queue runs on its target" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = sso_config(dir.path())
+        let jobs = core.Store.open_and_migrate(cfg.db_path)?
+        defer jobs.close()
+        jobs.seed_defaults(10)?
+        let fs = forge.ForgeStore.open_and_migrate(cfg.db_path)?
+        defer fs.close()
+        let repo = forge.create_bare_repo(mut fs, cfg.forge_storage, "dev", "topic", "", "private", "main")?
+        let empty = fixture_git(repo, ["mktree"])?
+        let base = fixture_commit(repo, "release", "", empty, "base")?
+        let first = fixture_commit(repo, "work", base, empty, "first\n\nChange-Id: stable")?
+        let (cr, _) = forge_cr.upsert_cr(mut fs, repo, forge_cr.CrUpsertInput {
+            repo_id: repo.id.clone(), head_branch: "work", base_branch: "release", title: "Keep my title", body: "Keep my body",
+        })?
+        let yaml = "name: Release\nwhen:\n  events: [merge_group]\n  branches: [release]\njobs:\n  build:\n    runs-on: [self-hosted, linux]\n    steps:\n      - blood test\n"
+        let blob = fixture_git(repo, ["hash-object", "-w", "--stdin"], yaml)?
+        let workflows = fixture_git(repo, ["mktree"], "100644 blob $blob\tci.yml\n")?
+        let inner = fixture_git(repo, ["mktree"], "040000 tree $workflows\tworkflows\n")?
+        let tree = fixture_git(repo, ["mktree"], "040000 tree $inner\t.ichor\n")?
+        let second = fixture_commit(repo, "work", first, tree, "second")?
+        let third = fixture_commit(repo, "renamed", second, tree, "third\n\nChange-Id: stable")?
+        provide { HookApp(cfg.db_path.clone(), "fixture") } {
+            for (branch, sha, rev) in [("work", second.clone(), 2i64), ("renamed", third.clone(), 3i64)] {
+                let body = "{\"repo_id\":\"${repo.id}\",\"actor_label\":\"dev\",\"token_id\":0,\"updates\":[{\"old_sha\":\"$first\",\"new_sha\":\"$sha\",\"ref_name\":\"refs/heads/$branch\"}]}"
+                assert http.call(.Post, "/internal/hooks/post-receive", "X-Ichor-Hook-Secret: fixture", body).status == 204
+                let updated = fs.list_crs(repo.id)?
+                assert updated.len() == 1 && updated[0].current_rev == rev && updated[0].head_branch == branch
+                assert updated[0].title == cr.title && updated[0].body == cr.body && updated[0].base_branch == "release"
+                assert fs.list_revisions(cr.id)?[rev.to_u64() - 1].commit_sha == sha
+            }
+        }
+        let _ = forge_cr.enqueue_cr(mut fs, repo, cr.id, "tester")?
+        queue_tick(mut fs, mut jobs, repo)?
+        let row = fs.list_queue(repo.id)?[0]
+        assert row.state == "testing" && fs.list_check_runs(repo.id, row.test_sha)?.len() == 1
+        let auth = "Cookie: ichor_session=test-fallback"
+        provide { PortalApp(cfg.clone()) } {
+            let queued = test_body(http.call(.Get, "/crs?state=queued", auth))
+            assert queued.contains("Keep my title") && queued.contains(">Testing<")
+            let merged = fs.list_crs(repo.id)?[0]
+            merged.state = "merged"
+            fs.update_cr(merged)?
+            for action in ["review", "comments"] {
+                let response = http.call(.Post, "/repos/dev/topic/crs/1/$action", auth, "body=late")
+                assert response.header("Location") == .Some("/repos/dev/topic/crs/1")
+                assert test_payload(test_cookie(response, "ichor_flash")) == "err|Cannot review or comment on a merged change request."
+            }
+            assert fs.list_comments(cr.id)?.is_empty() && fs.list_verdicts(cr.id)?.is_empty()
+        }
+    }
+}
+
+
+layer PortalGitSource(source: str): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        assert cmd.program == "git"
+        let local = cmd.clone()
+        if cmd.args.contains("fetch") {
+            assert cmd.args.contains("https://github.com/dev/files.git")
+            for arg in mut local.args {
+                if arg == "https://github.com/dev/files.git" { arg = source.clone() }
+            }
+        }
+        std.sys.Process.run_status(local)?
+    }
+    ..
+}
+
+layer PortalLfs(oid: str): netffi.Transport {
+    fn request(method: str, url: str, headers_nl: str, body: str, timeout_ms: u64) -> netffi.HttpReply fails { netffi.Error } {
+        let _ = (headers_nl.len(), timeout_ms)
+        if method == "POST" {
+            assert url == "https://github.com/dev/files.git/info/lfs/objects/batch" && body.contains(oid)
+            let data = "{\"objects\":[{\"oid\":\"$oid\",\"size\":7,\"actions\":{\"download\":{\"href\":\"https://example.test/object\"}}}]}"
+            return netffi.HttpReply { status: 200, body: data, headers: "" }
+        }
+        assert method == "GET" && url == "https://example.test/object"
+        netffi.HttpReply { status: 200, body: "payload", headers: "" }
+    }
+}
+
+test "portal import and mirror sync hydrate Git LFS objects into configured storage" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = sso_config(dir.path())
+        let store = core.Store.open_and_migrate(cfg.db_path)?
+        defer store.close()
+        store.seed_defaults(10)?
+        let fs = forge.ForgeStore.open_and_migrate(cfg.db_path)?
+        defer fs.close()
+        let repo = forge.create_bare_repo(mut fs, cfg.forge_storage, "dev", "source", "", "private", "main")?
+        let oid = netffi.sha256_hex(std.bytes.of_str("payload"))?
+        let pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:$oid\nsize 7\n"
+        let blob = fixture_git(repo, ["hash-object", "-w", "--stdin"], pointer)?
+        let tree = fixture_git(repo, ["mktree"], "100644 blob $blob\tasset.bin\n")?
+        let _ = fixture_commit(repo, "main", "", tree, "asset")?
+        let mirror = forge.create_bare_repo(mut fs, cfg.forge_storage, "dev", "mirror", "", "private", "main")?
+        mirror.mirror_url = "https://github.com/dev/files.git"
+        mirror.mirror_mode = "pull"
+        fs.update_repo(mirror)?
+        provide { PortalGitSource(repo.disk_path.clone()), PortalLfs(oid.clone()), PortalApp(cfg.clone()) } {
+            for (route, name) in [("/repos/import", "imported"), ("/repos/dev/mirror/mirror-sync", "mirror")] {
+                let response = http.call(.Post, route, "Cookie: ichor_session=test-fallback", "owner=dev&name=$name&source_url=https://github.com/dev/files.git")
+                assert response.status == 303 && test_payload(test_cookie(response, "ichor_flash")).contains("1 LFS object")
+                let dest = fs.get_repo("dev", name)? ?? forge.Repo {}
+                let file = forge.lfs_get_object_path(mut fs, cfg.forge_storage, dest.id, oid)? ?? ""
+                assert !file.is_empty() && std.sys.Fs.read_text(file)? == "payload"
+            }
+        }
+    }
+}
+
+test "CI portal keeps members read only and applies reviewed policy changes" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = sso_config(dir.path())
+        cfg.admin_token = "test-operator"
+        let store = core.Store.open_and_migrate(cfg.db_path)?
+        defer store.close()
+        let fs = forge.ForgeStore.open_and_migrate(cfg.db_path)?
+        defer fs.close()
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        store.seed_defaults(now)?
+        let repo = forge.create_bare_repo(mut fs, cfg.forge_storage, "dev", "demo", "", "private", "main")?
+        let admin = "Authorization: Bearer test-operator"
+        let member = "Cookie: ichor_session=${test_signed("viewer||0|${now + 600}")}"
+        provide { PortalApp(cfg.clone()) } {
+            for target in ["/ci", "/ci/reviewer", "/ci/flakes", "/ci/graph"] {
+                assert http.call(.Get, target).status == 302
+                assert http.call(.Get, target, admin).status == 200
+                let page = http.call(.Get, target, member)
+                assert page.status == 200 && !test_body(page).contains("action=\"/ci/")
+            }
+            for target in ["/ci/checks", "/ci/proposals", "/ci/proposals/1/approve", "/ci/proposals/1/reject",
+                "/ci/reviewer/settings", "/ci/reviews/1/decide", "/ci/flakes/1/state", "/ci/graph/bump-epoch",
+                "/ci/graph/toggle-reuse", "/repos/dev/demo/crs/1/needs-spec-fix"] {
+                let denied = http.call(.Post, target, member)
+                assert denied.status == 403 && test_body(denied).contains("Admins only")
+            }
+            let settings = "provider=openai_compat&endpoint_url=https://review.example/v1&model=demo&per_review_cap_usd=0.123456"
+            let save = "/ci/reviewer/settings"
+            assert http.call(.Post, save, admin, "$settings&daily_cap_usd=3.50").status == 303
+            for invalid in ["", "0", "-1", "3.", ".3", "1.2.3", "1e4", "0.1234567", "99999999999999999"] {
+                let bad = http.call(.Post, save, admin, "$settings&enabled=1&daily_cap_usd=$invalid")
+                assert test_payload(test_cookie(bad, "ichor_flash")).starts_with("err|")
+            }
+            let page = test_body(http.call(.Get, "/ci/reviewer", admin))
+            assert page.contains("review.example") && page.contains("0.123456")
+            assert !test_body(http.call(.Get, "/ci/reviewer", member)).contains("review.example")
+            let check = "repo_slug=dev/demo&name=unit&command=blood+test&adapter=blood&owner=dev"
+            for bad in ["tier=fast&budget_ms=0", "tier=bad&budget_ms=1", "tier=fast&budget_ms=bad"] {
+                assert test_payload(test_cookie(http.call(.Post, "/ci/checks", admin, "$check&$bad"), "ichor_flash")).starts_with("err|")
+            }
+            assert http.call(.Post, "/ci/checks", admin, "$check&tier=fast&budget_ms=100").status == 303
+            let ci = ci_control.CiStore.open_and_migrate("${dir.path()}/ci_control.db")?
+            defer ci.close()
+            let checks = ci.list_checks(repo.id)?
+            assert checks.len() == 1 && checks[0].lang_tier == 1 && !checks[0].critical_invariant
+            assert http.call(.Post, "/ci/proposals", admin, "check_id=1&direction=prune&rationale=duplicate").status == 303
+            assert ci.list_check_changes(repo.id)?[0].state == "pending"
+            assert http.call(.Post, "/ci/proposals/1/approve", admin).status == 303
+            assert !ci.list_checks(repo.id)?[0].enabled && ci.list_check_changes(repo.id)?[0].approved_by == "admin"
+            assert http.call(.Get, "/api/ci/checks").status == 401
+            assert http.call(.Post, "/api/ci/observations", member, "{}").status == 403
+        }
+    }
+}
+
+const TEST_REVIEWER_FORM: str = "enabled=1&provider=openai_compat&endpoint_url=https://review.example/v1&model=demo&daily_cap_usd=5&per_review_cap_usd=0.50"
+
+priv fn test_reviewer_save(form: str) -> str needs { http.App } {
+    let response = http.call(.Post, "/ci/reviewer/settings", "Authorization: Bearer operator", form)
+    assert response.status == 303
+    let flash = test_payload(test_cookie(response, "ichor_flash"))
+    for key in ["app-secret", "env-secret", "new-secret"] {
+        assert !test_body(response).contains(key) && !flash.contains(key)
+    }
+    flash
+}
+
+test "CI reviewer stores an admin key separately, preserves blanks and clears back to defaults" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = sso_config(dir.path())
+        cfg.admin_token = "operator"
+        cfg.reviewer.api_key = " env-secret "
+        let store = core.Store.open_and_migrate(cfg.db_path)?
+        defer store.close()
+        let fs = forge.ForgeStore.open_and_migrate(cfg.db_path)?
+        defer fs.close()
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        store.seed_defaults(now)?
+        let admin = "Authorization: Bearer operator"
+        let member = "Cookie: ichor_session=${test_signed("viewer||0|${now + 600}")}"
+        let file = "${dir.path()}/ci_reviewer.key"
+        let json = "${dir.path()}/ci_reviewer.json"
+        provide { PortalApp(cfg.clone()) } {
+            assert test_reviewer_save("$TEST_REVIEWER_FORM&api_key=+app-secret+").starts_with("ok|")
+            assert std.sys.Fs.read_text(file)? == "app-secret"
+            let stored = std.sys.Fs.stat(file)?
+            assert (stored.mode & 0o777) == 0o600
+            let settings = std.sys.Fs.read_text(json)?
+            assert !settings.contains("api_key") && !settings.contains("app-secret") && !settings.contains("env-secret")
+            assert (load_reviewer(cfg) ?? ci_reviewer.ReviewerConfig {}).api_key == "app-secret"
+            let page = test_body(http.call(.Get, "/ci/reviewer", admin))
+            assert page.contains("Saved in app") && page.contains("name=\"api_key\"") && page.contains("name=\"clear_api_key\"")
+            let limited = test_body(http.call(.Get, "/ci/reviewer", member))
+            assert limited.contains("demo") && !limited.contains("api_key") && !limited.contains("Saved in app") && !limited.contains("From env")
+            for html in [page, limited] { assert !html.contains("app-secret") && !html.contains("env-secret") }
+            assert http.call(.Post, "/ci/reviewer/settings", member, "$TEST_REVIEWER_FORM&clear_api_key=1").status == 403
+            let updated = TEST_REVIEWER_FORM.replace("demo", "updated")
+            assert test_reviewer_save("$updated&api_key=").starts_with("ok|")
+            assert std.sys.Fs.stat(file)?.inode == stored.inode && std.sys.Fs.read_text(file)? == "app-secret"
+            assert std.sys.Fs.read_text(json)?.contains("updated")
+            assert test_reviewer_save("$TEST_REVIEWER_FORM&clear_api_key=1&api_key=new-secret") == "err|Choose either a new API key or clear the saved key, not both."
+            assert std.sys.Fs.read_text(file)? == "app-secret" && std.sys.Fs.read_text(json)?.contains("updated")
+            assert test_reviewer_save("$updated&clear_api_key=1").starts_with("ok|")
+            assert !std.sys.Fs.exists(file)?
+            assert (load_reviewer(cfg) ?? ci_reviewer.ReviewerConfig {}).api_key == "env-secret"
+            let fallback = test_body(http.call(.Get, "/ci/reviewer", admin))
+            assert fallback.contains("From env") && !fallback.contains("clear_api_key") && !fallback.contains("env-secret")
+            assert !test_body(http.call(.Get, "/ci/reviewer", member)).contains("From env")
+        }
+        std.sys.Fs.remove(json)?
+        std.sys.Fs.write_atomic(file, "  ")?
+        assert (load_reviewer(cfg) ?? ci_reviewer.ReviewerConfig {}).api_key == "env-secret"
+        std.sys.Fs.write_atomic(file, " app-secret\n")?
+        assert (load_reviewer(cfg) ?? ci_reviewer.ReviewerConfig {}).api_key == "app-secret"
+        cfg.reviewer.api_key = ""
+        provide { PortalApp(cfg.clone()) } {
+            assert test_reviewer_save("$TEST_REVIEWER_FORM&clear_api_key=1").starts_with("ok|")
+            assert !std.sys.Fs.exists(file)?
+            assert test_reviewer_save("$TEST_REVIEWER_FORM&clear_api_key=1").starts_with("ok|")
+            assert test_body(http.call(.Get, "/ci/reviewer", admin)).contains("Needs an API key")
+        }
+    }
+}
+
+test "CI reviewer rejects unsafe settings before changing either file" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = sso_config(dir.path())
+        cfg.admin_token = "operator"
+        cfg.reviewer.api_key = "env-secret"
+        let store = core.Store.open_and_migrate(cfg.db_path)?
+        defer store.close()
+        let fs = forge.ForgeStore.open_and_migrate(cfg.db_path)?
+        defer fs.close()
+        store.seed_defaults(10)?
+        provide { PortalApp(cfg.clone()) } {
+            assert test_reviewer_save("$TEST_REVIEWER_FORM&api_key=app-secret").starts_with("ok|")
+            let json = "${dir.path()}/ci_reviewer.json"
+            let original = std.sys.Fs.read_text(json)?
+            let form = "$TEST_REVIEWER_FORM&api_key=new-secret"
+            for byte in ["%0D", "%0A", "%00"] {
+                for value in ["new-secret", "review.example/v1", "demo"] {
+                    assert test_reviewer_save(form.replace(value, "$value$byte")).starts_with("err|")
+                }
+            }
+            for host in ["", "/v1", "+example", ":443", "?query"] {
+                assert test_reviewer_save(form.replace("review.example/v1", host)).starts_with("err|")
+            }
+            assert test_reviewer_save(form.replace("0.50", "5.01")).starts_with("err|")
+            for key in ["app-secret", "new-secret", "env-secret"] {
+                assert test_reviewer_save(form.replace("demo", "demo-$key")).starts_with("err|")
+                assert test_reviewer_save(form.replace("/v1", "/v1/$key")).starts_with("err|")
+            }
+            assert std.sys.Fs.read_text(json)? == original && std.sys.Fs.read_text("${dir.path()}/ci_reviewer.key")? == "app-secret"
+        }
+    }
+}
+
+layer PortalReviewerTransport: netffi.Transport {
+    fn request(method: str, url: str, headers_nl: str, body: str, timeout_ms: u64) -> netffi.HttpReply fails { netffi.Error } {
+        assert method == "POST" && url == "https://review.example/v1/chat/completions"
+        assert headers_nl.lines().contains("Authorization: Bearer app-secret") && !headers_nl.contains("env-secret")
+        assert !body.contains("app-secret") && !body.contains("env-secret") && timeout_ms > 0
+        let proposal = r#"{"diagnosis_md":"Spec mismatch","root_cause_kind":"product_bug","proposed_action":"fix_cr"}"#
+        netffi.HttpReply { status: 200, headers: "", body: "{\"choices\":[{\"message\":{\"content\":${std.json.encode(proposal)}}}]}" }
+    }
+}
+
+test "CI reviewer authenticates a spec conflict with the newly saved key and scrubs stored diagnoses" {
+    provide { std.sys.Host, netffi.RawNet, PortalReviewerTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = sso_config(dir.path())
+        cfg.admin_token = "operator"
+        cfg.reviewer.api_key = "env-secret"
+        let store = core.Store.open_and_migrate(cfg.db_path)?
+        defer store.close()
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        store.seed_defaults(now)?
+        let fs = forge.ForgeStore.open_and_migrate(cfg.db_path)?
+        defer fs.close()
+        let repo = forge.create_bare_repo(mut fs, cfg.forge_storage, "dev", "demo", "", "private", "main")?
+        let id = fs.create_cr(forge.ChangeRequest { repo_id: repo.id.clone(), number: 1, change_id: "change", title: "Check spec" })?
+        let _ = fs.create_revision(forge.CrRevision { cr_id: id, rev_num: 1 })?
+        let ci = ci_control.CiStore.open_and_migrate("${dir.path()}/ci_control.db")?
+        defer ci.close()
+        let admin = "Authorization: Bearer operator"
+        let member = "Cookie: ichor_session=${test_signed("viewer||0|${now + 600}")}"
+        provide { PortalApp(cfg.clone()) } {
+            assert test_reviewer_save("$TEST_REVIEWER_FORM&api_key=new-secret").starts_with("ok|")
+            assert test_reviewer_save("$TEST_REVIEWER_FORM&api_key=app-secret").starts_with("ok|")
+            let sent = http.call(.Post, "/repos/dev/demo/crs/1/needs-spec-fix", admin, "rev_num=1&reason=conflict")
+            assert sent.status == 303 && test_payload(test_cookie(sent, "ichor_flash")).starts_with("ok|")
+            let review = ci.list_reviews(repo.id)?[0].clone()
+            assert review.status == "proposed" && review.diagnosis_md == "Spec mismatch"
+            review.diagnosis_md = "Stored diagnosis app-secret env-secret"
+            ci.update_review(review)?
+            for viewer in [admin, member] {
+                let html = test_body(http.call(.Get, "/ci/reviewer", viewer))
+                assert html.contains("Stored diagnosis") && !html.contains("app-secret") && !html.contains("env-secret")
+            }
+        }
+    }
+}
+
+test "CI review inbox links the current revision and counts outstanding work across pages" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = sso_config(dir.path())
+        cfg.admin_token = "operator"
+        cfg.reviewer.api_key = "test-provider-key"
+        let store = core.Store.open_and_migrate(cfg.db_path)?
+        defer store.close()
+        store.seed_defaults(std.sys.Clock.wall().ns / 1_000_000_000)?
+        let fs = forge.ForgeStore.open_and_migrate(cfg.db_path)?
+        defer fs.close()
+        let repo = forge.create_bare_repo(mut fs, cfg.forge_storage, "dev", "demo", "", "private", "main")?
+        let id = fs.create_cr(forge.ChangeRequest { repo_id: repo.id.clone(), number: 5, change_id: "change", title: "Test the spec" })?
+        let _ = fs.create_revision(forge.CrRevision { cr_id: id, rev_num: 1 })?
+        let ci = ci_control.CiStore.open_and_migrate("${dir.path()}/ci_control.db")?
+        defer ci.close()
+        let admin = "Authorization: Bearer operator"
+        provide { PortalApp(cfg.clone()) } {
+            let flag = "/repos/dev/demo/crs/5/needs-spec-fix"
+            assert http.call(.Post, flag, admin, "rev_num=2&reason=stale").status == 303
+            assert ci.list_reviews(repo.id)?.is_empty()
+            assert http.call(.Post, flag, admin, "rev_num=1&reason=conflict").status == 303
+            assert test_body(http.call(.Get, "/crs?state=needs_spec_fix", admin)).contains("Test the spec")
+            assert ci.list_reviews(repo.id)?[0].status == "open"
+            let sample = ci_control.TestObservation { repo_id: repo.id.clone(), test_id: "unit", tree_sha: "tree", error_sig: "timeout" }
+            for branch in ["one", "two", "three"] {
+                sample.branch = branch.clone()
+                assert http.call(.Post, "/api/ci/observations", admin, std.json.encode(sample)).status == 200
+            }
+            let canary = r#"{"repo_slug":"dev/demo","tree_sha":"tree","clean_outcomes":[["unit","fail"]],"reused_certs":[{"target_id":"unit","outcome":"pass"}]}"#
+            assert http.call(.Post, "/api/ci/canary", admin, canary).status == 200
+            let reports = ci.list_reviews(repo.id)?
+            assert reports.len() == 3 && reports[1].trigger_kind == "cross_branch_outbreak" && reports[2].trigger_kind == "bisect_or_canary"
+            let stats = std.json.decode<Vec<ci_graph.GraphStats>>(test_body(http.call(.Get, "/api/ci/graph/stats", admin)))?
+            assert stats[0].last_canary_mismatches == 1 && stats[0].reuse_disabled
+            for url in ["/", "/ci/reviewer", "/ci/graph", "/crs"] {
+                assert test_body(http.call(.Get, url, admin)).contains("Waiting for a decision\">3</em>")
+            }
+            for decision in ["return_to_agent", "dismiss"] {
+                assert http.call(.Post, "/ci/reviews/1/decide", admin, "decision=$decision").status == 303
+            }
+            let review = ci.list_reviews(repo.id)?[0]
+            assert review.status == "rejected" && review.decided_by == "admin" && review.decided_at > 0
+            assert fs.list_crs(repo.id)?[0].state == "open" && fs.list_comments(id)?.len() == 2
+            assert !test_body(http.call(.Get, "/crs?state=needs_spec_fix", admin)).contains("Test the spec")
+            assert http.call(.Post, "/ci/flakes/1/state", admin, "state=fixed").status == 303
+            assert ci.list_flake_cases(repo.id)?[0].fixed_at > 0
+        }
+    }
+}
+
+const SETTINGS_ADMIN: str = "Authorization: Bearer operator"
+
+priv fn settings_test_config(root: str) -> PortalConfig needs { std.sys.Fs, std.sys.Clock } fails { core.StoreError, forge.Error } {
+    let cfg = sso_config(root)
+    cfg.admins = "alex"
+    cfg.admin_token = "operator"
+    let store = core.Store.open_and_migrate(cfg.db_path)?
+    defer store.close()
+    let fs = forge.ForgeStore.open_and_migrate(cfg.db_path)?
+    defer fs.close()
+    store.seed_defaults(std.sys.Clock.wall().ns / 1_000_000_000)?
+    cfg
+}
+
+priv fn settings_session(username: str) -> str needs { std.sys.Clock } {
+    let expires = std.sys.Clock.wall().ns / 1_000_000_000 + 600
+    "Cookie: ichor_session=${test_signed("$username|$username@example.org|0|$expires")}"
+}
+
+priv fn settings_save(section: str, form: str, auth: str = SETTINGS_ADMIN) -> str needs { http.App } {
+    let response = http.call(.Post, "/settings/$section", auth, form)
+    assert response.status == 303 && response.header("Location") == .Some("/settings")
+    let payload = test_payload(test_cookie(response, "ichor_flash"))
+    assert !payload.contains("private-") && !response.headers.contains("private-") && !test_body(response).contains("private-")
+    payload
+}
+
+test "portal settings require an admin on the page and all six writes" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        let member = settings_session("viewer")
+        provide { PortalApp(cfg.clone()) } {
+            let anon = http.call(.Get, "/settings")
+            assert anon.status == 302 && anon.header("Location") == .Some("/auth/login?next=%2Fsettings")
+            let denied = http.call(.Get, "/settings", member)
+            assert denied.status == 403 && test_body(denied).contains("Admins only")
+            for section in ["github", "azure", "aws", "auth", "runtime", "runtime/rotate"] {
+                let url = "/settings/$section"
+                assert http.call(.Post, url, "", "target=cache_token").status == 401
+                let post = http.call(.Post, url, member, "target=cache_token")
+                assert post.status == 403 && test_body(post).contains("Admins only")
+            }
+            let page = http.call(.Get, "/settings", SETTINGS_ADMIN)
+            assert page.status == 200 && test_body(page).contains("name=\"next\" value=\"/settings\"")
+            assert test_body(page).contains("From env") && !test_body(page).contains("test+secret")
+            assert !std.sys.Fs.exists(ci_file(cfg, "settings.json"))? && !std.sys.Fs.exists(ci_file(cfg, "settings.secrets.json"))?
+        }
+        cfg.oidc_issuer = ""
+        provide { PortalApp(cfg.clone()) } {
+            assert http.call(.Get, "/settings").header("Location") == .Some("/login?next=%2Fsettings")
+        }
+    }
+}
+
+test "portal settings hot reload all providers, SSO, default owner and runtime in one running app" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        cfg.github_cfg.org = "env-org"
+        cfg.cloud_creds.aws_region = "env-region"
+        cfg.enable_image_runner = true
+        let member = settings_session("viewer")
+        let original = settings_session("alex")
+        provide { PortalApp(cfg.clone()) } {
+            assert test_body(http.call(.Get, "/", SETTINGS_ADMIN)).contains("href=\"/settings#github\"")
+            assert http.call(.Post, "/webhooks/github", "X-GitHub-Event: ping").status == 200
+            let pem = "-----BEGIN+PRIVATE+KEY-----%0D%0Aprivate-pem%0D%0A-----END+PRIVATE+KEY-----%0D%0A"
+            assert settings_save("github", "github_org=&github_app_id=123&github_installation_id=456&github_private_key_pem=$pem&github_webhook_secret=private-hook&github_token=private-gh").starts_with("ok|")
+            let first = effective_portal_config(cfg)
+            assert first.github_cfg.org == "" && first.github_cfg.app_id == "123" && first.github_cfg.installation_id == "456"
+            assert first.github_cfg.private_key_pem == "-----BEGIN PRIVATE KEY-----\nprivate-pem\n-----END PRIVATE KEY-----\n"
+            assert first.github_cfg.webhook_secret == "private-hook" && first.github_token == "private-gh"
+            assert first.oidc_issuer == TEST_ISSUER && first.cloud_creds.aws_region == "env-region" && first.enable_image_runner
+            assert test_body(http.call(.Get, "/", SETTINGS_ADMIN)).contains("href=\"/settings#github\"")
+            assert settings_save("github", "github_org=acme-org&github_app_id=123&github_installation_id=456&github_private_key_pem=&github_webhook_secret=&github_token=").starts_with("ok|")
+            assert !test_body(http.call(.Get, "/", SETTINGS_ADMIN)).contains("href=\"/settings#github\"")
+            assert http.call(.Post, "/webhooks/github", "X-GitHub-Event: ping").status == 401
+            let azure = "azure_tenant_id=tenant&azure_subscription_id=sub&azure_client_id=client&azure_resource_group=group&azure_subnet_id=subnet&azure_vmss_id=vmss&azure_gallery_image_id=gallery&azure_storage_account=account&azure_storage_container=container"
+            assert settings_save("azure", "$azure&azure_client_secret=private-azure&azure_ssh_public_key=private-ssh&azure_storage_key=private-storage").starts_with("ok|")
+            assert settings_save("aws", "aws_access_key_id=access&aws_region=west&aws_ami_id=ami&aws_subnet_id=net&aws_security_group_id=sg&aws_secret_access_key=private-aws").starts_with("ok|")
+            assert settings_save("runtime", "cache_token=private-cache&agent_token=private-agent").starts_with("ok|")
+            assert http.call(.Get, "/settings", member).status == 403
+            assert http.call(.Get, "/settings", original).status == 200
+            let auth = "oidc_issuer=HtTpS://sso.example/realms/New&oidc_client_id=newclient&oidc_display_name=Team&admins=viewer&default_owner=dev&oidc_client_secret=private-oidc"
+            assert settings_save("auth", auth).starts_with("ok|")
+            assert http.call(.Get, "/settings", original).status == 403
+            let page = http.call(.Get, "/settings", member)
+            assert page.status == 200 && test_body(page).contains("Saved in app")
+            let login = http.call(.Get, "/auth/login")
+            assert (login.header("Location") ?? "").starts_with("https://sso.example/realms/New/protocol/openid-connect/auth?client_id=newclient")
+            let created = http.call(.Post, "/repos/create", member, "name=hot-reload")
+            assert created.header("Location") == .Some("/repos/dev/hot-reload")
+            let live = effective_portal_config(cfg)
+            let cloud = live.cloud_creds
+            assert cloud.azure_tenant_id == "tenant" && cloud.azure_subscription_id == "sub" && cloud.azure_client_id == "client"
+            assert cloud.azure_resource_group == "group" && cloud.azure_subnet_id == "subnet" && cloud.azure_vmss_id == "vmss"
+            assert cloud.azure_gallery_image_id == "gallery" && cloud.azure_client_secret == "private-azure" && cloud.azure_ssh_public_key == "private-ssh"
+            assert live.cache_storage.azure_account == "account" && live.cache_storage.azure_container == "container"
+            assert live.cache_storage.azure_account_key_b64 == "private-storage"
+            assert cloud.aws_access_key_id == "access" && cloud.aws_region == "west" && cloud.aws_secret_access_key == "private-aws"
+            assert cloud.aws_ami_id == "ami" && cloud.aws_subnet_id == "net" && cloud.aws_security_group_id == "sg"
+            assert live.admins == "viewer" && live.default_owner == "dev" && live.oidc_display_name == "Team"
+            assert live.oidc_client_secret == "private-oidc" && live.github_token == "private-gh"
+            assert live.cache_token == "private-cache" && cloud.cache_token == live.cache_token && live.agent_token == "private-agent"
+            assert !live.enable_image_runner
+            let plain = std.sys.Fs.read_text(ci_file(cfg, "settings.json"))?
+            let secrets = ci_file(cfg, "settings.secrets.json")
+            assert (std.sys.Fs.stat(secrets)?.mode & 0o777) == 0o600
+            assert !plain.contains("private-") && !plain.contains("test+secret")
+            assert !test_body(page).contains("private-") && !test_body(page).contains("test+secret")
+            assert !test_body(http.call(.Get, "/", member)).contains("private-")
+            for key in ["github_private_key_pem", "github_webhook_secret", "github_token", "azure_client_secret",
+                "azure_ssh_public_key", "azure_storage_key", "aws_secret_access_key", "oidc_client_secret", "cache_token", "agent_token"] {
+                assert !plain.contains(key) && test_body(page).contains("name=\"clear_$key\"")
+            }
+        }
+    }
+}
+
+test "portal settings preserve blanks, reject conflicts atomically and clear back to env or empty" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        cfg.cache_token = "private-env-cache"
+        let plain = ci_file(cfg, "settings.json")
+        let file = ci_file(cfg, "settings.secrets.json")
+        provide { PortalApp(cfg.clone()) } {
+            assert settings_save("runtime", "cache_token=+private-cache+&agent_token=private-agent").starts_with("ok|")
+            assert settings_save("runtime", "enable_image_runner=1&cache_token=&agent_token=+%09+").starts_with("ok|")
+            let live = effective_portal_config(cfg)
+            assert live.enable_image_runner && live.cache_token == "private-cache" && live.agent_token == "private-agent"
+            let before = std.sys.Fs.read_text(file)?
+            let original = std.sys.Fs.read_text(plain)?
+            assert !before.contains("private-env-cache") && !before.contains("test+secret")
+            assert settings_save("runtime", "cache_token=private-new&agent_token=private-new&clear_agent_token=1").starts_with("err|")
+            assert std.sys.Fs.read_text(plain)? == original && std.sys.Fs.read_text(file)? == before
+            assert settings_save("runtime", "clear_cache_token=1&clear_agent_token=1").starts_with("ok|")
+            let cleared = effective_portal_config(cfg)
+            assert !cleared.enable_image_runner && cleared.cache_token == "private-env-cache" && cleared.agent_token.is_empty()
+            let raw = std.sys.Fs.read_text(file)?
+            assert !raw.contains("cache_token") && !raw.contains("agent_token")
+            let html = test_body(http.call(.Get, "/settings", SETTINGS_ADMIN))
+            assert !html.contains("clear_cache_token") && !html.contains("clear_agent_token") && !html.contains("private-")
+            assert html.contains("From env")
+        }
+    }
+}
+
+test "portal settings keep OIDC admins named admin and local on the admin list" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        cfg.admins = "admin,local"
+        provide { PortalApp(cfg.clone()) } {
+            for name in ["admin", "local"] {
+                let signed = settings_session(name)
+                assert settings_save("auth", "admins=other&oidc_client_secret=private-new", signed).starts_with("err|Keep your own username")
+                assert http.call(.Get, "/settings", signed).status == 200
+            }
+            assert !std.sys.Fs.exists(ci_file(cfg, "settings.json"))? && !std.sys.Fs.exists(ci_file(cfg, "settings.secrets.json"))?
+            assert settings_save("auth", "admins=other&oidc_issuer=", "Cookie: ichor_session=test-fallback").starts_with("ok|")
+            assert http.call(.Get, "/settings").header("Location") == .Some("/login?next=%2Fsettings")
+        }
+    }
+}
+
+test "portal settings cannot disable SSO without an admin token" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        cfg.admin_token = ""
+        let signed = settings_session("alex")
+        provide { PortalApp(cfg.clone()) } {
+            for field in ["oidc_client_id", "oidc_issuer"] {
+                assert settings_save("auth", "$field=&oidc_client_secret=private-new", signed) == "err|Cannot disable SSO while ICHOR_ADMIN_TOKEN is unset."
+                assert http.call(.Get, "/settings").status == 302
+            }
+            assert !std.sys.Fs.exists(ci_file(cfg, "settings.json"))? && !std.sys.Fs.exists(ci_file(cfg, "settings.secrets.json"))?
+        }
+    }
+}
+
+test "portal settings validate before writing either file and keep the signed in OIDC admin" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        let signed = settings_session("alex")
+        provide { PortalApp(cfg.clone()) } {
+            let auth = "oidc_issuer=http://localhost:8888/realms/demo&oidc_client_id=portal&admins=Dev,Alex&default_owner=dev"
+            assert settings_save("auth", "$auth&oidc_client_secret=private-oidc", signed).starts_with("ok|")
+            let plain = std.sys.Fs.read_text(ci_file(cfg, "settings.json"))?
+            let secrets = std.sys.Fs.read_text(ci_file(cfg, "settings.secrets.json"))?
+            for issuer in ["https://", "http:///realm", "ftp://id", "https://user@id", "https://id+bad", "https://id/%0a", "https://:443", "https://."] {
+                assert settings_save("auth", "oidc_issuer=$issuer").starts_with("err|")
+            }
+            for pin in ["private-bad", "-----BEGIN+KEY-----", "-----END+KEY-----", "-----BEGIN+PRIVATE+KEY-----%00-----END+PRIVATE+KEY-----",
+                "-----END+PRIVATE+KEY-----%0A-----BEGIN+CERTIFICATE-----", "-----BEGIN+CERTIFICATE-----%0A-----END+CERTIFICATE-----",
+                "-----BEGIN+CERTIFICATE-----%0A-----END+PRIVATE+KEY-----",
+                "-----BEGIN+PRIVATE+KEY-----%0A-----END+PRIVATE+KEY-----junk"] {
+                assert settings_save("github", "github_private_key_pem=$pin&github_token=private-new").starts_with("err|")
+            }
+            for byte in ["%0D", "%0A", "%00"] {
+                for (section, field) in [("github", "github_org"), ("github", "github_token"), ("azure", "azure_subnet_id"),
+                    ("azure", "azure_ssh_public_key"), ("aws", "aws_region"), ("aws", "aws_secret_access_key"),
+                    ("auth", "admins"), ("auth", "oidc_client_secret"), ("runtime", "agent_token"), ("runtime", "enable_image_runner")] {
+                    assert settings_save(section, "$field=private-bad$byte").starts_with("err|")
+                }
+            }
+            assert settings_save("auth", "default_owner=&clear_oidc_client_secret=1").starts_with("err|")
+            assert settings_save("auth", "default_owner=../oops&clear_oidc_client_secret=1").starts_with("err|")
+            assert settings_save("auth", "oidc_display_name=private-oidc&clear_oidc_client_secret=1").starts_with("err|")
+            assert settings_save("github", "github_org=demo-private-gh&github_token=+private-gh+").starts_with("err|")
+            assert settings_save("azure", "azure_client_id=private-oidc").starts_with("err|")
+            assert settings_save("auth", "oidc_issuer=https://id&admins=other&oidc_client_secret=private-new", signed).starts_with("err|")
+            assert settings_save("auth", "oidc_issuer=https://id&admins=alex@example.org", signed).starts_with("err|")
+            assert settings_save("runtime/rotate", "target=github_token").starts_with("err|")
+            assert std.sys.Fs.read_text(ci_file(cfg, "settings.json"))? == plain && std.sys.Fs.read_text(ci_file(cfg, "settings.secrets.json"))? == secrets
+        }
+    }
+}
+
+test "portal settings rotate each token into one no-store response without touching runtime defaults" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        cfg.enable_image_runner = true
+        provide { PortalApp(cfg.clone()) } {
+            let last = ""
+            for target in ["cache_token", "agent_token", "cache_token"] {
+                let response = http.call(.Post, "/settings/runtime/rotate", SETTINGS_ADMIN, "target=$target")
+                assert response.status == 200 && response.header("Cache-Control") == .Some("no-store")
+                assert response.header("Location").is_none() && response.header("Set-Cookie").is_none()
+                let file = ci_file(cfg, "settings.secrets.json")
+                assert (std.sys.Fs.stat(file)?.mode & 0o777) == 0o600
+                let live = effective_portal_config(cfg)
+                let token = if target == "cache_token" { live.cache_token.clone() } else { live.agent_token.clone() }
+                assert token.len() == 64 && live.enable_image_runner
+                for i in 0..token.len() { assert hex_val(token.byte(i)) < 16 }
+                assert std.sys.Fs.read_text(file)?.contains(token) && !std.sys.Fs.exists(ci_file(cfg, "settings.json"))?
+                let html = test_body(response)
+                assert html.split(token).len() == 2 && html.contains("Copy this new token now") && !response.headers.contains(token)
+                assert html.contains("name=\"next\" value=\"/settings\"")
+                if !last.is_empty() { assert !html.contains(last) }
+                let get = http.call(.Get, "/settings", SETTINGS_ADMIN)
+                assert !test_body(get).contains(token) && !test_body(get).contains("Copy this new token now") && !get.headers.contains(token)
+                last = token
+            }
+        }
+    }
+}
+
+test "portal settings do not silently disable saved auth or overwrite unreadable credentials" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        cfg.oidc_issuer = ""
+        cfg.admin_token = ""
+        provide { PortalApp(cfg.clone()) } {
+            assert settings_save("auth", "oidc_issuer=&oidc_client_id=+&oidc_display_name=Team&admins=alice&default_owner=dev", "").starts_with("ok|")
+            let dev_live = effective_portal_config(cfg)
+            assert !oidc_enabled(dev_live) && dev_live.oidc_client_id.is_empty() && dev_live.default_owner == "dev" && dev_live.admins == "alice"
+            assert settings_save("auth", "oidc_issuer=https://localhost:8888/realms/demo&oidc_client_id=&admins=alice&default_owner=dev", "").starts_with("ok|")
+            let auth = "oidc_issuer=HTTP://localhost:8888/realms/Team&oidc_client_id=portal&default_owner=dev"
+            for list in ["", "+,+,"] {
+                assert settings_save("auth", "$auth&admins=$list", "").starts_with("err|")
+            }
+            assert settings_save("auth", "$auth&admins=first", "").starts_with("ok|")
+            assert settings_save("auth", "oidc_issuer=&oidc_client_id=&admins=first&default_owner=dev", settings_session("first")).starts_with("err|")
+            assert effective_portal_config(cfg).oidc_issuer == "http://localhost:8888/realms/Team"
+            assert http.call(.Get, "/settings").status == 302
+            for name in ["settings.secrets.json", "settings.json"] {
+                let file = ci_file(cfg, name)
+                let original = std.sys.Fs.read_text(file) ?? "{}"
+                std.sys.Fs.write_durable(file, "broken-private-input", .Stable)?
+                assert http.call(.Get, "/settings").status == 503
+                assert http.call(.Post, "/settings/runtime/rotate", settings_session("first"), "target=agent_token").status == 503
+                assert std.sys.Fs.read_text(file)? == "broken-private-input"
+                std.sys.Fs.write_durable(file, original, .Stable)?
+            }
+            assert http.call(.Get, "/settings", settings_session("first")).status == 200
+        }
+    }
+}

@@ -1,0 +1,486 @@
+namespace forge_api
+
+@derive(std.Json)
+pub struct RepoInput {
+    pub owner: Option<str> = .None
+    pub name: Option<str> = .None
+    pub description: Option<str> = .None
+    pub visibility: Option<str> = .None
+    pub default_branch: Option<str> = .None
+    pub merge_strategy: Option<str> = .None
+    pub mirror_url: Option<str> = .None
+    pub mirror_mode: Option<str> = .None
+    pub mirror_branch_filter: Option<str> = .None
+    pub disable_github_actions: Option<bool> = .None
+}
+
+priv fn valid_remote(url: str) -> bool {
+    let project = url.strip_prefix("https://github.com/") ?? url.strip_prefix("git@github.com:") ?? ""
+    let parts = project.split("/")
+    parts.len() == 2 && forge.valid_slug(parts[0]) && forge.valid_slug(parts[1].strip_suffix(".git") ?? parts[1].clone())
+}
+
+priv fn settings(mut repo: forge.Repo, input: RepoInput) -> bool {
+    if input.description is .Some(v) { repo.description = v.clone() }
+    if input.visibility is .Some(v) { repo.visibility = v.clone() }
+    if input.default_branch is .Some(v) { repo.default_branch = v.clone() }
+    if input.merge_strategy is .Some(v) { repo.merge_strategy = v.clone() }
+    if input.mirror_url is .Some(v) { repo.mirror_url = v.clone() }
+    if input.mirror_mode is .Some(v) { repo.mirror_mode = v.clone() }
+    if input.mirror_branch_filter is .Some(v) { repo.mirror_branch_filter = v.clone() }
+    if input.disable_github_actions is .Some(v) { repo.disable_github_actions = v }
+    let branch = repo.default_branch
+    let mode = repo.mirror_mode
+    let strategy = repo.merge_strategy
+    !branch.is_empty() && !branch.starts_with("-") && branch != "HEAD" && !branch.contains("\x00") &&
+        (repo.visibility == "private" || repo.visibility == "public") &&
+        (strategy == "ff" || strategy == "merge" || strategy == "squash") &&
+        (mode == "none" || mode == "pull" || mode == "push" || mode == "both") &&
+        ((repo.mirror_url.is_empty() && mode == "none") || valid_remote(repo.mirror_url))
+}
+
+priv fn repo_view(move repo: forge.Repo, who: Caller) -> forge.Repo {
+    repo.disk_path = ""
+    if !who.admin && !(forge.repo_allowed(who.token, repo.id) && forge.scope_allowed(who.token, "repo:write")) {
+        repo.mirror_url = ""
+    }
+    repo
+}
+
+priv fn create_repo(mut s: forge.ForgeStore, storage: forge.ForgeStorageConfig, options: forge.Repo, creator: str) -> forge.Repo
+    needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { forge.Error } {
+    s.begin()?
+    errdefer { let _ = try s.rollback() }
+    let repo = forge.create_bare_repo(mut s, storage, options.owner, options.name, options.description,
+        options.visibility, options.default_branch)?
+    errdefer { let _ = try std.sys.Fs.remove_tree(repo.disk_path) }
+    repo.mirror_url = options.mirror_url.clone()
+    repo.mirror_mode = options.mirror_mode.clone()
+    repo.mirror_branch_filter = options.mirror_branch_filter.clone()
+    repo.disable_github_actions = options.disable_github_actions
+    repo.merge_strategy = options.merge_strategy.clone()
+    s.update_repo(repo)?
+    if !creator.is_empty() {
+        let _ = s.create_audit_event(forge.AuditEvent {
+            repo_id: repo.id.clone(), actor_label: creator.clone(), action: "repo.create",
+            target: "${repo.owner}/${repo.name}", created_at: repo.created_at,
+        })?
+    }
+    s.commit()?
+    repo
+}
+
+pub fn api_repo_create(mut fstore: forge.ForgeStore, storage_cfg: forge.ForgeStorageConfig, auth_hdr: str,
+    admin_token: str, body_json: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    let who = caller(mut fstore, auth_hdr, admin_token) catch { e => return e }
+    allow_write(who, "repo:create") catch { e => return e }
+    if !who.admin && !forge.repo_allowed(who.token, "*") { return error(403, "global repository grant required") }
+    let input = std.json.decode<RepoInput>(body_json) ?? return error(400, "invalid repository JSON")
+    create_from_input(mut fstore, storage_cfg, who, input)
+}
+
+priv fn create_from_input(mut fstore: forge.ForgeStore, storage_cfg: forge.ForgeStorageConfig, who: Caller, input: RepoInput, creator: str = "")
+    -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    let owner = input.owner ?? ""
+    let name = input.name ?? ""
+    let options = forge.Repo { owner: owner.clone(), name: name.clone() }
+    if !forge.valid_slug(owner) || !forge.valid_slug(name) || !settings(mut options, input) {
+        return error(400, "invalid repository settings")
+    }
+    let existing = fstore.get_repo(owner, name) ?? return error(500, "repository lookup failed")
+    if existing.is_some() { return error(409, "repository already exists") }
+    let repo = create_repo(mut fstore, storage_cfg, options, creator) catch {
+        forge.Error.Invalid { .. } | forge.Error.Git { .. } => return error(400, "invalid repository or branch")
+        forge.Error.Db { .. } | forge.Error.Io { .. } => return error(500, "repository creation failed")
+    }
+    http.Response.json(201, repo_view(move repo, who))
+}
+
+priv fn remove_repo(mut s: forge.ForgeStore, owner: str, name: str) needs { std.sys.Fs } fails { http.Response } {
+    s.begin() catch { _ => fail error(500, "cannot begin repository deletion") }
+    errdefer { let _ = try s.rollback() }
+    let record = s.get_repo(owner, name) catch { _ => fail error(500, "repository lookup failed") }
+    let .Some(repo) = record else { fail error(404, "repository not found") }
+    let disk = repo.disk_path
+    let id = repo.id
+    if id.len() != 32 || !forge.valid_slug(id) || disk.contains("\x00") || disk.contains("/../") ||
+        disk.starts_with("../") || !disk.ends_with("/repos/${id[0..2]}/$id.git") {
+        fail error(400, "invalid repository path")
+    }
+    let shard = std.path.parent(disk) catch { _ => fail error(400, "invalid shard") }
+    let root = std.path.parent(shard) catch { _ => fail error(400, "invalid repository root") }
+    for dir in [root, shard, disk.clone(), "$disk/objects"] {
+        let meta = std.sys.Fs.lstat(dir) catch { _ => fail error(500, "cannot inspect repository directory") }
+        if !(meta.kind is .Dir) { fail error(400, "invalid repository directory") }
+    }
+    let removed = "$disk.deleting"
+    s.delete_repo(id) catch { _ => fail error(500, "repository deletion failed") }
+    std.sys.Fs.rename(disk, removed) catch { _ => fail error(500, "cannot move repository directory") }
+    s.commit() catch { _ => {
+        let _ = try std.sys.Fs.rename(removed, disk)
+        fail error(500, "cannot commit repository deletion")
+    } }
+    std.sys.Fs.remove_tree(removed) catch { _ => fail error(500, "repository deleted, disk cleanup failed") }
+}
+
+pub fn api_repo_delete(mut fstore: forge.ForgeStore, auth_hdr: str, admin_token: str, owner: str, name: str)
+    -> http.Response needs { std.sys.Fs } {
+    if !admin_authorized(auth_hdr, admin_token) { return error(403, "admin required") }
+    remove_repo(mut fstore, owner, name) catch { e => return e }
+    http.Response.status(204)
+}
+
+pub fn api_repo_list(mut fstore: forge.ForgeStore, auth_hdr: str, admin_token: str) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    let who = caller(mut fstore, auth_hdr, admin_token) catch { e => return e }
+    let repos = fstore.list_repos() ?? return error(500, "repository lookup failed")
+    let visible: Vec<forge.Repo> = []
+    for repo in move repos {
+        if can_read(who, repo, "repo:read") { visible.push(repo_view(move repo, who)) }
+    }
+    http.Response.json(200, visible)
+}
+
+pub fn api_repo_update(mut fstore: forge.ForgeStore, auth_hdr: str, admin_token: str, owner: str,
+    name: str, body_json: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    let who = caller(mut fstore, auth_hdr, admin_token) catch { e => return e }
+    let input = std.json.decode<RepoInput>(body_json) ?? return error(400, "invalid repository JSON")
+    patch_repo(mut fstore, who, owner, name, input) catch { e => e }
+}
+
+pub fn operator_repo_change(mut s: forge.ForgeStore, storage: forge.ForgeStorageConfig, input: RepoInput, create: bool, creator: str = "admin")
+    -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    let operator = Caller { admin: true }
+    if create { return create_from_input(mut s, storage, operator, input, creator) }
+    patch_repo(mut s, operator, input.owner ?? "", input.name ?? "", input) catch { e => e }
+}
+
+priv fn patch_repo(mut s: forge.ForgeStore, who: Caller, owner: str, name: str, input: RepoInput) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { http.Response } {
+    s.begin() catch { _ => fail error(500, "cannot begin repository update") }
+    errdefer { let _ = try s.rollback() }
+    let repo = access(mut s, who, owner, name, "repo:write")?
+    let original = repo.default_branch.clone()
+    if !settings(mut repo, input) { fail error(400, "invalid repository settings") }
+    repo.updated_at = now_seconds()
+    s.update_repo(repo) catch { _ => fail error(500, "repository update failed") }
+    if original != repo.default_branch {
+        let branch = "refs/heads/${repo.default_branch}"
+        let _ = git(repo.disk_path, ["check-ref-format", branch.clone()], "") catch { _ => fail error(400, "invalid default branch") }
+        let _ = git(repo.disk_path, ["symbolic-ref", "HEAD", branch], "") catch { _ => fail error(500, "cannot update HEAD") }
+    }
+    errdefer {
+        if original != repo.default_branch {
+            let _ = try git(repo.disk_path, ["symbolic-ref", "HEAD", "refs/heads/$original"], "")
+        }
+    }
+    s.commit() catch { _ => fail error(500, "repository update failed") }
+    http.Response.json(200, repo_view(move repo, who))
+}
+
+priv fn slice_lines(text: str, start: u64, end: u64) -> str {
+    if start <= 1 && end == 0 { return text.clone() }
+    let first: u64 = 0
+    let line: u64 = 1
+    while line < start {
+        first = text.find_from("\n", first) ?? return ""
+        first += 1
+        line += 1
+    }
+    let last = first
+    while end != 0 && line <= end {
+        last = text.find_from("\n", last) ?? return text[first..text.len()].clone()
+        if line == end { return text[first..last].clone() }
+        last += 1
+        line += 1
+    }
+    text[first..text.len()].clone()
+}
+
+pub fn api_repo_read(mut fstore: forge.ForgeStore, auth_hdr: str, admin_token: str, owner: str, name: str,
+    path: str, git_ref: str, start_line: u64, end_line: u64) -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    let repo = authorized_repo(mut fstore, auth_hdr, admin_token, owner, name, "git:read") catch { e => return e }
+    if end_line > 0 && end_line < start_line { return error(400, "invalid line range") }
+    let rev = if git_ref.is_empty() { repo.default_branch.clone() } else { git_ref.clone() }
+    let commits = forge.list_commits(repo.disk_path, rev, 1) ?? return error(400, "invalid revision")
+    if commits.is_empty() { return error(404, "revision not found") }
+    let sha = commits[0].sha
+    let key = path.strip_suffix("/") ?? path.clone()
+    let meta = "\"path\":${std.json.encode(key)},\"sha\":\"$sha\""
+    if !key.is_empty() {
+        let blob = forge.read_blob(repo.disk_path, sha, key) ?? return error(400, "invalid file path")
+        if blob is .Some(text) {
+            let content = slice_lines(text, start_line, end_line)
+            return json(200, "{\"type\":\"file\",$meta,\"content\":${std.json.encode(content)}}")
+        }
+    }
+    let entries = forge.list_tree(repo.disk_path, sha, key) ?? return error(404, "path not found")
+    json(200, "{\"type\":\"directory\",$meta,\"entries\":${std.json.encode(entries)}}")
+}
+
+@derive(std.Json)
+priv struct CheckReport {
+    context: str
+    state: str
+    cr_id: Option<i64> = .None
+    exit_code: i64 = 0
+    duration_ms: i64 = 0
+    summary: str = ""
+    target_url: str = ""
+    log: Option<str> = .None
+    raw_log: Option<str> = .None
+}
+
+priv fn report(mut s: forge.ForgeStore, logs_dir: str, repo_id: str, sha: str, input: CheckReport) -> forge.CheckRun
+    needs { std.sys.Fs, std.sys.Clock } fails { forge.Error } {
+    s.begin()?
+    errdefer { let _ = try s.rollback() }
+    let now = now_seconds()
+    let run = s.get_check_run(repo_id, sha, input.context)? ?? forge.CheckRun {
+        repo_id: repo_id.clone(), commit_sha: sha.clone(), context: input.context.clone(), created_at: now,
+    }
+    if input.cr_id is .Some(id) {
+        if id != 0 {
+            let cr = s.get_cr(id)?
+            if (cr ?? forge.ChangeRequest {}).repo_id != repo_id {
+                fail forge.Error.Invalid { detail: "invalid change request" }
+            }
+        }
+        run.cr_id = id
+    }
+    run.state = input.state.clone()
+    run.exit_code = input.exit_code
+    run.duration_ms = input.duration_ms
+    run.summary = input.summary.clone()
+    run.target_url = input.target_url.clone()
+    run.updated_at = now
+    if run.id == 0 { run.id = s.create_check_run(run)? }
+    let raw = if input.log.is_some() { input.log.clone() } else { input.raw_log.clone() }
+    if raw is .Some(text) {
+        let (file, cached) = write_check_log(logs_dir, repo_id, run.id, text)
+        if file.is_empty() { fail forge.Error.Io { detail: "cannot persist check log" } }
+        run.log_path = file
+        run.log_tail = cached
+    }
+    s.update_check_run(run)?
+    s.commit()?
+    run.log_path = ""
+    run
+}
+
+pub fn api_check_report(mut fstore: forge.ForgeStore, logs_dir: str, auth_hdr: str, admin_token: str,
+    owner: str, name: str, sha: str, body_json: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    let repo = authorized_repo(mut fstore, auth_hdr, admin_token, owner, name, "check:write") catch { e => return e }
+    let input = std.json.decode<CheckReport>(body_json) ?? return error(400, "invalid check JSON")
+    if sha.is_empty() || input.context.trim().is_empty() || input.state.is_empty() || input.duration_ms < 0 {
+        return error(400, "invalid check fields")
+    }
+    let run = report(mut fstore, logs_dir, repo.id, sha, input) catch {
+        forge.Error.Invalid { detail } => return error(400, detail)
+        forge.Error.Db { .. } | forge.Error.Io { .. } | forge.Error.Git { .. } => return error(500, "cannot persist check")
+    }
+    http.Response.json(200, run)
+}
+
+priv fn check_views(mut s: forge.ForgeStore, repo_id: str, sha: str) -> Vec<forge.CheckRun>
+    needs { std.sys.Fs } fails { forge.Error } {
+    let checks = s.list_check_runs(repo_id, sha)?
+    for run in mut checks { run.log_path = "" }
+    checks
+}
+
+pub fn api_check_list(mut fstore: forge.ForgeStore, auth_hdr: str, admin_token: str, owner: str, name: str,
+    sha: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    let repo = authorized_repo(mut fstore, auth_hdr, admin_token, owner, name, "check:read") catch { e => return e }
+    let checks = check_views(mut fstore, repo.id, sha) ?? return error(500, "check lookup failed")
+    http.Response.json(200, checks)
+}
+
+pub fn api_check_log(mut fstore: forge.ForgeStore, auth_hdr: str, admin_token: str, owner: str, name: str,
+    check_id: i64, tail_lines: u64) -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    let repo = authorized_repo(mut fstore, auth_hdr, admin_token, owner, name, "check:read") catch { e => return e }
+    let record = fstore.get_check_run_by_id(repo.id, check_id) ?? return error(500, "check lookup failed")
+    let .Some(run) = record else { return error(404, "check not found") }
+    let log = read_check_log_tail(run.log_path, run.log_tail, tail_lines)
+    json(200, "{\"check_id\":$check_id,\"log\":${std.json.encode(log)}}")
+}
+
+@derive(std.Json)
+priv struct MintInput {
+    name: str
+    kind: str = "pat"
+    scopes: Vec<str> = []
+    repos: Vec<str> = []
+    branch_prefix: str = ""
+    read_only: bool = false
+    expires_at: i64 = 0
+}
+
+pub fn api_token_mint(mut fstore: forge.ForgeStore, auth_hdr: str, admin_token: str,
+    body_json: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    let who = caller(mut fstore, auth_hdr, admin_token) catch { e => return e }
+    allow_write(who, "token:mint") catch { e => return e }
+    let input = std.json.decode<MintInput>(body_json) ?? return error(400, "invalid token JSON")
+    if input.name.trim().is_empty() || input.expires_at < 0 { return error(400, "invalid token fields") }
+    let spec = forge.TokenSpec {
+        name: input.name, kind: input.kind, parent_token_id: who.token.id,
+        scopes_json: std.json.encode(input.scopes), repos_json: std.json.encode(input.repos),
+        branch_prefix: input.branch_prefix, read_only: input.read_only, expires_at: input.expires_at,
+    }
+    let (record, key) = forge.mint_token(mut fstore, spec) catch {
+        forge.Error.Invalid { detail } => {
+            if detail == "child exceeds parent grants" { return error(403, detail) }
+            return error(400, detail)
+        }
+        forge.Error.Db { .. } | forge.Error.Io { .. } | forge.Error.Git { .. } => return error(500, "token mint failed")
+    }
+    json(201, "{\"id\":${record.id},\"token\":${std.json.encode(key)},\"read_only\":${record.read_only},\"expires_at\":${record.expires_at}}").with_header("Cache-Control", "no-store")
+}
+
+@derive(std.Json)
+priv struct TokenView {
+    id: i64
+    parent_token_id: i64
+    name: str
+    kind: str
+    token_prefix: str
+    scopes: Vec<str>
+    repos: Vec<str>
+    branch_prefix: str
+    read_only: bool
+    expires_at: i64
+    revoked_at: i64
+    created_at: i64
+    last_used_at: i64
+}
+
+pub fn api_token_list(mut fstore: forge.ForgeStore, auth_hdr: str, admin_token: str) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    let who = caller(mut fstore, auth_hdr, admin_token) catch { e => return e }
+    if !who.admin && who.token.id == 0 { return error(401, "authentication required") }
+    if !who.admin && !forge.scope_allowed(who.token, "token:read") && !forge.scope_allowed(who.token, "token:mint") {
+        return error(403, "missing token scope")
+    }
+    let records = fstore.list_tokens() ?? return error(500, "token lookup failed")
+    let result: Vec<TokenView> = []
+    for row in move records {
+        if !who.admin && row.id != who.token.id && row.parent_token_id != who.token.id { continue }
+        result.push(TokenView {
+            id: row.id, parent_token_id: row.parent_token_id, name: row.name, kind: row.kind, token_prefix: row.token_prefix,
+            scopes: std.json.decode<Vec<str>>(row.scopes_json) ?? [], repos: std.json.decode<Vec<str>>(row.repos_json) ?? [],
+            branch_prefix: row.branch_prefix, read_only: row.read_only, expires_at: row.expires_at,
+            revoked_at: row.revoked_at, created_at: row.created_at, last_used_at: row.last_used_at,
+        })
+    }
+    http.Response.json(200, result)
+}
+
+pub fn api_token_revoke(mut fstore: forge.ForgeStore, auth_hdr: str, admin_token: str,
+    token_id: i64, cascade: bool) -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    let who = caller(mut fstore, auth_hdr, admin_token) catch { e => return e }
+    allow_write(who, "token:revoke") catch { e => return e }
+    let target = fstore.get_token(token_id) ?? return error(500, "token lookup failed")
+    let .Some(row) = target else { return error(404, "token not found") }
+    if !who.admin && row.id != who.token.id && row.parent_token_id != who.token.id { return error(403, "token not owned") }
+    forge.revoke_token(mut fstore, token_id, cascade) ?? return error(500, "token revocation failed")
+    json(200, "{\"id\":$token_id,\"revoked\":true}")
+}
+
+priv fn numbered(mut s: forge.ForgeStore, repo: forge.Repo, num: i64) -> forge.ChangeRequest
+    needs { std.sys.Fs } fails { http.Response } {
+    let row = s.get_cr_by_number(repo.id, num) catch { _ => fail error(500, "change lookup failed") }
+    let .Some(cr) = row else { fail error(404, "change not found") }
+    cr
+}
+
+pub fn api_cr_list(mut fstore: forge.ForgeStore, auth_hdr: str, admin_token: str, owner: str, name: str,
+    state_filter: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    let who = caller(mut fstore, auth_hdr, admin_token) catch { e => return e }
+    let repos: Vec<forge.Repo> = []
+    if owner.is_empty() && name.is_empty() {
+        repos = fstore.list_repos() ?? return error(500, "repository lookup failed")
+    } else {
+        let repo = access(mut fstore, who, owner, name, "cr:read") catch { e => return e }
+        repos.push(repo)
+    }
+    let results: Vec<forge.ChangeRequest> = []
+    for repo in repos {
+        if !can_read(who, repo, "cr:read") { continue }
+        let rows = fstore.list_crs(repo.id) ?? return error(500, "change lookup failed")
+        for cr in move rows {
+            if state_filter.is_empty() || state_filter == "all" || cr.state == state_filter { results.push(cr) }
+        }
+    }
+    http.Response.json(200, results)
+}
+
+@derive(std.Json)
+priv struct ChangeDetails {
+    cr: forge.ChangeRequest
+    revisions: Vec<forge.CrRevision>
+    verdicts: Vec<forge.CrVerdict>
+    checks: Vec<forge.CheckRun>
+    queue: Option<forge.QueueEntry>
+}
+
+priv fn change_details(mut s: forge.ForgeStore, cr: forge.ChangeRequest) -> ChangeDetails
+    needs { std.sys.Fs } fails { forge.Error } {
+    let revisions = s.list_revisions(cr.id)?
+    let checks: Vec<forge.CheckRun> = []
+    for rev in revisions {
+        if rev.rev_num == cr.current_rev { checks = check_views(mut s, cr.repo_id, rev.commit_sha)? }
+    }
+    ChangeDetails { cr: cr.clone(), revisions, verdicts: s.list_verdicts(cr.id)?, checks, queue: s.get_queue_entry(cr.id)? }
+}
+
+pub fn api_cr_get(mut fstore: forge.ForgeStore, auth_hdr: str, admin_token: str, owner: str, name: str,
+    num: i64) -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    let repo = authorized_repo(mut fstore, auth_hdr, admin_token, owner, name, "cr:read") catch { e => return e }
+    let cr = numbered(mut fstore, repo, num) catch { e => return e }
+    let details = change_details(mut fstore, cr) ?? return error(500, "change details failed")
+    http.Response.json(200, details)
+}
+
+pub fn api_cr_comments(mut fstore: forge.ForgeStore, auth_hdr: str, admin_token: str, owner: str, name: str,
+    num: i64, unresolved_only: bool) -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    let repo = authorized_repo(mut fstore, auth_hdr, admin_token, owner, name, "cr:read") catch { e => return e }
+    let cr = numbered(mut fstore, repo, num) catch { e => return e }
+    let comments = fstore.list_comments(cr.id) ?? return error(500, "comment lookup failed")
+    if unresolved_only { comments.retain { c => !c.resolved } }
+    http.Response.json(200, comments)
+}
+
+pub fn api_queue_status(mut fstore: forge.ForgeStore, auth_hdr: str, admin_token: str,
+    owner: str, name: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    let repo = authorized_repo(mut fstore, auth_hdr, admin_token, owner, name, "queue:read") catch { e => return e }
+    let queue = fstore.list_queue(repo.id) ?? return error(500, "queue lookup failed")
+    http.Response.json(200, queue)
+}
+
+priv fn change_request(mut s: forge.ForgeStore, auth: str, admin: str, owner: str, name: str, tool: str,
+    number: i64, body: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    let who = caller(mut s, auth, admin) catch { e => return e }
+    let args = std.json.Value.parse(body) ?? return error(400, "invalid JSON")
+    if !args.is_object() { return error(400, "expected a JSON object") }
+    change_tool(mut s, who, owner, name, tool, number, args)
+}
+
+pub fn api_cr_upsert(mut s: forge.ForgeStore, auth: str, admin: str, owner: str, name: str,
+    body: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    change_request(mut s, auth, admin, owner, name, "cr_upsert", 0, body)
+}
+
+pub fn api_cr_diff(mut s: forge.ForgeStore, auth: str, admin: str, owner: str, name: str,
+    number: i64, rev: i64, base_rev: i64, file: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    change_request(mut s, auth, admin, owner, name, "cr_diff", number, "{\"rev\":$rev,\"base_rev\":$base_rev,\"file\":${std.json.encode(file)}}")
+}
+
+pub fn api_cr_review(mut s: forge.ForgeStore, auth: str, admin: str, owner: str, name: str,
+    number: i64, body: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    change_request(mut s, auth, admin, owner, name, "cr_review", number, body)
+}
+
+pub fn api_queue_enqueue(mut s: forge.ForgeStore, auth: str, admin: str, owner: str, name: str,
+    number: i64) -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    change_request(mut s, auth, admin, owner, name, "queue_enqueue", number, "{}")
+}

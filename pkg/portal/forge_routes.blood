@@ -1,0 +1,220 @@
+namespace portal
+
+const ROUTE_REPOS: u32 = 34
+const ROUTE_REPO_CREATE: u32 = 35
+const ROUTE_REPO_IMPORT: u32 = 36
+const ROUTE_REPO: u32 = 37
+const ROUTE_VISIBILITY: u32 = 38
+const ROUTE_MIRROR: u32 = 39
+const ROUTE_SETTINGS: u32 = 40
+const ROUTE_TRIAGE: u32 = 41
+const ROUTE_APPROVE: u32 = 42
+const ROUTE_CHANGE: u32 = 43
+const ROUTE_REVIEW: u32 = 44
+const ROUTE_COMMENT: u32 = 45
+const ROUTE_RESOLVE: u32 = 46
+const ROUTE_CLOSE: u32 = 47
+const ROUTE_TOKENS: u32 = 48
+const ROUTE_MINT: u32 = 49
+const ROUTE_REVOKE: u32 = 50
+const ROUTE_LOGIN: u32 = 51
+const ROUTE_GIT_REFS: u32 = 52
+const ROUTE_GIT_FETCH: u32 = 53
+const ROUTE_GIT_PUSH: u32 = 54
+const ROUTE_LFS_BATCH: u32 = 55
+const ROUTE_LFS_PUT: u32 = 56
+const ROUTE_LFS_GET: u32 = 57
+const ROUTE_API_REPO_CREATE: u32 = 58
+const ROUTE_API_REPO_LIST: u32 = 59
+const ROUTE_API_REPO_UPDATE: u32 = 60
+const ROUTE_API_REPO_READ: u32 = 61
+const ROUTE_API_CHECK_REPORT: u32 = 62
+const ROUTE_API_CHECK_LIST: u32 = 63
+const ROUTE_API_CHECK_LOG: u32 = 64
+const ROUTE_API_TOKEN_MINT: u32 = 65
+const ROUTE_API_TOKEN_LIST: u32 = 66
+const ROUTE_API_TOKEN_REVOKE: u32 = 67
+const ROUTE_API_CR_ALL: u32 = 68
+const ROUTE_API_CR_LIST: u32 = 69
+const ROUTE_API_CR_GET: u32 = 70
+const ROUTE_API_CR_COMMENTS: u32 = 71
+const ROUTE_API_QUEUE: u32 = 72
+const ROUTE_API_CR_UPSERT: u32 = 73
+const ROUTE_API_CR_DIFF: u32 = 74
+const ROUTE_API_CR_REVIEW: u32 = 75
+const ROUTE_API_ENQUEUE: u32 = 76
+const ROUTE_MCP: u32 = 77
+const ROUTE_LOGIN_GET: u32 = 78
+const ROUTE_AUTH_LOGIN: u32 = 79
+const ROUTE_AUTH_CALLBACK: u32 = 80
+const ROUTE_AUTH_LOGOUT: u32 = 81
+const ROUTE_AUTH_LOGOUT_POST: u32 = 82
+const ROUTE_THEME_POST: u32 = 83
+const ROUTE_REPO_DELETE: u32 = 84
+const ROUTE_API_REPO_DELETE: u32 = 85
+
+priv fn register_forge_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Post, "/theme", ROUTE_THEME_POST)?
+    b.add(.Get, "/repos", ROUTE_REPOS)?
+    b.add(.Post, "/repos/create", ROUTE_REPO_CREATE)?
+    b.add(.Post, "/repos/import", ROUTE_REPO_IMPORT)?
+    b.add(.Get, "/repos/{owner}/{repo}", ROUTE_REPO)?
+    b.add(.Post, "/repos/{owner}/{repo}/visibility", ROUTE_VISIBILITY)?
+    b.add(.Post, "/repos/{owner}/{repo}/mirror-sync", ROUTE_MIRROR)?
+    b.add(.Post, "/repos/{owner}/{repo}/settings", ROUTE_SETTINGS)?
+    b.add(.Post, "/repos/{owner}/{repo}/delete", ROUTE_REPO_DELETE)?
+    b.add(.Get, "/crs", ROUTE_TRIAGE)?
+    b.add(.Post, "/crs/approve-enqueue", ROUTE_APPROVE)?
+    b.add(.Get, "/repos/{owner}/{repo}/crs/{num}", ROUTE_CHANGE)?
+    b.add(.Post, "/repos/{owner}/{repo}/crs/{num}/review", ROUTE_REVIEW)?
+    b.add(.Post, "/repos/{owner}/{repo}/crs/{num}/comments", ROUTE_COMMENT)?
+    b.add(.Post, "/repos/{owner}/{repo}/crs/{num}/comments/resolve", ROUTE_RESOLVE)?
+    b.add(.Post, "/repos/{owner}/{repo}/crs/{num}/close", ROUTE_CLOSE)?
+    b.add(.Get, "/tokens", ROUTE_TOKENS)?
+    b.add(.Post, "/tokens/mint", ROUTE_MINT)?
+    b.add(.Post, "/tokens/revoke", ROUTE_REVOKE)?
+    b.add(.Post, "/login", ROUTE_LOGIN)?
+    b.add(.Get, "/login", ROUTE_LOGIN_GET)?
+    b.add(.Get, "/auth/login", ROUTE_AUTH_LOGIN)?
+    b.add(.Get, "/auth/callback", ROUTE_AUTH_CALLBACK)?
+    b.add(.Get, "/auth/logout", ROUTE_AUTH_LOGOUT)?
+    b.add(.Post, "/auth/logout", ROUTE_AUTH_LOGOUT_POST)?
+    b.add(.Get, "/{owner}/{repo}/info/refs", ROUTE_GIT_REFS)?
+    b.add(.Post, "/{owner}/{repo}/git-upload-pack", ROUTE_GIT_FETCH)?
+    b.add(.Post, "/{owner}/{repo}/git-receive-pack", ROUTE_GIT_PUSH)?
+    b.add(.Post, "/{owner}/{repo}/info/lfs/objects/batch", ROUTE_LFS_BATCH)?
+    b.add(.Put, "/{owner}/{repo}/info/lfs/objects/{oid}", ROUTE_LFS_PUT)?
+    b.add(.Get, "/{owner}/{repo}/info/lfs/objects/{oid}", ROUTE_LFS_GET)?
+    b.add(.Post, "/api/v1/repos", ROUTE_API_REPO_CREATE)?
+    b.add(.Get, "/api/v1/repos", ROUTE_API_REPO_LIST)?
+    b.add(.Patch, "/api/v1/repos/{owner}/{repo}", ROUTE_API_REPO_UPDATE)?
+    b.add(.Delete, "/api/v1/repos/{owner}/{repo}", ROUTE_API_REPO_DELETE)?
+    b.add(.Get, "/api/v1/repos/{owner}/{repo}/read", ROUTE_API_REPO_READ)?
+    b.add(.Post, "/api/v1/repos/{owner}/{repo}/checks/{check}", ROUTE_API_CHECK_REPORT)?
+    b.add(.Get, "/api/v1/repos/{owner}/{repo}/checks/{check}", ROUTE_API_CHECK_LIST)?
+    b.add(.Get, "/api/v1/repos/{owner}/{repo}/checks/{check}/log", ROUTE_API_CHECK_LOG)?
+    b.add(.Post, "/api/v1/tokens", ROUTE_API_TOKEN_MINT)?
+    b.add(.Get, "/api/v1/tokens", ROUTE_API_TOKEN_LIST)?
+    b.add(.Delete, "/api/v1/tokens/{id}", ROUTE_API_TOKEN_REVOKE)?
+    b.add(.Get, "/api/v1/crs", ROUTE_API_CR_ALL)?
+    b.add(.Get, "/api/v1/repos/{owner}/{repo}/crs", ROUTE_API_CR_LIST)?
+    b.add(.Get, "/api/v1/repos/{owner}/{repo}/crs/{num}", ROUTE_API_CR_GET)?
+    b.add(.Get, "/api/v1/repos/{owner}/{repo}/crs/{num}/comments", ROUTE_API_CR_COMMENTS)?
+    b.add(.Get, "/api/v1/repos/{owner}/{repo}/queue", ROUTE_API_QUEUE)?
+    b.add(.Post, "/api/v1/repos/{owner}/{repo}/crs", ROUTE_API_CR_UPSERT)?
+    b.add(.Get, "/api/v1/repos/{owner}/{repo}/crs/{num}/diff", ROUTE_API_CR_DIFF)?
+    b.add(.Post, "/api/v1/repos/{owner}/{repo}/crs/{num}/reviews", ROUTE_API_CR_REVIEW)?
+    b.add(.Post, "/api/v1/repos/{owner}/{repo}/crs/{num}/queue", ROUTE_API_ENQUEUE)?
+    b.add(.Post, "/mcp", ROUTE_MCP)?
+}
+
+priv fn forge_protocol(cfg: PortalConfig, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, netffi.RawNet, netffi.Transport } {
+    let s = forge.ForgeStore.open(cfg.db_path) ?? return http.Response.status(500)
+    defer s.close()
+    let auth = req.header("authorization") ?? ""
+    let admin = cfg.admin_token
+    let owner = req.param(0) ?? ""
+    let repo = req.param(1) ?? ""
+    let param = req.param(2) ?? ""
+    let rid = req.route_id()
+    let q = parse_form(std.text.from_utf8_slice(req.query()) ?? "")
+    if rid <= ROUTE_LFS_GET {
+        let git = forge_http.GitHttpConfig {
+            storage: cfg.forge_storage.clone(), public_base_url: cfg.public_url.clone(),
+            internal_hook_url: cfg.internal_hook_url.clone(), hook_secret: cfg.hook_secret.clone(), admin_token: admin.clone(),
+        }
+        let protocol = req.header("git-protocol") ?? ""
+        return match rid {
+            ROUTE_GIT_REFS => forge_http.handle_info_refs(mut s, git, owner, repo, form_get(q, "service", ""), protocol, auth)
+            ROUTE_GIT_FETCH | ROUTE_GIT_PUSH => forge_http.handle_git_rpc(mut s, git, owner, repo,
+                if rid == ROUTE_GIT_PUSH { "git-receive-pack" } else { "git-upload-pack" },
+                req.header("content-type") ?? "", req.header("content-encoding") ?? "", protocol, auth, req.body_bytes())
+            ROUTE_LFS_BATCH => forge_http.handle_lfs_batch(mut s, git, owner, repo, auth, std.text.from_utf8_slice(req.body_bytes()) ?? "")
+            ROUTE_LFS_PUT => forge_http.handle_lfs_upload(mut s, git, owner, repo, param, auth, req.body_bytes())
+            _ => forge_http.handle_lfs_download(mut s, git, owner, repo, param, auth)
+        }
+    }
+    let body = std.text.from_utf8_slice(req.body_bytes()) ?? return http.Response.status(400)
+    let num = std.num.parse_i64(param) ?? 0
+    match rid {
+        ROUTE_API_REPO_CREATE => {
+            let response = forge_api.api_repo_create(mut s, cfg.forge_storage, auth, admin, body)
+            if response.status == 201 && response.body is .Text(data) && !install_created_hook(mut s, cfg, data) {
+                return http.Response.text(500, "Could not install repository push gate.")
+            }
+            response
+        }
+        ROUTE_API_REPO_LIST => forge_api.api_repo_list(mut s, auth, admin)
+        ROUTE_API_REPO_DELETE => forge_api.api_repo_delete(mut s, auth, admin, owner, repo)
+        ROUTE_API_REPO_UPDATE => forge_api.api_repo_update(mut s, auth, admin, owner, repo, body)
+        ROUTE_API_REPO_READ => forge_api.api_repo_read(mut s, auth, admin, owner, repo, form_get(q, "path", ""),
+            form_get(q, "ref", ""), form_u64(q, "start_line", 0), form_u64(q, "end_line", 0))
+        ROUTE_API_CHECK_REPORT => forge_api.api_check_report(mut s, cfg.forge_storage.logs_dir, auth, admin, owner, repo, param, body)
+        ROUTE_API_CHECK_LIST => forge_api.api_check_list(mut s, auth, admin, owner, repo, param)
+        ROUTE_API_CHECK_LOG => forge_api.api_check_log(mut s, auth, admin, owner, repo, num, form_u64(q, "tail_lines", 150))
+        ROUTE_API_TOKEN_MINT => forge_api.api_token_mint(mut s, auth, admin, body)
+        ROUTE_API_TOKEN_LIST => forge_api.api_token_list(mut s, auth, admin)
+        ROUTE_API_TOKEN_REVOKE => forge_api.api_token_revoke(mut s, auth, admin, std.num.parse_i64(owner) ?? 0, form_get(q, "cascade", "0") == "1")
+        ROUTE_API_CR_LIST | ROUTE_API_CR_ALL => forge_api.api_cr_list(mut s, auth, admin, owner, repo, form_get(q, "state", ""))
+        ROUTE_API_CR_GET => forge_api.api_cr_get(mut s, auth, admin, owner, repo, num)
+        ROUTE_API_CR_COMMENTS => forge_api.api_cr_comments(mut s, auth, admin, owner, repo, num, form_get(q, "unresolved_only", "") == "1")
+        ROUTE_API_QUEUE => forge_api.api_queue_status(mut s, auth, admin, owner, repo)
+        ROUTE_API_CR_UPSERT => forge_api.api_cr_upsert(mut s, auth, admin, owner, repo, body)
+        ROUTE_API_CR_DIFF => forge_api.api_cr_diff(mut s, auth, admin, owner, repo, num, form_i64(q, "rev", 0), form_i64(q, "base_rev", 0), form_get(q, "file", ""))
+        ROUTE_API_CR_REVIEW => forge_api.api_cr_review(mut s, auth, admin, owner, repo, num, body)
+        ROUTE_API_ENQUEUE => forge_api.api_queue_enqueue(mut s, auth, admin, owner, repo, num)
+        ROUTE_MCP => {
+            let response = forge_api.handle_mcp_request(mut s, forge_api.McpConfig { storage: cfg.forge_storage.clone(), admin_token: admin.clone() }, auth, body)
+            if response.body is .Text(data) && !finish_mcp_changes(mut s, cfg, body, data) {
+                return http.Response.text(500, "Could not complete repository or review setup.")
+            }
+            response
+        }
+        _ => http.Response.status(404)
+    }
+}
+
+priv fn install_created_hook(mut s: forge.ForgeStore, cfg: PortalConfig, data: str) -> bool needs { std.sys.Fs, netffi.RawNet } {
+    let created = std.json.decode<forge.Repo>(data) ?? return false
+    let found = s.get_repo_by_id(created.id) ?? return false
+    let .Some(repo) = found else { return false }
+    forge_http.install_proc_receive_hook(cfg.forge_storage.hooks_dir, repo.disk_path)
+}
+
+priv fn finish_mcp_changes(mut s: forge.ForgeStore, cfg: PortalConfig, body: str, data: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, netffi.RawNet, netffi.Transport } {
+    let input = std.json.Value.parse(body) ?? return true
+    let requests = if input.is_array() { input.len() } else { 1u64 }
+    let output = std.json.Value.parse(data) ?? return true
+    let index: u64 = 0
+    for i in 0..requests {
+        let call = if input.is_array() { input.at(i) ?? continue } else { input.clone() }
+        let method = (call.get("method") ?? std.json.Value.Null).as_str() ?? ""
+        let version = (call.get("jsonrpc") ?? std.json.Value.Null).as_str() ?? ""
+        if call.get_view("id").is_none() && !method.is_empty() && version == "2.0" { continue }
+        let result = if output.is_array() { output.at(index) ?? continue } else { output.clone() }
+        index += 1
+        if method != "tools/call" { continue }
+        let params = call.get("params") ?? continue
+        let name = (params.get("name") ?? continue).as_str() ?? continue
+        if name != "repo_create" && name != "ichor_flag_needs_spec_fix" { continue }
+        let payload = result.get("result") ?? continue
+        if (payload.get("isError") ?? continue).as_bool() ?? true { continue }
+        let part = (payload.get("content") ?? continue).at(0) ?? continue
+        let text = (part.get("text") ?? continue).as_str() ?? continue
+        if name == "repo_create" {
+            if !install_created_hook(mut s, cfg, text) { return false }
+        } else {
+            let cr = std.json.decode<forge.ChangeRequest>(text) ?? return false
+            let found = s.get_repo_by_id(cr.repo_id) ?? return false
+            let .Some(repo) = found else { return false }
+            let args = params.get("arguments") ?? return false
+            let reason = (args.get("reason") ?? return false).as_str() ?? return false
+            let ci = ci_control.CiStore.open_and_migrate(ci_file(cfg, "ci_control.db")) ?? return false
+            defer ci.close()
+            if !open_spec_review(mut s, mut ci, cfg, repo, cr, reason, std.sys.Clock.wall().ns / 1_000_000_000) { return false }
+        }
+    }
+    true
+}

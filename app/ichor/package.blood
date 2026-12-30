@@ -1,0 +1,26 @@
+Package {
+    name: "ichor"
+    version: "0.1.0"
+    entry: "ichor.main"
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "netffi", source: .Path { path: "../../pkg/netffi" }, allow_ffi: true }
+        Dep { name: "core", source: .Path { path: "../../pkg/core" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "github", source: .Path { path: "../../pkg/github" }, caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "providers", source: .Path { path: "../../pkg/providers" }, caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "cache", source: .Path { path: "../../pkg/cache" }, caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "images", source: .Path { path: "../../pkg/images" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "portal", source: .Path { path: "../../pkg/portal" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "forge", source: .Path { path: "../../pkg/forge" }, caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "forge_ci", source: .Path { path: "../../pkg/forge_ci" }, caps: [.Clock, .Fs, .Stdio, .Process], allow_ffi: true }
+        Dep { name: "forge_http", source: .Path { path: "../../pkg/forge_http" }, caps: [.Clock, .Env, .Fs, .Stdio, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "forge_cr", source: .Path { path: "../../pkg/forge_cr" }, caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "forge_api", source: .Path { path: "../../pkg/forge_api" }, caps: [.Clock, .Env, .Fs, .Stdio, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "ci_control", source: .Path { path: "../../pkg/ci_control" }, caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "ci_lang", source: .Path { path: "../../pkg/ci_lang" }, caps: [.Env, .Fs], allow_ffi: true }
+        Dep { name: "ci_exec", source: .Path { path: "../../pkg/ci_exec" }, caps: [.Fs], allow_ffi: true }
+        Dep { name: "ci_reviewer", source: .Path { path: "../../pkg/ci_reviewer" }, allow_ffi: true }
+        Dep { name: "ci_graph", source: .Path { path: "../../pkg/ci_graph" }, caps: [.Clock, .Env, .Fs, .Stdio], allow_ffi: true }
+    ]
+}

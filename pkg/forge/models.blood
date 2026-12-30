@@ -1,0 +1,168 @@
+namespace forge
+
+@derive(std.Show)
+pub enum Error {
+    Db { detail: str }
+    Invalid { detail: str }
+    Git { detail: str }
+    Io { detail: str }
+}
+
+@derive(std.Json)
+pub struct Repo {
+    pub id: str = ""
+    pub owner: str = ""
+    pub name: str = ""
+    pub description: str = ""
+    pub visibility: str = "private"
+    pub default_branch: str = "main"
+    pub mirror_url: str = ""
+    pub mirror_mode: str = "none"
+    pub mirror_branch_filter: str = ""
+    pub disable_github_actions: bool = false
+    pub merge_strategy: str = "ff"
+    pub disk_path: str = ""
+    pub created_at: i64 = 0
+    pub updated_at: i64 = 0
+}
+
+pub struct TokenRecord {
+    pub id: i64 = 0
+    pub parent_token_id: i64 = 0
+    pub token_hash: str = ""
+    pub token_prefix: str = ""
+    pub name: str = ""
+    pub kind: str = "pat"
+    pub scopes_json: str = "[]"
+    pub repos_json: str = "[]"
+    pub branch_prefix: str = ""
+    pub read_only: bool = false
+    pub expires_at: i64 = 0
+    pub revoked_at: i64 = 0
+    pub created_at: i64 = 0
+    pub last_used_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct ChangeRequest {
+    pub id: i64 = 0
+    pub repo_id: str = ""
+    pub number: i64 = 0
+    pub change_id: str = ""
+    pub stack_parent_id: i64 = 0
+    pub title: str = ""
+    pub body: str = ""
+    pub base_branch: str = "main"
+    pub head_branch: str = ""
+    pub state: str = "open"
+    pub current_rev: i64 = 1
+    pub author_kind: str = "human"
+    pub author_label: str = ""
+    pub author_token_id: i64 = 0
+    pub agent_run_id: str = ""
+    pub merged_sha: str = ""
+    pub merged_at: i64 = 0
+    pub created_at: i64 = 0
+    pub updated_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct CrRevision {
+    pub id: i64 = 0
+    pub cr_id: i64 = 0
+    pub rev_num: i64 = 0
+    pub commit_sha: str = ""
+    pub base_sha: str = ""
+    pub files_changed: i64 = 0
+    pub insertions: i64 = 0
+    pub deletions: i64 = 0
+    pub message: str = ""
+    pub created_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct CrVerdict {
+    pub id: i64 = 0
+    pub cr_id: i64 = 0
+    pub rev_num: i64 = 0
+    pub label: str = ""
+    pub score_bps: i64 = 0
+    pub state: str = "comment"
+    pub actor_kind: str = "human"
+    pub actor_label: str = ""
+    pub author_token_id: i64 = 0
+    pub summary: str = ""
+    pub created_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct CrComment {
+    pub id: i64 = 0
+    pub cr_id: i64 = 0
+    pub rev_num: i64 = 0
+    pub parent_id: i64 = 0
+    pub path: str = ""
+    pub side: str = ""
+    pub line_num: i64 = 0
+    pub hunk_id: str = ""
+    pub body: str = ""
+    pub actor_kind: str = "human"
+    pub actor_label: str = ""
+    pub resolved: bool = false
+    pub created_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct CheckRun {
+    pub id: i64 = 0
+    pub repo_id: str = ""
+    pub cr_id: i64 = 0
+    pub commit_sha: str = ""
+    pub context: str = ""
+    pub state: str = "queued"
+    pub exit_code: i64 = 0
+    pub duration_ms: i64 = 0
+    pub summary: str = ""
+    pub log_path: str = ""
+    pub log_tail: str = ""
+    pub target_url: str = ""
+    pub created_at: i64 = 0
+    pub updated_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct QueueEntry {
+    pub id: i64 = 0
+    pub repo_id: str = ""
+    pub cr_id: i64 = 0
+    pub rev_num: i64 = 0
+    pub position: i64 = 0
+    pub state: str = "queued"
+    pub batch_id: str = ""
+    pub base_sha: str = ""
+    pub test_sha: str = ""
+    pub error_tail: str = ""
+    pub enqueued_by: str = ""
+    pub enqueued_at: i64 = 0
+    pub started_at: i64 = 0
+    pub finished_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct LfsObject {
+    pub oid: str = ""
+    pub size_bytes: i64 = 0
+    pub created_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct AuditEvent {
+    pub id: i64 = 0
+    pub repo_id: str = ""
+    pub token_id: i64 = 0
+    pub actor_label: str = ""
+    pub action: str = ""
+    pub target: str = ""
+    pub meta_json: str = "{}"
+    pub created_at: i64 = 0
+}

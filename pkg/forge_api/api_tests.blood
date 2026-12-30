@@ -1,0 +1,593 @@
+namespace forge_api
+
+priv fn storage(root: str) -> forge.ForgeStorageConfig {
+    forge.ForgeStorageConfig { repos_dir: "$root/repos", logs_dir: "$root/logs", hooks_dir: "$root/hooks", lfs_dir: "$root/lfs" }
+}
+
+priv fn body(r: http.Response) -> str {
+    let .Text(text) = r.body else { return "" }
+    text.clone()
+}
+
+priv fn seed(repo: forge.Repo) -> str needs { netffi.RawNet } fails { forge.Error } {
+    let disk = repo.disk_path
+    let contents = git(disk, ["hash-object", "-w", "--stdin"], "one\ntwo\nthree\nfour\n")?.trim()
+    let yaml = "name: CI\nwhen:\n  events: [push]\n  branches: [main]\njobs:\n  build:\n    runs-on: [self-hosted, linux]\n    steps:\n      - blood test\n"
+    let blob = git(disk, ["hash-object", "-w", "--stdin"], yaml)?.trim()
+    let workflows = git(disk, ["mktree"], "100644 blob $blob\tci.yml\n")?.trim()
+    let dir = git(disk, ["mktree"], "040000 tree $workflows\tworkflows\n")?.trim()
+    let tree = git(disk, ["mktree"], "040000 tree $dir\t.ichor\n100644 blob $contents\tREADME.md\n")?.trim()
+    let who = "Tester <test@example.org> 1700000000 +0000"
+    let base = git(disk, ["hash-object", "-t", "commit", "-w", "--stdin"], "tree $dir\nauthor $who\ncommitter $who\n\nbase\n")?.trim()
+    let tip = git(disk, ["hash-object", "-t", "commit", "-w", "--stdin"], "tree $tree\nparent $base\nauthor $who\ncommitter $who\n\nbuild\n")?.trim()
+    let _ = git(disk, ["update-ref", "refs/heads/main", tip.clone()], "")?
+    let _ = git(disk, ["update-ref", "refs/heads/base", base], "")?
+    tip
+}
+
+test "ANSI CSI and OSC removal, bounded lines and raw log fallback" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        assert strip_ansi("a\x1b[2K\x1b[1;31mred\x1b[0m\x1b]0;hidden\x07b\x1b]8;;url\x1b\\link\x1b]8;;\x1b\\") == "aredblink"
+        assert strip_ansi("café\x1b[0m") == "café"
+        assert tail_lines("a\nb\nc\n", 2) == "b\nc\n"
+        assert tail_lines("a\nb\nc", 1) == "c"
+        assert tail_lines("", 0) == ""
+        let raw = ""
+        for i in 1..=160u64 { raw.push("\x1b[32mline-$i\x1b[0m\n") }
+        let (file, cached) = write_check_log(d.path(), "aa", 17, raw)
+        assert file == "${d.path()}/aa/17.log"
+        assert std.sys.Fs.read_text(file)? == raw
+        assert cached.starts_with("line-11\n") && !cached.contains("\x1b") && cached.lines().len() == 150
+        assert read_check_log_tail(file, cached, 160).starts_with("line-1\n")
+        assert read_check_log_tail(file, "", 0) == cached
+        assert read_check_log_tail("$file.missing", cached, 2) == "line-159\nline-160\n"
+    }
+}
+
+test "dispatch from a bare SHA queues the job once and binds its ephemeral token to one repo" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("forge.db")?)?
+        defer s.close()
+        let c = core.Store.open_memory()?
+        defer c.close()
+        let repo = forge.create_bare_repo(mut s, storage(d.path()), "dev", "ci", "", "private", "main")?
+        let sha = seed(repo)?
+        assert dispatch_repo_event_to_ci(mut s, mut c, repo, "push", "main", sha, 0, "skip").jobs_enqueued == 0
+        assert dispatch_repo_event_to_ci(mut s, mut c, repo, "push", "other", sha, 0, "").workflows_matched == 0
+        assert c.list_queued_jobs(5)?.is_empty() && s.list_tokens()?.is_empty()
+        let result = dispatch_repo_event_to_ci(mut s, mut c, repo, "push", "main", sha, 0, "")
+        assert result.workflows_matched == 1 && result.check_runs_created == 1 && result.jobs_enqueued == 1 && result.job_tokens_minted == 1
+        let checks = s.list_check_runs(repo.id, sha)?
+        assert checks.len() == 1 && checks[0].context == "CI/build" && checks[0].state == "pending"
+        let jobs = c.list_queued_jobs(10)?
+        assert jobs.len() == 1 && jobs[0].repo == "dev/ci" && jobs[0].labels_csv == "self-hosted,linux"
+        assert jobs[0].github_job_id == -checks[0].id && jobs[0].status == "queued"
+        assert dispatch_repo_event_to_ci(mut s, mut c, repo, "push", "main", sha, 0, "").jobs_enqueued == 0
+        let tokens = s.list_tokens()?
+        assert tokens.len() == 1 && tokens[0].read_only && tokens[0].kind == "agent"
+        assert tokens[0].name.contains("ICHOR_JOB_TOKEN") && tokens[0].expires_at - tokens[0].created_at >= 7199
+        assert std.json.decode<Vec<str>>(tokens[0].repos_json)? == [repo.id.clone()]
+        assert std.json.decode<Vec<str>>(tokens[0].scopes_json)? == ["git:read", "cache:rw", "check:write"]
+        assert !std.json.encode(jobs).contains("ich_agt_")
+    }
+}
+
+priv fn advance_main(repo: forge.Repo, message: str) -> str needs { netffi.RawNet } fails { forge.Error } {
+    let disk = repo.disk_path
+    let parent = git(disk, ["rev-parse", "refs/heads/main"], "")?.trim()
+    let tree = git(disk, ["rev-parse", "refs/heads/main^{tree}"], "")?.trim()
+    let who = "Tester <test@example.org> 1700000000 +0000"
+    let raw = "tree $tree\nparent $parent\nauthor $who\ncommitter $who\n\n$message\n"
+    let tip = git(disk, ["hash-object", "-t", "commit", "-w", "--stdin"], raw)?.trim()
+    let _ = git(disk, ["update-ref", "refs/heads/main", tip.clone(), parent], "")?
+    tip
+}
+
+test "local mirror preserves existing bare repositories in pull, push and both modes and audits attempts" {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let cfg = storage(d.path())
+        let a = forge.create_bare_repo(mut s, cfg, "dev", "a", "", "private", "main")?
+        let b = forge.create_bare_repo(mut s, cfg, "dev", "b", "", "private", "main")?
+        let _ = seed(a)?
+        a.mirror_url = b.disk_path.clone()
+        a.mirror_mode = "push"
+        let pushed = sync_repo_mirror(mut s, a, "")
+        assert pushed.ok && pushed.pushed_refs == ["refs/heads/main"] && pushed.skipped_refs == ["base"]
+        a.mirror_branch_filter = " base, other "
+        assert sync_repo_mirror(mut s, a, "").pushed_refs == ["refs/heads/base"]
+        assert forge.list_branches(b.disk_path)?.len() == 2
+        a.disable_github_actions = true
+        assert !sync_repo_mirror(mut s, a, "").ok
+        assert s.list_audit_events(a.id)?.len() == 3
+        let c = forge.create_bare_repo(mut s, cfg, "dev", "c", "", "private", "main")?
+        c.mirror_mode = "pull"
+        c.mirror_url = b.disk_path.clone()
+        let imported = sync_repo_mirror(mut s, c, "")
+        let refs = forge.list_branches(c.disk_path)?
+        assert imported.ok && refs.len() == 2
+        c.mirror_mode = "both"
+        let _ = advance_main(c, "one")?
+        let ahead = advance_main(c, "two")?
+        assert sync_repo_mirror(mut s, c, "").ok && s.list_audit_events(c.id)?.len() == 2
+        assert git(c.disk_path, ["rev-parse", "main"], "")?.trim() == ahead
+        assert git(b.disk_path, ["rev-parse", "main"], "")?.trim() == ahead
+        let left = advance_main(c, "local")?
+        let right = advance_main(b, "remote")?
+        let diverged = sync_repo_mirror(mut s, c, "")
+        assert !diverged.ok && diverged.message.contains("diverged: main")
+        assert git(c.disk_path, ["rev-parse", "main"], "")?.trim() == left
+        assert git(b.disk_path, ["rev-parse", "main"], "")?.trim() == right
+    }
+}
+
+test "REST public and scoped repository access, Basic auth, branch patch and line range" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let cfg = storage(d.path())
+        let basic = "Basic ${std.enc.base64_str(std.bytes.of_str("user:root"), .Standard)}"
+        let add = "{\"owner\":\"dev\",\"name\":\"pub\",\"visibility\":\"public\"}"
+        assert api_repo_create(mut s, cfg, "", "", add).status == 401
+        assert api_repo_create(mut s, cfg, basic, "root", add).status == 201
+        assert api_repo_create(mut s, cfg, basic, "root", "{\"owner\":\"dev\",\"name\":\"priv\"}").status == 201
+        let listed = api_repo_list(mut s, "", "root")
+        assert body(listed).contains("\"pub\"") && !body(listed).contains("\"priv\"")
+        let repo = s.get_repo("dev", "pub")? ?? forge.Repo {}
+        let sha = seed(repo)?
+        assert body(api_repo_read(mut s, "", "", "dev", "pub", "", "", 0, 0)).contains("README.md")
+        assert body(api_repo_read(mut s, "", "", "dev", "pub", ".ichor/workflows", sha, 0, 0)).contains("ci.yml")
+        let sliced = api_repo_read(mut s, "", "", "dev", "pub", "README.md", "main", 2, 3)
+        assert sliced.status == 200 && body(sliced).contains("two\\nthree") && !body(sliced).contains("four")
+        assert api_repo_read(mut s, "", "", "dev", "pub", "", "missing", 0, 0).status == 404
+        let patch = "{\"visibility\":\"private\",\"default_branch\":\"base\",\"merge_strategy\":\"squash\",\"mirror_mode\":\"push\",\"mirror_url\":\"https://github.com/dev/pub.git\",\"disable_github_actions\":true}"
+        assert api_repo_update(mut s, basic, "root", "dev", "pub", patch).status == 200
+        let updated = s.get_repo("dev", "pub")? ?? forge.Repo {}
+        assert updated.visibility == "private" && updated.merge_strategy == "squash" && updated.disable_github_actions
+        assert git(repo.disk_path, ["symbolic-ref", "HEAD"], "")?.trim() == "refs/heads/base"
+        assert !body(api_repo_list(mut s, "", "")).contains("\"pub\"")
+        assert api_repo_read(mut s, "", "", "dev", "pub", "", "", 0, 0).status != 200
+        assert api_repo_update(mut s, basic, "root", "dev", "pub", "{\"visibility\":\"invalid\"}").status == 400
+    }
+}
+
+test "REST token delegation, read-only denial, scoped check logs and cascade" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let cfg = storage(d.path())
+        let repo = forge.create_bare_repo(mut s, cfg, "dev", "a", "", "private", "main")?
+        let _ = forge.create_bare_repo(mut s, cfg, "dev", "b", "", "private", "main")?
+        let parent = api_token_mint(mut s, "Bearer root", "root", "{\"name\":\"writer\",\"scopes\":[\"git:read\",\"check:write\",\"token:mint\"],\"repos\":[\"${repo.id}\"]}")
+        assert parent.status == 201
+        let p = std.json.decode<std.json.Value>(body(parent))?
+        let key = field_text(p, "token")
+        let auth = "Bearer $key"
+        let child = api_token_mint(mut s, auth, "", "{\"name\":\"reader\",\"read_only\":true,\"scopes\":[\"git:read\"],\"repos\":[\"${repo.id}\"]}")
+        assert child.status == 201
+        let ro = field_text(std.json.decode<std.json.Value>(body(child))?, "token")
+        let read = "Bearer $ro"
+        let listed = body(api_token_list(mut s, "Bearer root", "root"))
+        assert !listed.contains("token_hash") && !listed.contains(key) && !listed.contains(ro)
+        assert api_token_mint(mut s, auth, "", "{\"name\":\"bad\",\"scopes\":[\"*\"],\"repos\":[\"*\"]}").status == 403
+        assert api_token_mint(mut s, read, "", "{}").status == 403
+        assert api_token_revoke(mut s, read, "", 1, true).status == 403
+        assert api_repo_create(mut s, cfg, read, "", "{}").status == 403
+        assert api_repo_update(mut s, read, "", "dev", "a", "{}").status == 403
+        assert api_check_report(mut s, cfg.logs_dir, read, "", "dev", "a", "abc", "{}").status == 403
+        let visible = body(api_repo_list(mut s, read, ""))
+        assert visible.contains("\"a\"") && !visible.contains("\"b\"")
+        let report = "{\"context\":\"ci\",\"state\":\"success\",\"log\":\"before\\n\\u001b[32mok\\u001b[0m\\n\"}"
+        assert api_check_report(mut s, cfg.logs_dir, auth, "", "dev", "a", "abc", report).status == 200
+        let again = "{\"context\":\"ci\",\"state\":\"success\",\"summary\":\"finished\"}"
+        assert api_check_report(mut s, cfg.logs_dir, auth, "", "dev", "a", "abc", again).status == 200
+        let runs = s.list_check_runs(repo.id, "abc")?
+        assert runs.len() == 1 && runs[0].log_tail == "before\nok\n"
+        assert std.sys.Fs.read_text(runs[0].log_path)?.contains("\x1b")
+        assert body(api_check_list(mut s, read, "", "dev", "a", "abc")).contains("success")
+        let log = api_check_log(mut s, read, "", "dev", "a", runs[0].id, 1)
+        assert log.status == 200 && body(log).contains("ok") && !body(log).contains("before")
+        assert api_check_log(mut s, "Bearer root", "root", "dev", "b", runs[0].id, 1).status == 404
+        assert api_token_revoke(mut s, "Bearer root", "root", field_num(p, "id"), true).status == 200
+        assert api_repo_list(mut s, read, "").status == 401
+    }
+}
+
+priv fn call(mut s: forge.ForgeStore, cfg: McpConfig, auth: str, tool: str, args: str) -> str needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args}}"
+    body(handle_mcp_request(mut s, cfg, auth, req))
+}
+
+test "MCP initializes, lists eighteen tools, filters writes, reads repository contents and tails checks" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let cfg = McpConfig { storage: storage(d.path()), admin_token: "root" }
+        let admin = "Bearer root"
+        let init = body(handle_mcp_request(mut s, cfg, admin, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"initialize\"}"))
+        assert init.contains("2025-03-26") && init.contains("ichor-forge") && init.contains("\"id\":6")
+        assert handle_mcp_request(mut s, cfg, admin, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").status == 202
+        assert body(handle_mcp_request(mut s, cfg, admin, "{")).contains("-32700")
+        let list = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/list\"}"
+        let all = body(handle_mcp_request(mut s, cfg, admin, list))
+        let tools = std.json.decode<std.json.Value>(all)?.get("result")?.get("tools")?
+        assert (try tools.at(17)).is_ok() && (try tools.at(18)).is_err()
+        let args = "{\"owner\":\"dev\",\"name\":\"test\"}"
+        let added = call(mut s, cfg, admin, "repo_create", args)
+        assert added.contains("\"isError\":false") && added.contains("\"id\":\"a\"")
+        let repo = s.get_repo("dev", "test")? ?? forge.Repo {}
+        let _ = seed(repo)?
+        let update = "{\"owner\":\"dev\",\"repo\":\"test\",\"description\":\"updated\"}"
+        assert call(mut s, cfg, admin, "repo_update", update).contains("updated")
+        let minted = call(mut s, cfg, admin, "token_mint", "{\"name\":\"new\",\"scopes\":[\"git:read\"],\"repos\":[\"*\"]}")
+        assert minted.contains("ich_pat_") && !minted.contains("token_hash")
+        let (_, key) = forge.mint_token(mut s, forge.TokenSpec { name: "reader", read_only: true, repos_json: "[\"*\"]", scopes_json: "[\"*\"]" })?
+        let read = "Bearer $key"
+        let limited = body(handle_mcp_request(mut s, cfg, read, list))
+        for tool in ["repo_create", "repo_update", "cr_upsert", "cr_review", "queue_enqueue", "token_mint", "ichor_speculative_verify", "ichor_verify_cancel", "ichor_flag_needs_spec_fix"] {
+            assert all.contains(tool) && !limited.contains(tool)
+            let denied = call(mut s, cfg, read, tool, args)
+            assert denied.contains("read-only token cannot invoke write tool") && denied.contains("\"isError\":true")
+        }
+        assert limited.contains("repo_read") && limited.contains("check_log")
+        assert call(mut s, cfg, read, "repo_read", "{\"owner\":\"dev\",\"repo\":\"test\",\"path\":\"README.md\"}").contains("three")
+        let report = "{\"context\":\"ci\",\"state\":\"success\",\"log\":\"\\u001b[31mworked\\u001b[0m\"}"
+        assert api_check_report(mut s, cfg.storage.logs_dir, admin, "root", "dev", "test", "abc", report).status == 200
+        let check = call(mut s, cfg, read, "check_status", "{\"owner\":\"dev\",\"repo\":\"test\",\"sha\":\"abc\"}")
+        assert check.contains("success")
+        let log = call(mut s, cfg, read, "check_log", "{\"owner\":\"dev\",\"repo\":\"test\",\"check_id\":1}")
+        assert log.contains("worked") && !log.contains("001b")
+        cfg.read_only_server = true
+        assert !body(handle_mcp_request(mut s, cfg, admin, list)).contains("repo_create")
+        assert call(mut s, cfg, admin, "repo_create", args).contains("read-only token cannot invoke write tool")
+    }
+}
+
+test "MCP change hooks use real revisions, diffs, reviews and queue records" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let cfg = McpConfig { storage: storage(d.path()), admin_token: "root" }
+        let repo = forge.create_bare_repo(mut s, cfg.storage, "dev", "test", "", "private", "main")?
+        let _ = seed(repo)?
+        let admin = "Bearer root"
+        let args = "{\"owner\":\"dev\",\"repo\":\"test\",\"number\":1}"
+        let upsert = "{\"owner\":\"dev\",\"repo\":\"test\",\"title\":\"Build\",\"base_branch\":\"base\",\"head_branch\":\"main\",\"change_id\":\"I1\"}"
+        assert call(mut s, cfg, admin, "cr_upsert", upsert).contains("\"isError\":false")
+        assert call(mut s, cfg, admin, "cr_upsert", upsert).contains("\"isError\":false")
+        assert s.list_crs(repo.id)?.len() == 1 && s.list_revisions(1)?.len() == 1
+        assert call(mut s, cfg, admin, "cr_diff", args).contains("+three")
+        let review = "{\"owner\":\"dev\",\"repo\":\"test\",\"number\":1,\"state\":\"approve\",\"summary\":\"LGTM\"}"
+        assert call(mut s, cfg, admin, "cr_review", review).contains("\"isError\":false")
+        assert call(mut s, cfg, admin, "queue_enqueue", args).contains("\"isError\":false")
+        assert body(api_queue_status(mut s, admin, "root", "dev", "test")).contains("queued")
+        assert body(api_cr_get(mut s, admin, "root", "dev", "test", 1)).contains("LGTM")
+        assert body(api_cr_list(mut s, admin, "root", "", "", "open")).contains("Build")
+        assert !body(api_cr_list(mut s, "", "", "", "", "")).contains("Build")
+        let _ = s.create_comment(forge.CrComment { cr_id: 1, rev_num: 1, body: "first" })?
+        let _ = s.create_comment(forge.CrComment { cr_id: 1, rev_num: 1, body: "done", resolved: true })?
+        let comments = body(api_cr_comments(mut s, admin, "root", "dev", "test", 1, true))
+        assert comments.contains("first") && !comments.contains("done")
+        assert call(mut s, cfg, admin, "cr_list", "{}").contains("Build")
+        assert call(mut s, cfg, admin, "cr_get", args).contains("LGTM")
+        assert call(mut s, cfg, admin, "cr_comments", args).contains("first")
+    }
+}
+
+test "only admin can delete a repository, and a mismatched path leaves both repositories intact" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let cfg = storage(d.path())
+        let repo = forge.create_bare_repo(mut s, cfg, "dev", "remove", "", "private", "main")?
+        let keep = forge.create_bare_repo(mut s, cfg, "dev", "keep", "", "private", "main")?
+        let _ = seed(repo)?
+        assert api_repo_delete(mut s, "", "root", "dev", "remove").status == 403
+        assert api_repo_delete(mut s, "Bearer other", "root", "dev", "remove").status == 403
+        s.create_repo(forge.Repo { id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", name: "mismatch", disk_path: keep.disk_path.clone(), ..repo.clone() })?
+        assert api_repo_delete(mut s, "Bearer root", "root", "dev", "mismatch").status == 400
+        assert s.get_repo("dev", "mismatch")?.is_some()
+        assert s.get_repo("dev", "remove")?.is_some() && std.sys.Fs.exists(repo.disk_path)?
+        assert api_repo_delete(mut s, "Bearer root", "root", "dev", "remove").status == 204
+        assert !std.sys.Fs.exists(repo.disk_path)? && s.get_repo("dev", "remove")?.is_none()
+        assert std.sys.Fs.exists(keep.disk_path)? && s.get_repo("dev", "keep")?.is_some()
+        assert api_repo_delete(mut s, "Bearer root", "root", "dev", "remove").status == 404
+    }
+}
+
+priv fn seed_pointer(repo: forge.Repo, oid: str, size: i64) needs { netffi.RawNet } fails { forge.Error } {
+    let disk = repo.disk_path
+    let text = "version https://git-lfs.github.com/spec/v1\noid sha256:$oid\nsize $size\n"
+    let blob = git(disk, ["hash-object", "-w", "--stdin"], text)?.trim()
+    let tree = git(disk, ["mktree"], "100644 blob $blob\tasset.bin\n")?.trim()
+    let who = "Tester <test@example.org> 1700000000 +0000"
+    let tip = git(disk, ["hash-object", "-t", "commit", "-w", "--stdin"], "tree $tree\nauthor $who\ncommitter $who\n\nasset\n")?.trim()
+    let _ = git(disk, ["update-ref", "refs/heads/release", tip], "")?
+}
+
+layer FakeLfs(payload: str, oid: str): netffi.Transport {
+    fn request(method: str, url: str, headers_nl: str, body: str, timeout_ms: u64) -> netffi.HttpReply fails { netffi.Error } {
+        if method == "POST" {
+            assert url == "https://github.com/dev/files.git/info/lfs/objects/batch"
+            assert headers_nl.contains("Authorization: Basic ") && headers_nl.contains("application/vnd.git-lfs+json")
+            assert body.contains("\"operation\":\"download\"") && body.contains(oid) && body.contains("\"size\":18")
+            let action = "{\"href\":\"https://assets.example.test/file\",\"header\":{\"Authorization\":\"Bearer signed\"}}"
+            let data = "{\"objects\":[{\"oid\":\"$oid\",\"size\":18,\"actions\":{\"download\":$action}}]}"
+            return netffi.HttpReply { status: 200, headers: "", body: data }
+        }
+        assert method == "GET" && url == "https://assets.example.test/file"
+        assert headers_nl.contains("Authorization: Bearer signed") && !headers_nl.contains("Basic ")
+        netffi.HttpReply { status: 200, headers: "", body: payload.clone() }
+    }
+}
+
+test "LFS batch download verifies bytes before linking and skips linked objects" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let cfg = storage(d.path())
+        let repo = forge.create_bare_repo(mut s, cfg, "dev", "files", "", "private", "main")?
+        let data = "lfs object payload"
+        let oid = netffi.sha256_hex(std.bytes.of_str(data))?
+        seed_pointer(repo, oid, 18)?
+        provide { FakeLfs("bad object payload", oid.clone()) } {
+            let (count, err) = import_lfs_objects(mut s, cfg, repo, "https://github.com/dev/files.git", "key")
+            assert count == 0 && !err.is_empty() && s.get_repo_lfs_object(repo.id, oid)?.is_none()
+        }
+        provide { FakeLfs(data.clone(), oid.clone()) } {
+            let (count, err) = import_lfs_objects(mut s, cfg, repo, "https://github.com/dev/files", "key")
+            assert count == 1 && err.is_empty()
+            let file = forge.lfs_get_object_path(mut s, cfg, repo.id, oid)? ?? ""
+            assert std.sys.Fs.read(file)? == std.bytes.of_str(data)
+            let batch = forge.handle_lfs_batch_json(mut s, cfg, repo, "https://forge.test", "", "download",
+                [forge.LfsBatchObject { oid: oid.clone(), size: 18 }])?
+            assert batch.contains("/dev/files.git/info/lfs/objects/$oid")
+            let (again, reason) = import_lfs_objects(mut s, cfg, repo, "https://unused.test", "")
+            assert again == 0 && reason.is_empty()
+        }
+    }
+}
+
+test "storage aware mirror hydrates binary disk LFS on pull and both" {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let cfg = storage(d.path())
+        let source = forge.create_bare_repo(mut s, cfg, "dev", "upstream", "", "private", "main")?
+        let data: Vec<u8> = [0, 255, 127, 128]
+        let oid = netffi.sha256_hex(data)?
+        seed_pointer(source, oid, 4)?
+        let dir = "${source.disk_path}/lfs/objects/${oid[0..2]}/${oid[2..4]}"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write("$dir/$oid", data)?
+        for mode in ["pull", "both"] {
+            let repo = forge.create_bare_repo(mut s, cfg, "dev", mode, "", "private", "main")?
+            repo.mirror_mode = mode.clone()
+            repo.mirror_url = "file://${source.disk_path}"
+            assert sync_repo_mirror_with_storage(mut s, cfg, repo, "").ok
+            let file = forge.lfs_get_object_path(mut s, cfg, repo.id, oid)? ?? ""
+            assert std.sys.Fs.read(file)? == data
+        }
+    }
+}
+
+test "LFS scan retains historical pointers, skips oversized and tag only data, and surfaces unreadable repos" {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let cfg = storage(d.path())
+        let repo = forge.create_bare_repo(mut s, cfg, "dev", "history", "", "private", "main")?
+        let disk = repo.disk_path
+        let oid = netffi.sha256_hex(std.bytes.of_str("history"))?
+        let other = netffi.sha256_hex(std.bytes.of_str("exclude"))?
+        seed_pointer(repo, other, 7)?
+        let _ = git(disk, ["tag", "only", "release"], "")?
+        seed_pointer(repo, oid, 7)?
+        let parent = git(disk, ["rev-parse", "release"], "")?.trim()
+        let text = "version https://git-lfs.github.com/spec/v1\noid sha256:$other\nsize 7\n"
+        let large = git(disk, ["hash-object", "-w", "--stdin"], "$text$text$text$text$text")?.trim()
+        let malformed = git(disk, ["hash-object", "-w", "--stdin"], text.replace("sha256:", "sha256:z"))?.trim()
+        let tree = git(disk, ["mktree"], "100644 blob $large\tlarge.bin\n100644 blob $malformed\tmalformed\n")?.trim()
+        let who = "Tester <test@example.org> 1700000000 +0000"
+        let raw = "tree $tree\nparent $parent\nauthor $who\ncommitter $who\n\nremove asset\n"
+        let tip = git(disk, ["hash-object", "-t", "commit", "-w", "--stdin"], raw)?.trim()
+        let _ = git(disk, ["update-ref", "refs/heads/release", tip], "")?
+        let found = forge_ci.scan_lfs_pointers(disk)
+        assert found.len() == 1
+        let (actual, size) = found[0]
+        assert actual == oid && size == 7
+        let missing = forge.Repo { disk_path: d.join("missing.git")?, ..repo.clone() }
+        let (count, reason) = import_lfs_objects(mut s, cfg, missing, disk, "")
+        assert count == 0 && reason.contains("scan")
+    }
+}
+
+priv fn tool_data(raw: str) -> std.json.Value {
+    let envelope = std.json.Value.parse(raw) ?? return .Null
+    let result = envelope.get("result") ?? return .Null
+    let items = result.get("content") ?? return .Null
+    let first = items.at(0) ?? return .Null
+    std.json.Value.parse(field_text(first, "text")) ?? .Null
+}
+
+test "MCP verification matches Git tree, coalesces independent calls, cancels by subscriber and reuses successful results" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let db = d.join("db")?
+        let s = forge.ForgeStore.open_and_migrate(db)?
+        defer s.close()
+        let cfg = McpConfig { storage: storage(d.path()), admin_token: "root" }
+        let repo = forge.create_bare_repo(mut s, cfg.storage, "dev", "test", "", "private", "main")?
+        let _ = seed(repo)?
+        let base = git(repo.disk_path, ["rev-parse", "main^{tree}"], "")?.trim()
+        let blob = git(repo.disk_path, ["hash-object", "-w", "--stdin"], "hello")?.trim()
+        let sub = git(repo.disk_path, ["mktree"], "100644 blob $blob\tfile.txt\n")?.trim()
+        let expected = git(repo.disk_path, ["mktree"], "040000 tree $sub\tdir\n100644 blob $blob\ttop.txt\n")?.trim()
+        let args = "{\"owner\":\"dev\",\"repo\":\"test\",\"base_tree_sha\":\"$base\",\"overlay_entries\":[[\"top.txt\",\"hello\"],[\"dir/file.txt\",\"hello\"]],\"deleted_paths\":[\"README.md\",\".ichor/workflows/ci.yml\"],\"env_hash\":\"env\",\"command\":\"check\",\"target_id\":\"unit\"}"
+        let admin = "Bearer root"
+        let first = tool_data(call(mut s, cfg, admin, "ichor_speculative_verify", args))
+        let id = field_text(first, "flight_id")
+        let sub_id = field_text(first, "sub_id")
+        assert !id.is_empty() && !sub_id.is_empty() && field_text(first, "effective_tree_sha") == expected
+        assert !field_text(first, "action_key").is_empty() && first.get("joined_existing")?.as_bool() == .Some(false)
+        let second_store = forge.ForgeStore.open(db)?
+        defer second_store.close()
+        let (_, key) = forge.mint_token(mut s, forge.TokenSpec { name: "worker", kind: "agent", repos_json: "[\"*\"]", scopes_json: "[\"git:read\",\"cr:write\"]" })?
+        let auth = "Bearer $key"
+        let second = tool_data(call(mut second_store, cfg, auth, "ichor_speculative_verify", args.replace("top.txt", "tmp").replace("dir/file.txt", "top.txt").replace("tmp", "dir/file.txt")))
+        assert field_text(second, "flight_id") == id && second.get("joined_existing")?.as_bool() == .Some(true) && field_text(second, "sub_id") != sub_id
+        let cancel = "{\"sub_id\":\"$sub_id\"}"
+        assert call(mut s, cfg, auth, "ichor_verify_cancel", cancel).contains("\"isError\":true")
+        assert call(mut s, cfg, admin, "ichor_verify_cancel", cancel).contains("\"isError\":false")
+        let query = "{\"flight_id\":\"$id\"}"
+        let pending = tool_data(call(mut s, cfg, auth, "ichor_verify_status", query))
+        assert field_text(pending, "state") == "queued" && field_num(pending, "subscribers") == 1
+        let report = "{\"context\":\"ichor/verify/$id\",\"state\":\"success\",\"log\":\"\\u001b[31mworked\\u001b[0m\"}"
+        assert api_check_report(mut s, cfg.storage.logs_dir, admin, "root", "dev", "test", expected, report).status == 200
+        let finished = tool_data(call(mut s, cfg, auth, "ichor_verify_status", query))
+        assert field_text(finished, "state") == "success" && field_text(finished, "log_tail") == "worked"
+        let long_log = report.replace("worked", "${std.text.repeat("x", 5000)}worked")
+        assert api_check_report(mut s, cfg.storage.logs_dir, admin, "root", "dev", "test", expected, long_log).status == 200
+        let bounded = field_text(tool_data(call(mut s, cfg, auth, "ichor_verify_status", query)), "log_tail")
+        assert bounded.len() == 4096 && bounded.ends_with("worked")
+        let cached = tool_data(call(mut s, cfg, auth, "ichor_speculative_verify", args))
+        assert cached.get("cache_hit")?.as_bool() == .Some(true) && field_text(cached, "flight_id") == id
+        assert call(mut s, cfg, admin, "ichor_speculative_verify", args.replace("top.txt", "../outside")).contains("\"isError\":true")
+        assert compute_effective_tree_sha(base, [], []) == base
+        assert effective_tree_in(repo.disk_path, base, [("top.txt", blob.clone()), ("dir/file.txt", "hello")], [".ichor", "README.md"]) == expected
+    }
+}
+
+test "MCP cancellation reaps expired flights and bounds completed history without losing active work" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let cfg = McpConfig { storage: storage(d.path()), admin_token: "root" }
+        let repo = forge.create_bare_repo(mut s, cfg.storage, "dev", "test", "", "private", "main")?
+        let _ = seed(repo)?
+        let base = git(repo.disk_path, ["rev-parse", "main^{tree}"], "")?.trim()
+        let args = "{\"owner\":\"dev\",\"repo\":\"test\",\"base_tree_sha\":\"$base\",\"overlay_entries\":[],\"deleted_paths\":[],\"env_hash\":\"env\",\"command\":\"check\",\"target_id\":\"unit\"}"
+        let admin = "Bearer root"
+        let started = tool_data(call(mut s, cfg, admin, "ichor_speculative_verify", args))
+        let sub = field_text(started, "sub_id")
+        let file = "${cfg.storage.logs_dir}/verify.json"
+        let records = std.json.decode<Vec<Verification>>(std.sys.Fs.read_text(file)?)?
+        let sample = records[0].clone()
+        for i in 0..130u64 {
+            let rec = sample.clone()
+            let id = "done-$i"
+            rec.spec.target_id = id.clone()
+            rec.flight.action_key = ci_exec.compute_action_key(rec.spec)
+            rec.flight.flight_id = id.clone()
+            rec.flight.subscribers[0].sub_id = id.clone()
+            let _ = s.create_check_run(forge.CheckRun { repo_id: repo.id.clone(), commit_sha: base.clone(), context: "ichor/verify/$id", state: "success" })?
+            records.push(rec)
+        }
+        for state in ["expired", "cancelled", "grace", "running"] {
+            let rec = sample.clone()
+            rec.flight.flight_id = state.clone()
+            rec.flight.action_key = state.clone()
+            rec.flight.subscribers[0].sub_id = state.clone()
+            if state == "expired" || state == "grace" {
+                rec.flight.subscribers.clear()
+                rec.flight.grace_until_ts = if state == "expired" { 1 } else { now_seconds() + 600 }
+            } else { rec.flight.state = state.clone() }
+            records.push(rec)
+        }
+        std.sys.Fs.write_atomic(file, std.json.encode(records))?
+        assert call(mut s, cfg, admin, "ichor_verify_cancel", "{\"sub_id\":\"$sub\"}").contains("\"isError\":false")
+        let saved = std.json.decode<Vec<Verification>>(std.sys.Fs.read_text(file)?)?
+        assert saved.len() == 131
+        let ids = saved.map { rec => rec.flight.flight_id.clone() }
+        for id in ["expired", "cancelled", "done-0", "done-1"] { assert !ids.contains(id) }
+        for id in ["grace", "running", "done-2", "done-129", field_text(started, "flight_id")] { assert ids.contains(id) }
+        let cached = tool_data(call(mut s, cfg, admin, "ichor_speculative_verify", args.replace("unit", "done-129")))
+        assert cached.get("cache_hit")?.as_bool() == .Some(true) && field_text(cached, "flight_id") == "done-129"
+        let resumed = tool_data(call(mut s, cfg, admin, "ichor_speculative_verify", args))
+        assert resumed.get("joined_existing")?.as_bool() == .Some(true) && field_text(resumed, "flight_id") == field_text(started, "flight_id")
+    }
+}
+
+test "MCP spec fix attribution follows admin PAT and agent credentials independently of token names" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let cfg = McpConfig { storage: storage(d.path()), admin_token: "root" }
+        let repo = forge.create_bare_repo(mut s, cfg.storage, "dev", "test", "", "private", "main")?
+        let tip = seed(repo)?
+        let number: i64 = 0
+        for kind in ["admin", "pat", "agent"] {
+            number += 1
+            let label = if kind == "pat" { "owner" } else { "admin" }
+            let auth = "Bearer root"
+            if kind != "admin" {
+                let (_, key) = forge.mint_token(mut s, forge.TokenSpec { name: label.clone(), kind: kind.clone(), repos_json: "[\"*\"]", scopes_json: "[\"cr:write\"]" })?
+                auth = "Bearer $key"
+            }
+            let id = s.create_cr(forge.ChangeRequest { repo_id: repo.id.clone(), number, head_branch: "topic", change_id: "I$number" })?
+            let _ = s.create_revision(forge.CrRevision { cr_id: id, rev_num: 1, commit_sha: tip.clone() })?
+            let flag = "{\"owner\":\"dev\",\"repo\":\"test\",\"cr_number\":$number,\"reason\":\"contradiction\"}"
+            assert call(mut s, cfg, auth, "ichor_flag_needs_spec_fix", flag).contains("needs_spec_fix")
+            let comments = s.list_comments(id)?
+            let expected = if kind == "agent" { "agent" } else { "human" }
+            assert comments.len() == 1 && comments[0].actor_label == label && comments[0].actor_kind == expected
+        }
+    }
+}
+
+test "MCP agent flags a contradictory specification and fetches only matching parked diagnostics" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let cfg = McpConfig { storage: storage(d.path()), admin_token: "root" }
+        let repo = forge.create_bare_repo(mut s, cfg.storage, "dev", "test", "", "private", "main")?
+        let tip = seed(repo)?
+        let (_, key) = forge.mint_token(mut s, forge.TokenSpec { name: "agent", kind: "agent", repos_json: "[\"${repo.id}\"]", scopes_json: "[\"cr:write\",\"check:read\"]" })?
+        let auth = "Bearer $key"
+        let args = "{\"owner\":\"dev\",\"repo\":\"test\",\"head_branch\":\"main\",\"base_branch\":\"base\"}"
+        assert call(mut s, cfg, auth, "cr_upsert", args).contains("\"isError\":false")
+        let flag = "{\"owner\":\"dev\",\"repo\":\"test\",\"cr_number\":1,\"reason\":\"contradictory test\"}"
+        assert call(mut s, cfg, auth, "ichor_flag_needs_spec_fix", flag).contains("needs_spec_fix")
+        assert s.list_comments(1)?.len() == 1 && s.list_audit_events(repo.id)?.len() == 1
+        let parked = "refs/ichor/parked/xyz/3"
+        let _ = git(repo.disk_path, ["update-ref", parked.clone(), tip.clone()], "")?
+        let dir = "${repo.disk_path}/ichor-diagnostics"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic("$dir/xyz-3.json", "{\"repo_id\":\"${repo.id}\",\"parked_ref\":\"$parked\",\"new_oid\":\"$tip\",\"errors\":[\"SQL approval required\"]}")?
+        let query = "{\"owner\":\"dev\",\"repo\":\"test\",\"parked_ref\":\"$parked\"}"
+        assert call(mut s, cfg, auth, "ichor_ci_diagnostics", query).contains("SQL approval required")
+        assert call(mut s, cfg, auth, "ichor_ci_diagnostics", query.replace("xyz", "..")).contains("\"isError\":true")
+        assert call(mut s, cfg, "", "ichor_ci_diagnostics", query).contains("\"isError\":true")
+        assert check_cr_test_hygiene("+++ b/test_case.py\n@@ -0,0 +1,2 @@\n+def test_case():\n+    assert True\n").flagged
+    }
+}

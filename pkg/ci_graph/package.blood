@@ -1,0 +1,11 @@
+Package {
+    name: "ci_graph"
+    version: "0.1.0"
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "netffi", source: .Path { path: "../netffi" }, allow_ffi: true }
+        Dep { name: "ci_lang", source: .Path { path: "../ci_lang" }, caps: [.Env, .Fs], allow_ffi: true }
+        Dep { name: "ci_control", source: .Path { path: "../ci_control" }, caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
+    ]
+}

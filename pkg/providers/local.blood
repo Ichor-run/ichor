@@ -1,0 +1,53 @@
+namespace providers
+
+@derive(std.Json)
+pub struct LocalDispatchRequest {
+    pub runner_id: str
+    pub runner_name: str
+    pub jit_config: str
+    pub cache_url: str
+    pub cache_token: str
+    pub job_id: i64
+    pub repo: str
+}
+
+@derive(std.Json)
+pub struct LocalStopRequest {
+    pub runner_id: str
+}
+
+/// Dispatches an ephemeral job to a local `ichor-agent`.
+pub fn dispatch_local(node: core.LocalNode, spec: LaunchSpec) -> LaunchResult needs { netffi.Transport } fails { Error } {
+    let url = "${node.endpoint}/dispatch"
+    let payload = LocalDispatchRequest {
+        runner_id: spec.runner_id.clone(),
+        runner_name: spec.runner_name.clone(),
+        jit_config: spec.jit_config.clone(),
+        cache_url: spec.cache_url.clone(),
+        cache_token: spec.cache_token.clone(),
+        job_id: spec.job_id,
+        repo: spec.repo.clone(),
+    }
+    let body = std.json.encode(payload)
+    let hdrs = "Content-Type: application/json"
+    let reply = netffi.Transport.request("POST", url, hdrs, body, 10_000) catch {
+        _ => fail Error.Http { status: 0, detail: "failed to reach local node agent ${node.name}" }
+    }
+    if reply.status < 200 || reply.status >= 300 {
+        fail Error.Http { status: reply.status, detail: reply.body }
+    }
+    let ext = "local:${node.id}:${spec.runner_id}"
+    LaunchResult { external_id: ext, target_note: node.name.clone() }
+}
+
+/// Stops an active runner process/container on a local node agent.
+pub fn stop_local(node: core.LocalNode, runner_id: str) needs { netffi.Transport } fails { Error } {
+    let url = "${node.endpoint}/stop"
+    let body = std.json.encode(LocalStopRequest { runner_id: runner_id.clone() })
+    let reply = netffi.Transport.request("POST", url, "Content-Type: application/json", body, 10_000) catch {
+        _ => fail Error.Http { status: 0, detail: "failed to stop runner on ${node.name}" }
+    }
+    if reply.status >= 400 && reply.status != 404 {
+        fail Error.Http { status: reply.status, detail: reply.body }
+    }
+}

@@ -1,0 +1,419 @@
+namespace forge_api
+
+pub struct McpConfig {
+    pub storage: forge.ForgeStorageConfig
+    pub admin_token: str
+    pub read_only_server: bool = false
+}
+
+priv struct Tool {
+    name: str
+    description: str
+    required: Vec<str> = []
+    optional: Vec<str> = []
+    write: bool = false
+}
+
+priv fn catalog() -> Vec<Tool> {
+    let settings: Vec<str> = ["visibility", "description", "default_branch", "merge_strategy", "mirror_url",
+        "mirror_mode", "mirror_branch_filter", "disable_github_actions"]
+    [
+        Tool { name: "repo_create", description: "Create a bare repository, private by default.", write: true,
+            required: ["owner", "name"], optional: settings.clone() },
+        Tool { name: "repo_update", description: "Update visibility, default branch, merge strategy or mirroring.", write: true,
+            required: ["owner", "repo"], optional: settings },
+        Tool { name: "repo_read", description: "List a directory or read a file with an inclusive, one-based line range.",
+            required: ["owner", "repo"], optional: ["path", "ref", "start_line", "end_line"] },
+        Tool { name: "cr_list", description: "List visible changes globally or by repository. Filter by open, merged or closed.",
+            optional: ["owner", "repo", "state"] },
+        Tool { name: "cr_upsert", description: "Create or revise a change from a head branch.", write: true,
+            required: ["owner", "repo", "head_branch"], optional: ["change_id", "base_branch", "title", "body", "stack_parent_number", "agent_run_id"] },
+        Tool { name: "cr_get", description: "Read a change, revisions, reviews, checks and queue entry.",
+            required: ["owner", "repo", "number"] },
+        Tool { name: "cr_diff", description: "Get the structured and unified diff for a change revision, defaulting to the current revision.",
+            required: ["owner", "repo", "number"], optional: ["rev_num", "rev", "base_rev", "file", "path"] },
+        Tool { name: "cr_comments", description: "Read review comments, optionally unresolved only.",
+            required: ["owner", "repo", "number"], optional: ["unresolved_only"] },
+        Tool { name: "cr_review", description: "Submit an approve, changes_requested or comment verdict.", write: true,
+            required: ["owner", "repo", "number", "state"], optional: ["rev_num", "summary", "label", "score_bps", "comments"] },
+        Tool { name: "check_status", description: "List check runs for a commit.", required: ["owner", "repo", "sha"] },
+        Tool { name: "check_log", description: "Read the ANSI-free tail of a check log, defaulting to 150 lines.",
+            required: ["owner", "repo", "check_id"], optional: ["tail_lines"] },
+        Tool { name: "queue_enqueue", description: "Queue an open change at its current revision.", write: true,
+            required: ["owner", "repo", "number"] },
+        Tool { name: "token_mint", description: "Mint a scoped pat or agent token. Use repository IDs and Unix seconds for expiry.", write: true,
+            required: ["name", "scopes", "repos"], optional: ["kind", "branch_prefix", "read_only", "expires_at"] },
+        Tool { name: "ichor_speculative_verify", description: "Queue or join a pre-push verification of a Git tree.", write: true,
+            required: ["owner", "repo", "base_tree_sha", "overlay_entries", "deleted_paths", "env_hash", "command", "target_id"] },
+        Tool { name: "ichor_verify_status", description: "Read verification progress, outcome and log tail.", required: ["flight_id"] },
+        Tool { name: "ichor_verify_cancel", description: "Release your subscription to a verification.", write: true, required: ["sub_id"] },
+        Tool { name: "ichor_flag_needs_spec_fix", description: "Flag an open change whose required tests contradict the specification.", write: true,
+            required: ["owner", "repo", "cr_number", "reason"] },
+        Tool { name: "ichor_ci_diagnostics", description: "Read push gate diagnostics for a parked commit.", required: ["owner", "repo", "parked_ref"] },
+    ]
+}
+
+priv fn schema_property(key: str) -> str {
+    match key {
+        "overlay_entries" => r#"{"type":"array","items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string"},"description":"Relative path and file contents or existing Git blob ID."}}"#
+        "repos" | "scopes" | "deleted_paths" => "{\"type\":\"array\",\"items\":{\"type\":\"string\"}}"
+        "disable_github_actions" | "read_only" | "unresolved_only" => "{\"type\":\"boolean\"}"
+        "cr_number" | "number" | "check_id" | "rev_num" | "rev" | "stack_parent_number" => "{\"type\":\"integer\",\"minimum\":1}"
+        "comments" => "{\"type\":\"array\",\"items\":{\"type\":\"object\"}}"
+        "base_rev" | "tail_lines" | "start_line" | "end_line" | "expires_at" => "{\"type\":\"integer\",\"minimum\":0}"
+        "score_bps" => "{\"type\":\"integer\"}"
+        _ => "{\"type\":\"string\"}"
+    }
+}
+
+priv fn list_tools(read_only: bool) -> str {
+    let items: Vec<str> = []
+    for tool in catalog() {
+        if read_only && tool.write { continue }
+        let fields = tool.required.clone()
+        fields.append_cloned(tool.optional)
+        let properties: Vec<str> = []
+        for key in fields { properties.push("\"$key\":${schema_property(key)}") }
+        let schema = "{\"type\":\"object\",\"properties\":{${std.text.join(properties, ",")}},\"required\":${std.json.encode(tool.required)}}"
+        items.push("{\"name\":\"${tool.name}\",\"description\":${std.json.encode(tool.description)},\"inputSchema\":$schema}")
+    }
+    "{\"tools\":[${std.text.join(items, ",")}]}"
+}
+
+priv fn text_or(args: std.json.Value, key: str, fallback: str) -> str {
+    let value = field_text(args, key)
+    if value.is_empty() { fallback.clone() } else { value }
+}
+
+priv fn uint_field(args: std.json.Value, key: str) -> u64 {
+    let .Some(v) = args.get_view(key) else { return 0 }
+    v.as_u64() ?? 0
+}
+
+priv fn actor(who: Caller) -> str {
+    if who.admin { "admin" } else { who.token.name.clone() }
+}
+
+priv fn actor_kind(who: Caller) -> str {
+    if !who.admin && who.token.kind == "agent" { "agent" } else { "human" }
+}
+
+priv fn upsert_change(mut s: forge.ForgeStore, who: Caller, repo: forge.Repo, args: std.json.Value) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { forge.Error } {
+    let head = field_text(args, "head_branch")
+    let base = text_or(args, "base_branch", repo.default_branch)
+    if !who.admin && !forge.branch_allowed(who.token, "refs/heads/$head") { return error(403, "branch not granted") }
+    let (cr, _) = forge_cr.upsert_cr(mut s, repo, forge_cr.CrUpsertInput {
+        repo_id: repo.id.clone(), head_branch: head, base_branch: base,
+        title: field_text(args, "title"), body: field_text(args, "body"), change_id: field_text(args, "change_id"),
+        stack_parent_number: field_num(args, "stack_parent_number"), agent_run_id: field_text(args, "agent_run_id"),
+        author_kind: actor_kind(who),
+        author_label: actor(who), author_token_id: who.token.id,
+    })?
+    http.Response.json(200, cr)
+}
+
+priv fn change_operation(mut s: forge.ForgeStore, who: Caller, repo: forge.Repo, tool: str,
+    number: i64, args: std.json.Value) -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { forge.Error } {
+    if tool == "cr_upsert" { return upsert_change(mut s, who, repo, args)? }
+    let .Some(cr) = s.get_cr_by_number(repo.id, number)? else { return error(404, "change not found") }
+    if tool == "ichor_flag_needs_spec_fix" {
+        if !who.admin && !forge.branch_allowed(who.token, "refs/heads/${cr.head_branch}") { return error(403, "branch not granted") }
+        return http.Response.json(200, forge_cr.flag_cr_needs_spec_fix(mut s, cr.id, actor_kind(who), actor(who), field_text(args, "reason"))?)
+    }
+    let requested = if args.get_view("rev").is_some() { field_num(args, "rev") } else { field_num(args, "rev_num") }
+    let rev = if requested == 0 { cr.current_rev } else { requested }
+    let .Some(_) = s.get_revision(cr.id, rev)? else { return error(404, "revision not found") }
+    if tool == "cr_diff" {
+        let diff = forge_cr.compute_cr_diff(mut s, repo, cr.id, rev, field_num(args, "base_rev"),
+            text_or(args, "file", field_text(args, "path")))?
+        return json(200, forge_cr.diff_to_json(diff))
+    }
+    if cr.state != "open" || rev != cr.current_rev { return error(409, "change is closed or revision is stale") }
+    if tool == "cr_review" {
+        let state = text_or(args, "state", field_text(args, "verdict_state"))
+        if state != "approve" && state != "changes_requested" && state != "comment" { return error(400, "invalid verdict") }
+        let comments: Vec<forge_cr.InlineCommentInput> = []
+        if args.get_view("comments") is .Some(items) {
+            comments = std.json.decode<Vec<forge_cr.InlineCommentInput>>(items.encode()) ?? return error(400, "invalid comments")
+        }
+        let verdict = forge_cr.submit_atomic_review(mut s, cr.id, forge_cr.AtomicReviewInput {
+            rev_num: rev, label: text_or(args, "label", "Code-Review"), verdict_state: state, comments,
+            score_bps: field_num(args, "score_bps"), body: text_or(args, "summary", field_text(args, "body")),
+            actor_label: actor(who), actor_kind: actor_kind(who),
+            author_token_id: who.token.id,
+        })?
+        return http.Response.json(200, verdict)
+    }
+    http.Response.json(200, forge_cr.enqueue_cr(mut s, repo, cr.id, actor(who))?)
+}
+
+priv fn change_tool(mut s: forge.ForgeStore, who: Caller, owner: str, name: str, tool: str,
+    number: i64, args: std.json.Value) -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    let scope = match tool {
+        "cr_diff" => "cr:read"
+        "cr_upsert" | "ichor_flag_needs_spec_fix" => "cr:write"
+        "cr_review" => "cr:review"
+        "queue_enqueue" => "queue:write"
+        _ => return error(400, "unknown change operation")
+    }
+    let repo = access(mut s, who, owner, name, scope) catch { e => return e }
+    change_operation(mut s, who, repo, tool, number, args) catch {
+        forge.Error.Invalid { detail } => error(400, detail)
+        forge.Error.Git { .. } => error(422, "invalid branch or revision")
+        forge.Error.Db { .. } | forge.Error.Io { .. } => error(500, "change operation failed")
+    }
+}
+
+priv fn invoke(mut s: forge.ForgeStore, cfg: McpConfig, auth: str, who: Caller, name: str,
+    args: std.json.Value) -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    let owner = field_text(args, "owner")
+    let repo = text_or(args, "repo", field_text(args, "name"))
+    let number = if args.get_view("number").is_some() { field_num(args, "number") } else { field_num(args, "num") }
+    let admin = cfg.admin_token
+    match name {
+        "repo_create" => api_repo_create(mut s, cfg.storage, auth, admin, args.encode())
+        "repo_update" => api_repo_update(mut s, auth, admin, owner, repo, args.encode())
+        "repo_read" => api_repo_read(mut s, auth, admin, owner, repo, field_text(args, "path"),
+            text_or(args, "ref", field_text(args, "git_ref")), uint_field(args, "start_line"), uint_field(args, "end_line"))
+        "cr_list" => api_cr_list(mut s, auth, admin, owner, repo, text_or(args, "state", field_text(args, "state_filter")))
+        "cr_get" => api_cr_get(mut s, auth, admin, owner, repo, number)
+        "cr_comments" => {
+            let unresolved = args.get("unresolved_only") ?? std.json.Value.Null
+            api_cr_comments(mut s, auth, admin, owner, repo, number, unresolved.as_bool() ?? false)
+        }
+        "check_status" => api_check_list(mut s, auth, admin, owner, repo, field_text(args, "sha"))
+        "check_log" => api_check_log(mut s, auth, admin, owner, repo, field_num(args, "check_id"), uint_field(args, "tail_lines"))
+        "token_mint" => api_token_mint(mut s, auth, admin, args.encode())
+        "ichor_flag_needs_spec_fix" => change_tool(mut s, who, owner, repo, name, field_num(args, "cr_number"), args)
+        "ichor_ci_diagnostics" => {
+            let found = access(mut s, who, owner, repo, "check:read") catch { e => return e }
+            parked_diagnostics(found, field_text(args, "parked_ref"))
+        }
+        "ichor_speculative_verify" | "ichor_verify_status" | "ichor_verify_cancel" => verify_tool(mut s, cfg, who, name, args)
+        _ => change_tool(mut s, who, owner, repo, name, number, args)
+    }
+}
+
+priv fn rpc_error(id: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}"
+}
+
+priv fn rpc_result(id: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+}
+
+priv fn tool_result(id: str, text: str, failed: bool) -> str {
+    rpc_result(id, "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"isError\":$failed}")
+}
+
+priv fn rpc(mut s: forge.ForgeStore, cfg: McpConfig, auth: str, req: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    let method = field_text(req, "method")
+    if field_text(req, "jsonrpc") != "2.0" || method.is_empty() {
+        return rpc_error("null", -32600, "Invalid Request")
+    }
+    let .Some(value) = req.get_view("id") else { return "" }
+    if !value.is_number() && !value.is_str() && !value.is_null() {
+        return rpc_error("null", -32600, "Invalid Request")
+    }
+    let id = value.encode()
+    if method == "initialize" {
+        return rpc_result(id, "{\"protocolVersion\":\"2025-03-26\",\"serverInfo\":{\"name\":\"ichor-forge\",\"version\":\"0.1.0\"},\"capabilities\":{\"tools\":{}}}")
+    }
+    if method == "ping" { return rpc_result(id, "{}") }
+    if method != "tools/list" && method != "tools/call" { return rpc_error(id, -32601, "Method not found") }
+    let who = caller(mut s, auth, cfg.admin_token) ?? return rpc_error(id, -32001, "Invalid credentials")
+    let read_only = cfg.read_only_server || who.token.read_only || (!who.admin && who.token.id == 0)
+    if method == "tools/list" { return rpc_result(id, list_tools(read_only)) }
+    let params = req.get("params") ?? return rpc_error(id, -32602, "Missing tool parameters")
+    let name = field_text(params, "name")
+    for tool in catalog() {
+        if tool.name != name { continue }
+        if read_only && tool.write { return tool_result(id, "read-only token cannot invoke write tool", true) }
+        let args = params.get("arguments") ?? std.json.object().finish()
+        if !args.is_object() { return rpc_error(id, -32602, "Expected an arguments object") }
+        let response = invoke(mut s, cfg, auth, who, name, args)
+        let .Text(text) = response.body else { return tool_result(id, "Tool did not return text", true) }
+        return tool_result(id, text, response.status >= 400)
+    }
+    rpc_error(id, -32602, "Unknown tool")
+}
+
+pub fn handle_mcp_request(mut fstore: forge.ForgeStore, cfg: McpConfig, auth_hdr: str, body_json: str) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    let req = std.json.Value.parse(body_json) ?? return json(200, rpc_error("null", -32700, "Parse error"))
+    let result = ""
+    if req.is_array() {
+        if req.len() == 0 { return json(200, rpc_error("null", -32600, "Invalid Request")) }
+        let items: Vec<str> = []
+        for i in 0..req.len() {
+            let .Some(item) = req.at_view(i) else { continue }
+            let reply = rpc(mut fstore, cfg, auth_hdr, item)
+            if !reply.is_empty() { items.push(reply) }
+        }
+        if !items.is_empty() { result = "[${std.text.join(items, ",")}]" }
+    } else {
+        result = rpc(mut fstore, cfg, auth_hdr, req)
+    }
+    if result.is_empty() { return http.Response.empty(202) }
+    json(200, move result).with_header("Cache-Control", "no-store")
+}
+
+priv fn parked_diagnostics(repo: forge.Repo, name: str) -> http.Response needs { std.sys.Fs, netffi.RawNet } {
+    let suffix = name.strip_prefix("refs/ichor/parked/") ?? return error(400, "invalid parked ref")
+    let parts = suffix.split("/")
+    if parts.len() != 2 || !forge.valid_slug(parts[0]) { return error(400, "invalid parked ref") }
+    let rev = std.num.parse_i64(parts[1]) ?? 0
+    if rev < 1 || "$rev" != parts[1] { return error(400, "invalid parked revision") }
+    let file = "${repo.disk_path}/ichor-diagnostics/${parts[0]}-$rev.json"
+    let raw = std.sys.Fs.read_text(file) ?? return error(404, "diagnostics not found")
+    let report = std.json.Value.parse(raw) ?? return error(500, "invalid diagnostics")
+    let oid = git(repo.disk_path, ["rev-parse", "--verify", name.clone()], "") ?? return error(404, "parked ref not found")
+    if field_text(report, "repo_id") != repo.id || field_text(report, "parked_ref") != name || field_text(report, "new_oid") != oid.trim() {
+        return error(404, "diagnostics do not match parked commit")
+    }
+    json(200, move raw)
+}
+
+@derive(std.Json)
+priv struct Verification {
+    repo_id: str
+    spec: ci_exec.ActionSpec
+    flight: ci_exec.FlightRecord
+}
+
+priv fn verification_active(state: str) -> bool {
+    state == "queued" || state == "running" || state == "pending"
+}
+
+priv fn prune_verifications(mut s: forge.ForgeStore, mut records: Vec<Verification>, now: i64)
+    needs { std.sys.Fs } fails { forge.Error } {
+    let unwatched = ci_exec.ActionCoalescer {}
+    let completed: u64 = 0
+    for record in mut records {
+        if verification_active(record.flight.state) {
+            if s.get_check_run(record.repo_id, record.spec.effective_tree_sha, "ichor/verify/${record.flight.flight_id}")? is .Some(check) {
+                record.flight.state = check.state.clone()
+            }
+        }
+        if verification_active(record.flight.state) {
+            if record.flight.subscribers.is_empty() { unwatched.flights.push(record.flight.clone()) }
+        } else if record.flight.state != "cancelled" {
+            record.flight.subscribers.clear()
+            completed += 1
+        }
+    }
+    let expired: Set<str> = Set.new()
+    for id in ci_exec.reap_expired_unwatched(mut unwatched, now) { let _ = expired.insert(id.clone()) }
+    records.retain { record =>
+        if verification_active(record.flight.state) { !expired.contains(record.flight.flight_id) }
+        else if record.flight.state == "cancelled" { false }
+        else if completed > 128 {
+            completed -= 1
+            false
+        } else { true }
+    }
+}
+
+priv fn verify_tool(mut s: forge.ForgeStore, cfg: McpConfig, who: Caller, tool: str, args: std.json.Value)
+    -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    if cfg.storage.logs_dir.is_empty() { return error(500, "missing verification storage") }
+    let file = "${cfg.storage.logs_dir}/verify.json"
+    if !who.admin && who.token.id == 0 { return error(401, "authentication required") }
+    let tag = if who.admin { "admin" } else { "token-${who.token.id}" }
+    let spec = ci_exec.ActionSpec { env_hash: field_text(args, "env_hash"), effective_tree_sha: "", command: field_text(args, "command"),
+        target_id: field_text(args, "target_id"), env_digest: "" }
+    let key = ""
+    if tool == "ichor_speculative_verify" {
+        let repo = access(mut s, who, field_text(args, "owner"), field_text(args, "repo"), "git:read") catch { e => return e }
+        if !who.admin && !forge.repo_allowed(who.token, repo.id) { return error(403, "repository not granted") }
+        let base = field_text(args, "base_tree_sha")
+        if !tree_oid(base) || (git(repo.disk_path, ["cat-file", "-t", base.clone()], "") ?? "").trim() != "tree" ||
+            spec.env_hash.is_empty() || spec.command.trim().is_empty() || spec.target_id.trim().is_empty() {
+            return error(400, "invalid verification action or base tree")
+        }
+        let items = args.get("overlay_entries") ?? std.json.Value.Null
+        let deleted = args.get("deleted_paths") ?? std.json.Value.Null
+        let entries: Vec<(str, str)> = []
+        if !items.is_array() { return error(400, "invalid overlay entries") }
+        for i in 0..items.len() {
+            let row = items.at(i) ?? return error(400, "invalid overlay")
+            let pair = std.json.decode<Vec<str>>(row.encode()) ?? return error(400, "invalid overlay pair")
+            if pair.len() != 2 { return error(400, "invalid overlay pair") }
+            entries.push((pair[0].clone(), pair[1].clone()))
+        }
+        let paths = std.json.decode<Vec<str>>(deleted.encode()) ?? return error(400, "invalid deletions")
+        spec.effective_tree_sha = effective_tree_in(repo.disk_path, base, entries, paths)
+        if spec.effective_tree_sha.is_empty() { return error(400, "cannot apply overlay") }
+        spec.env_digest = repo.id.clone()
+        key = ci_exec.compute_action_key(spec)
+    }
+    s.begin() ?? return error(500, "cannot lock verification queue")
+    defer { let _ = try s.rollback() }
+    let records: Vec<Verification> = []
+    let exists = std.sys.Fs.exists(file) ?? return error(500, "cannot inspect verification queue")
+    if exists {
+        let data = std.sys.Fs.read_text(file) ?? return error(500, "cannot read verification queue")
+        records = std.json.decode<Vec<Verification>>(data) ?? return error(500, "invalid verification queue")
+    }
+    let now = now_seconds()
+    let id = field_text(args, "flight_id")
+    let sub = field_text(args, "sub_id")
+    let c = ci_exec.ActionCoalescer {}
+    let found = records.find_index { r =>
+        if tool == "ichor_verify_status" { r.flight.flight_id == id }
+        else if tool == "ichor_verify_cancel" { r.flight.subscribers.any { a => a.sub_id == sub && a.caller_tag == tag } }
+        else { r.flight.action_key == key && r.repo_id == spec.env_digest }
+    }
+    let previous = ""
+    if found is .Some(i) {
+        let record = records[i]
+        let repo = s.get_repo_by_id(record.repo_id) ?? return error(500, "cannot read repository")
+        let .Some(r) = repo else { return error(404, "unknown repository") }
+        if !who.admin && (!forge.repo_allowed(who.token, r.id) || !can_read(who, r, "check:read")) { return error(403, "repository not granted") }
+        previous = record.flight.flight_id.clone()
+        c.flights.push(record.flight.clone())
+        if verification_active(record.flight.state) { let _ = ci_exec.reap_expired_unwatched(mut c, now) }
+        let run = s.get_check_run(record.repo_id, record.spec.effective_tree_sha, "ichor/verify/$previous") ?? return error(500, "cannot read verification")
+        let state = if c.flights.is_empty() { "cancelled" } else { record.flight.state.clone() }
+        let tail = ""
+        let outcome: Option<ci_exec.ActionOutcome> = .None
+        if run is .Some(check) {
+            state = check.state.clone()
+            tail = tail_lines(strip_ansi(check.log_tail), 40)
+            if tail.len() > 4096 {
+                let start = tail.len() - 4096
+                while !tail.is_char_boundary(start) { start += 1 }
+                tail = tail[start..tail.len()].clone()
+            }
+            if !verification_active(state) {
+                let result = ci_exec.ActionOutcome { ok: state == "success" || state == "passed",
+                    exit_code: std.num.clamp(check.exit_code, -2147483648, 2147483647).to_i32(), stderr_tail: tail.clone(), duration_ms: check.duration_ms }
+                let _ = ci_exec.complete_flight(mut c, previous, result, true)
+                outcome = .Some(result)
+            }
+        }
+        if tool == "ichor_verify_status" {
+            let count = if c.flights.is_empty() { 0u64 } else { c.flights[0].subscribers.len() }
+            return json(200, "{\"flight_id\":${std.json.encode(id)},\"state\":${std.json.encode(state)},\"subscribers\":$count,\"cached_outcome\":${std.json.encode(outcome)},\"log_tail\":${std.json.encode(tail)}}")
+        }
+        if !verification_active(state) { c.flights.clear() }
+    } else if tool != "ichor_speculative_verify" { return error(404, "unknown verification or subscription") }
+    let reply = ""
+    if tool == "ichor_verify_cancel" {
+        if !ci_exec.unsubscribe(mut c, sub, now) { return error(404, "subscription not active") }
+        reply = "{\"unsubscribed\":true}"
+    } else {
+        let joined = ci_exec.subscribe(mut c, spec, tag, now)
+        if joined.cache_hit { joined.flight_id = previous.clone() }
+        reply = "{\"flight_id\":${std.json.encode(joined.flight_id)},\"sub_id\":${std.json.encode(joined.sub_id)},\"action_key\":\"$key\",\"effective_tree_sha\":\"${spec.effective_tree_sha}\",\"joined_existing\":${joined.joined_existing},\"cache_hit\":${joined.cache_hit}}"
+        if joined.cache_hit { return json(200, move reply) }
+    }
+    if found is .Some(i) { records[i].flight = c.flights[0].clone() }
+    else { records.push(Verification { repo_id: spec.env_digest.clone(), spec, flight: c.flights[0].clone() }) }
+    prune_verifications(mut s, mut records, now) ?? return error(500, "cannot prune verification queue")
+    std.sys.Fs.make_dir_all(cfg.storage.logs_dir) ?? return error(500, "cannot create verification directory")
+    std.sys.Fs.write_atomic(file, std.json.encode(records)) ?? return error(500, "cannot save verification queue")
+    json(200, move reply)
+}

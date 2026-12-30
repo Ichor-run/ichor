@@ -1,0 +1,268 @@
+namespace portal
+
+const OIDC_TTL: i64 = 600
+const SESSION_TTL: i64 = 604800
+
+pub struct SessionUser {
+    pub authenticated: bool = false
+    pub is_admin: bool = false
+    pub via_oidc: bool = false
+    pub username: str = ""
+    pub email: str = ""
+}
+
+@derive(std.Json)
+priv struct TokenReply {
+    access_token: str
+}
+
+@derive(std.Json)
+priv struct UserInfo {
+    preferred_username: str = ""
+    email: str = ""
+    sub: str = ""
+    name: str = ""
+}
+
+pub fn oidc_enabled(config: PortalConfig) -> bool {
+    !config.oidc_issuer.is_empty() && !config.oidc_client_id.is_empty()
+}
+
+pub fn is_admin_identity(admins: str, username: str, email: str) -> bool {
+    for entry in split_csv(admins) {
+        if entry.eq_ignore_ascii_case(username) || entry.eq_ignore_ascii_case(email) { return true }
+    }
+    false
+}
+
+priv fn cookie_value(req: http.Request, name: str) -> str {
+    for item in (req.header("cookie") ?? "").split(";") {
+        let value = item.trim().strip_prefix("$name=") ?? continue
+        return value
+    }
+    ""
+}
+
+priv fn cookie_header(cfg: PortalConfig, name: str, value: str, ttl: i64) -> str {
+    let secure = if cfg.public_url.starts_with("https://") { "; Secure" } else { "" }
+    let age = if ttl >= 0 { "; Max-Age=$ttl" } else { "" }
+    "$name=$value$age; HttpOnly; SameSite=Lax; Path=/$secure"
+}
+
+priv fn signature(cfg: PortalConfig, data: str) -> str {
+    let key = if cfg.session_secret.is_empty() { cfg.session_id } else { cfg.session_secret }
+    if key.is_empty() { return "" }
+    let mac = std.crypto.HmacSha256.new(std.bytes.of_str(key))
+    mac.update(std.bytes.of_str(data))
+    netffi.hex_encode(mac.finish())
+}
+
+priv fn signed_cookie(cfg: PortalConfig, payload: str) -> str {
+    let encoded = std.enc.base64_str(std.bytes.of_str(payload), .UrlNoPad)
+    let tag = signature(cfg, encoded)
+    if tag.is_empty() { return "" }
+    "$encoded.$tag"
+}
+
+priv fn verified_fields(cfg: PortalConfig, value: str) -> Vec<str> {
+    let pair = value.split_once(".") ?? return []
+    if pair.after.len() != 64 || !std.crypto.ct_eq(pair.after, signature(cfg, pair.before)) { return [] }
+    let decoded = std.enc.base64_decode_vec(std.bytes.of_str(pair.before), .UrlNoPad) ?? return []
+    let raw = std.text.from_utf8(decoded) ?? return []
+    raw.split("|")
+}
+
+pub fn resolve_session(config: PortalConfig, req: http.Request, now_s: i64) -> SessionUser {
+    if !oidc_enabled(config) && config.admin_token.is_empty() {
+        return SessionUser { authenticated: true, is_admin: true, username: "local" }
+    }
+    if forge_api.admin_authorized(req.header("authorization") ?? "", config.admin_token) {
+        return SessionUser { authenticated: true, is_admin: true, username: "admin" }
+    }
+    let session = cookie_value(req, "ichor_session")
+    if session.is_empty() { return SessionUser {} }
+    let fields = verified_fields(config, session)
+    if fields.len() == 4 && !fields[0].is_empty() && (fields[2] == "0" || fields[2] == "1") &&
+        (std.num.parse_i64(fields[3]) ?? 0) > now_s {
+        return SessionUser { authenticated: true, is_admin: is_admin_identity(config.admins, fields[0], fields[1]),
+            via_oidc: true, username: fields[0].clone(), email: fields[1].clone() }
+    }
+    if !config.session_id.is_empty() && std.crypto.ct_eq(session, config.session_id) {
+        return SessionUser { authenticated: true, is_admin: true, username: "admin" }
+    }
+    SessionUser {}
+}
+
+priv fn viewer_theme(req: http.Request) -> str {
+    match cookie_value(req, "ichor_theme") {
+        "light" => "light"
+        "dark" => "dark"
+        _ => "auto"
+    }
+}
+
+priv fn page_path(req: http.Request) -> str {
+    if req.route_id() >= ROUTE_CONNECTIONS && req.route_id() <= ROUTE_CONNECTIONS_ROTATE { return "/settings" }
+    if req.route_id() == ROUTE_MINT { return "/tokens" }
+    if req.route_id() == ROUTE_GITHUB_TEST_ROUTE { return "/github" }
+    if !(req.method() is .Get) && !(req.method() is .Head) { return "/" }
+    let target = std.text.from_utf8_slice(req.path()) ?? "/"
+    let query = std.text.from_utf8_slice(req.query()) ?? ""
+    let separator = "?"
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        let key = url_decode(pair.split("=")[0])
+        if key == "flash" || key == "flash_kind" || key == "ok" { continue }
+        target.push("$separator$pair")
+        separator = "&"
+    }
+    safe_next(target)
+}
+
+priv fn viewer_for(cfg: PortalConfig, user: SessionUser, req: http.Request, has_tokens: bool) -> ViewerContext {
+    let creds = cfg.cloud_creds
+    ViewerContext {
+        authenticated: user.authenticated, is_admin: user.is_admin,
+        username: if user.username == "local" { "" } else { user.username.clone() }, email: user.email.clone(),
+        theme: viewer_theme(req), current_path: page_path(req), has_tokens,
+        github_connected: !cfg.github_cfg.org.is_empty() && !cfg.github_cfg.app_id.is_empty() && !cfg.github_cfg.private_key_pem.is_empty(),
+        azure_connected: !creds.azure_subscription_id.is_empty() && !creds.azure_client_secret.is_empty(),
+        aws_connected: !creds.aws_access_key_id.is_empty() && !creds.aws_secret_access_key.is_empty(),
+    }
+}
+
+priv fn login_page(cfg: PortalConfig, req: http.Request, status: u16, message: str, next: str, keep_open: bool = false) -> http.Response {
+    let page = render_login_page(cfg.oidc_display_name, oidc_enabled(cfg), !cfg.admin_token.is_empty(),
+        message, keep_open, safe_next(next), viewer_theme(req))
+    http.Response.text(status, move page).with_content_type("text/html; charset=utf-8").with_header("Cache-Control", "no-store")
+}
+
+priv fn safe_next(target: str) -> str {
+    if !target.starts_with("/") || target.starts_with("//") || target.contains("\\") || target.contains("|") { return "/" }
+    for i in 0..target.len() {
+        if target.byte(i) < 32 || target.byte(i) == 127 { return "/" }
+    }
+    target.clone()
+}
+
+priv fn login_required(cfg: PortalConfig, req: http.Request) -> http.Response {
+    if req.route_id() == ROUTE_CONNECTIONS && !oidc_enabled(cfg) {
+        return http.Response.empty(302).with_header("Location", "/login?next=%2Fsettings").with_header("Cache-Control", "no-store")
+    }
+    if oidc_enabled(cfg) && req.method() is .Get {
+        let query = std.text.from_utf8_slice(req.query()) ?? ""
+        if parse_form(query).contains("err") { return login_page(cfg, req, 401, "Sign in failed. Please try again.", "/") }
+        let target = page_path(req)
+        return http.Response.empty(302).with_header("Location", "/auth/login?next=${providers.url_encode(target)}")
+            .with_header("Cache-Control", "no-store")
+    }
+    login_page(cfg, req, 401, "", page_path(req))
+}
+
+priv fn oidc_base(cfg: PortalConfig) -> str {
+    let issuer = cfg.oidc_issuer.strip_suffix("/") ?? cfg.oidc_issuer.clone()
+    "$issuer/protocol/openid-connect"
+}
+
+priv fn return_url(cfg: PortalConfig, route: str) -> str {
+    let origin = cfg.public_url.strip_suffix("/") ?? cfg.public_url.clone()
+    providers.url_encode("$origin$route")
+}
+
+priv fn begin_login(cfg: PortalConfig, query: Map<str, str>, now: i64) -> http.Response needs { netffi.RawNet } {
+    let state = netffi.random_hex(16) ?? return http.Response.status(500)
+    let verifier = netffi.random_hex(32) ?? return http.Response.status(500)
+    let challenge = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier)), .UrlNoPad)
+    let target = safe_next(form_get(query, "next", "/"))
+    let value = signed_cookie(cfg, "$state|$verifier|${now + OIDC_TTL}|$target")
+    if value.is_empty() { return http.Response.status(500) }
+    let client = providers.url_encode(cfg.oidc_client_id)
+    let callback = return_url(cfg, "/auth/callback")
+    let url = "${oidc_base(cfg)}/auth?client_id=$client&redirect_uri=$callback&response_type=code&scope=openid+profile+email&state=$state&code_challenge=$challenge&code_challenge_method=S256"
+    http.Response.empty(302).with_header("Location", url).with_header("Cache-Control", "no-store")
+        .with_header("Set-Cookie", cookie_header(cfg, "ichor_oidc", value, OIDC_TTL))
+}
+
+priv fn oidc_access_token(cfg: PortalConfig, code: str, verifier: str) -> Option<str> needs { netffi.Transport } {
+    let base = oidc_base(cfg)
+    let callback = return_url(cfg, "/auth/callback")
+    let form = "grant_type=authorization_code&code=${providers.url_encode(code)}&redirect_uri=$callback&client_id=${providers.url_encode(cfg.oidc_client_id)}&client_secret=${providers.url_encode(cfg.oidc_client_secret)}&code_verifier=$verifier"
+    let token = netffi.Transport.request("POST", "$base/token",
+        "Content-Type: application/x-www-form-urlencoded\nUser-Agent: Ichor/1.0", form, 15_000) ?? return .None
+    if token.status != 200 { return .None }
+    let result = std.json.decode<TokenReply>(token.body) ?? return .None
+    let access = result.access_token
+    if access.is_empty() || access.contains("\r") || access.contains("\n") || access.contains("\x00") { return .None }
+    .Some(access)
+}
+
+priv fn oidc_profile(cfg: PortalConfig, access: str) -> Option<UserInfo> needs { netffi.Transport } {
+    let reply = netffi.Transport.request("GET", "${oidc_base(cfg)}/userinfo",
+        "Authorization: Bearer $access\nUser-Agent: Ichor/1.0", "", 15_000) ?? return .None
+    if reply.status != 200 { return .None }
+    let info = std.json.decode<UserInfo>(reply.body) ?? return .None
+    .Some(info)
+}
+
+priv fn failed_login(cfg: PortalConfig, req: http.Request, message: str, next: str = "/") -> http.Response {
+    login_page(cfg, req, 401, message, next)
+        .with_header("Set-Cookie", cookie_header(cfg, "ichor_oidc", "", 0))
+}
+
+priv fn finish_login(cfg: PortalConfig, req: http.Request, query: Map<str, str>, now: i64)
+    -> http.Response needs { netffi.Transport } {
+    let fields = verified_fields(cfg, cookie_value(req, "ichor_oidc"))
+    let state = form_get(query, "state", "")
+    let code = form_get(query, "code", "")
+    if fields.len() != 4 || fields[0].len() != 32 || fields[1].len() != 64 ||
+        (std.num.parse_i64(fields[2]) ?? 0) <= now || !std.crypto.ct_eq(fields[0], state) {
+        return failed_login(cfg, req, "Your sign-in session expired. Please try again.")
+    }
+    let next = safe_next(fields[3])
+    if code.is_empty() || query.contains("error") {
+        return failed_login(cfg, req, "${cfg.oidc_display_name} sign-in was not completed. Please try again.", next)
+    }
+    let .Some(access) = oidc_access_token(cfg, code, fields[1]) else {
+        return failed_login(cfg, req, "${cfg.oidc_display_name} token exchange failed.", next)
+    }
+    let profile_error = "Could not load your ${cfg.oidc_display_name} profile."
+    let info = oidc_profile(cfg, access) ?? return failed_login(cfg, req, profile_error, next)
+    let username = info.preferred_username
+    if username.is_empty() { username = info.email.clone() }
+    if username.is_empty() { username = info.sub.clone() }
+    if username.is_empty() || username.contains("|") || info.email.contains("|") { return failed_login(cfg, req, profile_error, next) }
+    let role = if is_admin_identity(cfg.admins, username, info.email) { "1" } else { "0" }
+    let value = signed_cookie(cfg, "$username|${info.email}|$role|${now + SESSION_TTL}")
+    redirect_see_other(next).with_header("Cache-Control", "no-store")
+        .with_header("Set-Cookie", cookie_header(cfg, "ichor_session", value, SESSION_TTL))
+        .with_added_header("Set-Cookie", cookie_header(cfg, "ichor_oidc", "", 0))
+}
+
+priv fn auth_route(cfg: PortalConfig, req: http.Request, now: i64) -> http.Response needs { netffi.RawNet, netffi.Transport } {
+    let rid = req.route_id()
+    if rid == ROUTE_AUTH_LOGOUT || rid == ROUTE_AUTH_LOGOUT_POST {
+        let url = if oidc_enabled(cfg) {
+            "${oidc_base(cfg)}/logout?client_id=${providers.url_encode(cfg.oidc_client_id)}&post_logout_redirect_uri=${return_url(cfg, "/login")}"
+        } else { "/login" }
+        return redirect_see_other(url).with_header("Set-Cookie", cookie_header(cfg, "ichor_session", "", 0))
+            .with_header("Cache-Control", "no-store")
+    }
+    if rid == ROUTE_LOGIN {
+        let data = parse_form(std.text.from_utf8_slice(req.body_bytes()) ?? "")
+        let next = safe_next(form_get(data, "next", "/"))
+        if !cfg.admin_token.is_empty() && !cfg.session_id.is_empty() && std.crypto.ct_eq(form_get(data, "token", ""), cfg.admin_token) {
+            return redirect_see_other(next).with_header("Set-Cookie", cookie_header(cfg, "ichor_session", cfg.session_id, -1))
+                .with_header("Cache-Control", "no-store")
+        }
+        return login_page(cfg, req, 401, "Invalid admin token.", next, true)
+    }
+    let query = parse_form(std.text.from_utf8_slice(req.query()) ?? "")
+    if rid == ROUTE_LOGIN_GET {
+        let next = safe_next(form_get(query, "next", "/"))
+        if resolve_session(cfg, req, now).authenticated { return redirect_see_other(next) }
+        return login_page(cfg, req, 200, if query.contains("err") { "Sign in failed. Please try again." } else { "" }, next)
+    }
+    if !oidc_enabled(cfg) { return redirect_see_other("/login") }
+    if rid == ROUTE_AUTH_LOGIN { return begin_login(cfg, query, now) }
+    finish_login(cfg, req, query, now)
+}

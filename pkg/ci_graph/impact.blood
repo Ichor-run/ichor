@@ -1,0 +1,366 @@
+namespace ci_graph
+
+priv struct Graph {
+    nodes: Map<i64, GraphNode> = Map.new()
+    files: Map<str, Vec<i64>> = Map.new()
+    forward: Map<i64, Vec<i64>> = Map.new()
+    reverse: Map<i64, Vec<i64>> = Map.new()
+    tests: Map<str, i64> = Map.new()
+    unknown: Set<i64> = Set.new()
+}
+
+priv fn hydrate(mut s: GraphStore, repo_id: str) -> Graph needs { std.sys.Fs } fails { Error } {
+    let graph = Graph {}
+    let pending: Set<i64> = Set.new()
+    let packages: Set<str> = Set.new()
+    let external: Set<str> = Set.new()
+    let rows = graph_query(mut s, "SELECT * FROM graph_nodes WHERE repo_id=? ORDER BY id", [txt(repo_id)])?
+    for i in 0..rows.len() {
+        let node = read_node(rows, i)
+        if num(rows, i, 11) != 0 || node.lang_tier != 1 || ci_lang.adapter_tier(node.adapter) != 1 {
+            let _ = graph.unknown.insert(node.id)
+        }
+        if node.adapter == "blood" && node.kind == "module" {
+            if node.name.starts_with("blood_ns:") { let _ = pending.insert(node.id) }
+            if node.name.starts_with("blood_pkg:") {
+                let _ = packages.insert(node.name.clone())
+                let _ = packages.insert(std.path.parent(node.file_path) ?? ".")
+            }
+            if node.name.starts_with("blood_ext:") { let _ = external.insert(node.name.clone()) }
+        }
+        graph.files.push_entry(node.file_path.clone(), node.id)
+        if node.kind == "test" { graph.tests.insert(node.name.clone(), node.id) }
+        graph.nodes.insert(node.id, move node)
+    }
+    let edges = graph_query(mut s, "SELECT from_node_id,to_node_id,kind FROM graph_edges WHERE repo_id=? ORDER BY id", [txt(repo_id)])?
+    for i in 0..edges.len() {
+        let a = num(edges, i, 0)
+        let b = num(edges, i, 1)
+        if !graph.nodes.contains(a) || !graph.nodes.contains(b) { let _ = graph.unknown.insert(a) }
+        if pending.contains(a) && string(edges, i, 2) == "calls" { let _ = pending.remove(a) }
+        graph.forward.push_entry(a, b)
+        graph.reverse.push_entry(b, a)
+    }
+    for id in pending.items_view() {
+        let .Some(users) = graph.reverse.get_view(id) else { continue }
+        let .Some(target) = graph.nodes.get_view(id) else { continue }
+        let name = target.name.strip_prefix("blood_ns:") ?? continue
+        for user in users.view_of() {
+            let .Some(owner) = graph.nodes.get_view(user) else { continue }
+            if owner.name.starts_with("blood_ns:") || (!external.contains("blood_ext:$name") &&
+                !packages.contains("blood_pkg:${owner.name}") && !packages.contains(std.path.parent(owner.file_path) ?? ".")) {
+                let _ = graph.unknown.insert(id)
+                break
+            }
+        }
+    }
+    graph
+}
+
+priv fn reachable(adj: Map<i64, Vec<i64>>, seeds: [i64]) -> Vec<i64> {
+    let queue: Vec<i64> = []
+    let seen: Set<i64> = Set.new()
+    for id in seeds {
+        if seen.insert(id) { queue.push(id) }
+    }
+    let i: u64 = 0
+    while i < queue.len() {
+        let current = queue[i]
+        i += 1
+        let .Some(neighbors) = adj.get_view(current) else { continue }
+        for id in neighbors.view_of() {
+            if seen.insert(id) { queue.push(id) }
+        }
+    }
+    queue
+}
+
+priv fn sha(data: str) -> str needs { netffi.RawNet } fails { Error } {
+    netffi.sha256_hex(std.bytes.of_str(data)) catch { _ => fail Error.Invalid { detail: "sha256 failed" } }
+}
+
+priv fn digest(graph: Graph, target_id: i64) -> Option<str> needs { netffi.RawNet } fails { Error } {
+    if !graph.unknown.is_empty() { return .None }
+    let inputs: Vec<str> = []
+    for id in reachable(graph.forward, [target_id]) {
+        let .Some(node) = graph.nodes.get_view(id) else { return .None }
+        if node.content_digest.is_empty() { return .None }
+        let item: Vec<str> = [node.adapter.clone(), node.kind.clone(), node.file_path.clone(), node.name.clone(), node.content_digest.clone()]
+        inputs.push(std.json.encode(item))
+    }
+    inputs.sort()
+    .Some(sha(std.json.encode(inputs))?)
+}
+
+priv fn current_input(mut store: GraphStore, repo_id: str, target_id: str) -> Option<str> needs { std.sys.Fs, netffi.RawNet } fails { Error } {
+    let graph = hydrate(mut store, repo_id)?
+    let .Some(id) = graph.tests.lookup(target_id) else { return .None }
+    digest(graph, id)?
+}
+
+pub fn compute_input_digest(mut store: GraphStore, repo_id: str, target_id: str) -> str needs { std.sys.Fs, netffi.RawNet } fails { Error } {
+    graph_script(mut store, "BEGIN")?
+    errdefer { let _ = try graph_script(mut store, "ROLLBACK") }
+    let .Some(value) = current_input(mut store, repo_id, target_id)? else { fail Error.Invalid { detail: "unknown test or unindexed input" } }
+    graph_script(mut store, "COMMIT")?
+    value
+}
+
+priv fn widen(graph: Graph, repo_id: str, tier: i64, reason: str) -> ImpactQueryResult {
+    let tests = graph.tests.keys()
+    tests.sort()
+    ImpactQueryResult {
+        repo_id: repo_id.clone(), tier, widened_full_suite: true, reason: reason.clone(),
+        affected_tests: tests.clone(), must_run_tests: tests, collision_sigs_u64: [ci_lang.wildcard_lane_sig64()],
+    }
+}
+
+priv fn query_impact(mut store: GraphStore, repo_id: str, adapter: str, changed_files: [str], file_contents: [(str, str)], env_hash: str, check_id: i64, policy_version: i64) -> ImpactQueryResult needs { std.sys.Fs, netffi.RawNet } fails { Error } {
+    let tier = ci_lang.adapter_tier(adapter)
+    let (epsilon, disabled) = graph_epoch(mut store, repo_id)?
+    let graph = hydrate(mut store, repo_id)?
+    if !graph.unknown.is_empty() { return widen(graph, repo_id, tier, "unresolved_graph_edges") }
+    if tier != 1 { return widen(graph, repo_id, tier, "opaque adapter") }
+    if disabled { return widen(graph, repo_id, tier, "reuse disabled") }
+    if changed_files.is_empty() { return widen(graph, repo_id, tier, "missing change set") }
+    let contents: Map<str, str> = Map.new()
+    for (file, content) in file_contents {
+        if contents.contains(file) { return widen(graph, repo_id, tier, "duplicate file content") }
+        contents.insert(file.clone(), sha(content)?)
+    }
+    let seeds: Vec<i64> = []
+    for file in changed_files {
+        let .Some(actual) = contents.get_view(file) else { return widen(graph, repo_id, tier, "missing_changed_file_content") }
+        let .Some(ids) = graph.files.get_view(file) else { return widen(graph, repo_id, tier, "unindexed file: $file") }
+        for id in ids.view_of() {
+            let .Some(node) = graph.nodes.get_view(id) else { return widen(graph, repo_id, tier, "unknown node") }
+            if node.adapter != adapter { return widen(graph, repo_id, tier, "adapter mismatch: $file") }
+            if !node.content_digest.is_empty() && actual != node.content_digest {
+                return widen(graph, repo_id, tier, "unindexed content: $file")
+            }
+            seeds.push(id)
+        }
+    }
+    let affected = reachable(graph.reverse, seeds)
+    let out = ImpactQueryResult { repo_id: repo_id.clone(), tier }
+    let signatures: Set<u64> = Set.new()
+    for id in affected {
+        let .Some(node) = graph.nodes.get_view(id) else { return widen(graph, repo_id, tier, "unknown dependent") }
+        out.affected_nodes.push(node.name.clone())
+        if signatures.insert(node.sig64) { out.collision_sigs_u64.push(node.sig64) }
+        if node.kind != "test" { continue }
+        out.affected_tests.push(node.name.clone())
+        if node.is_pure && digest(graph, id)? is .Some(input) {
+            let hit = store.lookup_cert(repo_id, check_id, node.name, env_hash, input, policy_version, epsilon)?
+            if hit is .Some(cert) {
+                out.reusable_certs.push(move cert)
+                continue
+            }
+        }
+        out.must_run_tests.push(node.name.clone())
+    }
+    out
+}
+
+pub fn compute_reverse_impact(mut store: GraphStore, repo_id: str, adapter: str, changed_files: [str], file_contents: [(str, str)], env_hash: str, check_id: i64, policy_version: i64) -> ImpactQueryResult needs { std.sys.Fs, netffi.RawNet } fails { Error } {
+    graph_script(mut store, "BEGIN")?
+    errdefer { let _ = try graph_script(mut store, "ROLLBACK") }
+    let result = query_impact(mut store, repo_id, adapter, changed_files, file_contents, env_hash, check_id, policy_version)?
+    graph_script(mut store, "COMMIT")?
+    result
+}
+
+pub fn evaluate_canary_run(mut store: GraphStore, repo_id: str, tree_sha: str, clean_outcomes: [(str, str)], reused_certs: [VerdictCert], now_ts: i64) -> CanaryReport needs { std.sys.Fs } fails { Error } {
+    let clean: Map<str, str> = Map.new()
+    for (name, outcome) in clean_outcomes {
+        if clean.lookup(name) is .Some(prev) && prev != "pass" { continue }
+        clean.insert(name.clone(), outcome.clone())
+    }
+    let report = CanaryReport { repo_id: repo_id.clone(), tree_sha: tree_sha.clone(), created_at: now_ts }
+    let mismatches: Vec<str> = []
+    for cert in reused_certs {
+        if cert.repo_id != repo_id { fail Error.Invalid { detail: "canary repository mismatch" } }
+        if cert.outcome != "pass" { continue }
+        report.total_checked += 1
+        if (clean.lookup(cert.target_id) ?? "missing") != "pass" { mismatches.push(cert.target_id.clone()) }
+    }
+    graph_script(mut store, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try graph_script(mut store, "ROLLBACK") }
+    if !mismatches.is_empty() {
+        report.mismatches = mismatches.len().to_i64()
+        report.details_json = std.json.encode(mismatches)
+        let rows = graph_query(mut store, "SELECT DISTINCT adapter FROM graph_nodes WHERE repo_id=? ORDER BY adapter", [txt(repo_id)])?
+        let adapters: Vec<str> = []
+        for i in 0..rows.len() { adapters.push(string(rows, i, 0)) }
+        if adapters.is_empty() { adapters.push("*") }
+        report.disabled_adapters_json = std.json.encode(adapters)
+        let _ = store.bump_epoch(repo_id, now_ts)?
+        store.set_reuse_disabled(repo_id, true, "clean-room mismatch on $tree_sha", now_ts)?
+    }
+    report.id = store.record_canary_report(report)?
+    graph_script(mut store, "COMMIT")?
+    report
+}
+
+pub fn ingest_blood_map_json(mut store: GraphStore, repo_id: str, payload: str, now_ts: i64) needs { std.sys.Fs } fails { Error } {
+    let batch = Batch { repo: repo_id.clone(), now: now_ts }
+    parse_docs(mut batch, payload) catch {
+        std.json.Bad { .. } => fail Error.Invalid { detail: "malformed compiler graph" }
+        e => fail e
+    }
+    persist_batch(batch, mut store)?
+}
+
+priv fn blood_namespace(mut s: GraphStore, file: GraphNode, name: str) -> i64 needs { std.sys.Fs, netffi.RawNet } fails { Error } {
+    let key = "blood_ns:$name"
+    s.upsert_node(GraphNode { repo_id: file.repo_id.clone(), adapter: "blood", kind: "module",
+        name: key.clone(), file_path: key.clone(), content_digest: sha(key)?, updated_at: file.updated_at })?
+}
+
+priv fn graph_link(mut s: GraphStore, repo: str, a: i64, b: i64, kind: str) needs { std.sys.Fs } fails { Error } {
+    let _ = s.upsert_edge(GraphEdge { repo_id: repo.clone(), from_node_id: a, to_node_id: b, kind: kind.clone() })?
+}
+
+priv fn blood_edges(mut s: GraphStore, file: GraphNode, root: i64, test_id: i64, info: BloodFile, manifest: bool) needs { std.sys.Fs, netffi.RawNet } fails { Error } {
+    let repo = file.repo_id
+    for name in info.namespaces.items_view() {
+        let group = blood_namespace(mut s, file, name)?
+        if manifest {
+            graph_link(mut s, repo, group, root, "imports")?
+            for dep in info.imports.items_view() {
+                let target = blood_namespace(mut s, file, dep)?
+                graph_link(mut s, repo, group, target, "imports")?
+            }
+            for dep in info.external.items_view() {
+                let marker = file.clone()
+                marker.name = "blood_ext:$dep"
+                let _ = s.upsert_node(marker)?
+            }
+            return
+        }
+        graph_link(mut s, repo, group, root, "calls")?
+        graph_link(mut s, repo, root, group, "imports")?
+        if test_id != 0 { graph_link(mut s, repo, test_id, group, "tests")? }
+    }
+    if info.qualifiers.is_empty() { return }
+    let rows = graph_query(mut s, """
+SELECT id,name,file_path FROM graph_nodes WHERE repo_id=? AND adapter='blood' AND kind='module'
+AND (name=file_path OR substr(name,1,10) IN ('blood_pkg:', 'blood_ext:'))
+AND (substr(name,1,9)<>'blood_ns:' OR id IN (SELECT from_node_id FROM graph_edges WHERE repo_id=?)
+    OR id IN (SELECT e.to_node_id FROM graph_edges e JOIN graph_nodes n ON n.id=e.from_node_id
+        WHERE e.repo_id=? AND substr(n.name,1,9)='blood_ns:'))
+""", [txt(repo), txt(repo), txt(repo)])?
+    let known: Map<str, Vec<i64>> = Map.new()
+    let external: Set<str> = Set.new()
+    let has_manifest = false
+    for i in 0..rows.len() {
+        let key = string(rows, i, 1)
+        if key.starts_with("blood_pkg:") {
+            if key == "blood_pkg:${file.name}" || (std.path.parent(string(rows, i, 2)) ?? ".") == (std.path.parent(file.file_path) ?? ".") {
+                has_manifest = true
+            }
+        } else if key.starts_with("blood_ext:") {
+            let _ = external.insert(key.strip_prefix("blood_ext:") ?? continue)
+        } else if key.starts_with("blood_ns:") {
+            known.push_entry(key.strip_prefix("blood_ns:") ?? continue, num(rows, i, 0))
+        } else if !key.ends_with(".blood") {
+            known.push_entry(std.path.file_name(key) ?? key.clone(), num(rows, i, 0))
+        }
+    }
+    for name in info.qualifiers.items_view() {
+        if info.namespaces.contains(name) { continue }
+        if known.get_view(name) is .Some(ids) {
+            for target in ids.view_of() { graph_link(mut s, repo, root, target, "imports")? }
+        } else if info.imports.contains(name) && !has_manifest && !external.contains(name) {
+            let target = blood_namespace(mut s, file, name)?
+            graph_link(mut s, repo, root, target, "imports")?
+        }
+    }
+}
+
+pub fn ingest_tier1_file_edges(mut store: GraphStore, repo_id: str, adapter: str, file_path: str, content: str, now_ts: i64) needs { std.sys.Fs, netffi.RawNet } fails { Error } {
+    if adapter == "blood" && (file_path == "workspace.blood" || file_path.ends_with("/workspace.blood")) {
+        graph_script(mut store, "BEGIN IMMEDIATE")?
+        errdefer { let _ = try graph_script(mut store, "ROLLBACK") }
+        let files: Set<str> = Set.new()
+        let _ = files.insert(file_path.clone())
+        let _ = graph_replace_nodes(mut store, repo_id, files, [])?
+        graph_script(mut store, "COMMIT")?
+        return
+    }
+    let delta = ci_lang.extract_static_impact(adapter, [file_path.clone()], [(file_path.clone(), content.clone())])
+    if delta.tier != 1 { fail Error.Invalid { detail: "opaque adapter" } }
+    let file = GraphNode { id: 1, repo_id: repo_id.clone(), adapter: adapter.clone(), kind: "module",
+        file_path: file_path.clone(), name: module_name(adapter, file_path, content), content_digest: sha(content)?,
+        is_pure: delta.is_pure_static, updated_at: now_ts }
+    let manifest = adapter == "blood" && (file_path == "package.blood" || file_path.ends_with("/package.blood"))
+    let blood = BloodFile {}
+    if adapter == "blood" {
+        let tokens = blood_tokens(content, manifest)
+        blood = if manifest { blood_manifest(tokens)? } else { blood_source(tokens) }
+        if !blood.namespaces.is_empty() {
+            let name = blood.namespaces.items_view()[0]
+            file.name = if manifest { "blood_pkg:$name" } else { name.clone() }
+        }
+    }
+    let nodes: Vec<GraphNode> = [file.clone()]
+    for sym in delta.touched_symbols {
+        let node = file.clone()
+        node.name = sym.clone()
+        node.id = nodes.len().to_i64() + 1
+        node.kind = "symbol"
+        nodes.push(move node)
+    }
+    if blood.has_tests || file_path.ends_with("_tests.blood") || file_path.ends_with("_test.go") || file_path.ends_with("Tests.swift") ||
+        file_path.contains(".test.") || file_path.contains(".spec.") || file_path.starts_with("tests/") ||
+        (adapter == "swift" && (file_path.starts_with("Tests/") || file_path.contains("/Tests/"))) ||
+        (adapter == "rust" && (file_path.contains("/tests/") || content.contains("#[test]"))) {
+        let node = file.clone()
+        node.name = file_path.clone()
+        node.kind = "test"
+        node.id = nodes.len().to_i64() + 1
+        nodes.push(move node)
+    }
+    graph_script(mut store, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try graph_script(mut store, "ROLLBACK") }
+    let files: Set<str> = Set.new()
+    let _ = files.insert(file_path.clone())
+    let ids = graph_replace_nodes(mut store, repo_id, files, nodes)?
+    let root = ids.lookup(1) ?? 0
+    let test_id: i64 = 0
+    for node in nodes {
+        if node.id == 1 { continue }
+        let id = ids.lookup(node.id) ?? 0
+        if node.kind == "test" { test_id = id }
+        graph_link(mut store, repo_id, id, root, if node.kind == "test" { "tests" } else { "calls" })?
+    }
+    if adapter == "blood" {
+        blood_edges(mut store, file, root, test_id, blood, manifest)?
+        graph_script(mut store, "COMMIT")?
+        return
+    }
+    if adapter == "go" || adapter == "swift" {
+        let dir = std.path.parent(file_path) ?? "."
+        let group = if adapter == "go" { "go_pkg:$dir" } else { "swift_mod:${file.name}" }
+        let shared = store.upsert_node(GraphNode { repo_id: repo_id.clone(), adapter: adapter.clone(), kind: "module",
+            name: group.clone(), file_path: group.clone(), content_digest: sha(group)?, updated_at: now_ts })?
+        for (a, b) in [(shared, root), (root, shared)] {
+            graph_link(mut store, repo_id, a, b, "imports")?
+        }
+    }
+    if adapter == "typescript" && (content.contains("import(") || content.contains("require(")) {
+        graph_mark_unknown(mut store, repo_id, root)?
+    }
+    let imports = static_imports(file, content, delta)
+    for name in imports.items_view() {
+        let targets = resolve_import(mut store, file, name)?
+        if targets.is_empty() {
+            if (adapter == "go" && name == "testing") || (adapter == "swift" && (name == "XCTest" || name == "Testing")) { continue }
+            graph_mark_unknown(mut store, repo_id, root)?
+        }
+        for id in targets {
+            graph_link(mut store, repo_id, root, id, "imports")?
+        }
+    }
+    graph_script(mut store, "COMMIT")?
+}

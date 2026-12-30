@@ -1,0 +1,24 @@
+Package {
+    name: "portal"
+    version: "0.1.0"
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "core", source: .Path { path: "../core" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "github", source: .Path { path: "../github" }, caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "providers", source: .Path { path: "../providers" }, caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "cache", source: .Path { path: "../cache" }, caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "images", source: .Path { path: "../images" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "netffi", source: .Path { path: "../netffi" }, allow_ffi: true }
+        Dep { name: "forge", source: .Path { path: "../forge" }, caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "forge_ci", source: .Path { path: "../forge_ci" }, caps: [.Clock, .Fs, .Stdio, .Process], allow_ffi: true }
+        Dep { name: "forge_http", source: .Path { path: "../forge_http" }, caps: [.Clock, .Env, .Fs, .Stdio, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "forge_cr", source: .Path { path: "../forge_cr" }, caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "forge_api", source: .Path { path: "../forge_api" }, caps: [.Clock, .Env, .Fs, .Stdio, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "ci_control", source: .Path { path: "../ci_control" }, caps: [.Clock, .Fs, .Stdio], allow_ffi: true }
+        Dep { name: "ci_lang", source: .Path { path: "../ci_lang" }, caps: [.Env, .Fs], allow_ffi: true }
+        Dep { name: "ci_exec", source: .Path { path: "../ci_exec" }, caps: [.Fs], allow_ffi: true }
+        Dep { name: "ci_reviewer", source: .Path { path: "../ci_reviewer" }, allow_ffi: true }
+        Dep { name: "ci_graph", source: .Path { path: "../ci_graph" }, caps: [.Clock, .Env, .Fs, .Stdio], allow_ffi: true }
+    ]
+}

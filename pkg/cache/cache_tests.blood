@@ -1,0 +1,103 @@
+namespace cache
+
+layer FakeCacheTransport: netffi.Transport {
+    fn request(
+        method: str,
+        url: str,
+        headers_nl: str,
+        body: str,
+        timeout_ms: u64,
+    ) -> netffi.HttpReply fails { netffi.Error } {
+        let _ = (method.len(), url.len(), headers_nl.len(), body.len(), timeout_ms)
+        netffi.HttpReply { status: 202, body: "", headers: "" }
+    }
+}
+
+test "azure blob sas signing and actions/cache v4 string size_bytes and exact-match lookup and disk prune" {
+    provide { std.sys.MemFs, FakeCacheTransport } {
+        let store = core.Store.open_memory()?
+        defer store.close()
+        store.seed_defaults(1_798_560_000)?
+
+        let az_storage = BlobStorageConfig {
+            portal_base_url: "https://ci.local",
+            local_cache_dir: "/cache",
+            azure_account: "acmecache",
+            azure_account_key_b64: "dGVzdGtleTEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDEy",
+            azure_container: "ichor-cache",
+        }
+
+        // 1. Reserve generates real signed Azure Blob SAS URL
+        let r1 = reserve_upload(
+            az_storage,
+            ReserveRequest {
+                key: "cargo-linux",
+                version: "v2-hash-1",
+                repo: "acme-app",
+                scope: "refs/heads/main",
+                backend: "auto",
+            },
+            1_798_560_000,
+        )
+        assert r1.ok
+        assert r1.signed_upload_url.starts_with("https://acmecache.blob.core.windows.net/ichor-cache/v2/")
+        assert r1.signed_upload_url.contains("sv=2022-11-02")
+        assert r1.signed_upload_url.contains("&sig=")
+
+        // 2. Finalize accepts actions/cache@v4 string `size_bytes` and returns real persisted entry_id
+        let local_storage = BlobStorageConfig {
+            portal_base_url: "https://ci.local",
+            local_cache_dir: "/cache",
+        }
+        let f1 = finalize_upload_json(
+            mut store,
+            local_storage,
+            "{\"key\":\"cargo-linux\",\"version\":\"v2-hash-1\",\"repo\":\"acme-app\",\"scope\":\"refs/heads/main\",\"size_bytes\":\"2000000000\"}",
+            "acme-app",
+            "refs/heads/main",
+            1_798_560_000,
+        )?
+        assert f1.ok
+        assert f1.entry_id != "0"
+
+        // Write backing file into MemFs to verify prune actually removes it
+        let obj1 = object_path_for("acme-app", "refs/heads/main", "cargo-linux", "v2-hash-1")
+        let tail1: view str = obj1[3..obj1.len()]
+        std.sys.Fs.make_dir_all("/cache")?
+        let file1 = std.path.join("/cache", tail1.to_owned())
+        std.sys.Fs.write(file1, std.bytes.of_str("blob-bytes"))?
+        assert std.sys.Fs.exists(file1)?
+
+        // 3. Add newer entry with shared prefix; exact lookup for "cargo-linux" MUST return "cargo-linux", not "-newer"
+        let _ = finalize_upload_json(
+            mut store,
+            local_storage,
+            "{\"key\":\"cargo-linux-newer\",\"version\":\"v2-hash-1\",\"repo\":\"acme-app\",\"scope\":\"refs/heads/main\",\"size_bytes\":\"500\"}",
+            "acme-app",
+            "refs/heads/main",
+            1_798_560_010,
+        )?
+
+        let hit = lookup_cache(
+            mut store,
+            local_storage,
+            "acme-app",
+            "refs/heads/main",
+            "cargo-linux",
+            ["cargo-"],
+            "v2-hash-1",
+            1_798_560_050,
+        )?
+        assert hit.ok
+        assert hit.matched_key == "cargo-linux"
+        assert hit.size_bytes == 2_000_000_000
+
+        // 4. Prune with 1 GB cap deletes the 2 GB entry AND removes its backing file from disk
+        let pol = store.load_policy()?
+        let tight = core.PolicyConfig { cache_max_gb: 1, ..pol }
+        let rep = prune_caches(mut store, local_storage, tight, 1_798_560_100)?
+        assert rep.removed_count == 1
+        assert rep.delete_errors == 0
+        assert !(std.sys.Fs.exists(file1)?)
+    }
+}

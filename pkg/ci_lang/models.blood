@@ -1,0 +1,52 @@
+namespace ci_lang
+
+@derive(std.Json)
+pub struct Diagnostic {
+    pub adapter: str = ""
+    pub rule: str = ""
+    pub severity: str = "error"
+    pub file: str = ""
+    pub line: i64 = 0
+    pub col: i64 = 0
+    pub message: str = ""
+    pub suggestion: str = ""
+}
+
+@derive(std.Json)
+pub struct CheckResult {
+    pub adapter: str = ""
+    pub tier: i64 = 2
+    pub ok: bool = true
+    pub skipped_missing_tool: bool = false
+    pub diagnostics: Vec<Diagnostic> = []
+    pub summary: str = ""
+}
+
+@derive(std.Json)
+pub struct ImpactDelta {
+    pub adapter: str = ""
+    pub tier: i64 = 2
+    pub touched_symbols: Vec<str> = []
+    pub affected_targets: Vec<str> = []
+    pub signatures_u64: Vec<u64> = []
+    pub is_pure_static: bool = false
+    pub target_platform: str = "any"
+}
+
+@derive(std.Json)
+pub struct SqlMigrationAudit {
+    pub classification: str = "opaque"
+    pub lock_hazards: Vec<str> = []
+    pub destructive_ops: Vec<str> = []
+    pub requires_human_approval: bool = true
+}
+
+@derive(std.Json)
+pub struct EverystateResult {
+    pub ok: bool = false
+    pub skipped_missing_binary: bool = false
+    pub spec_path: str = ""
+    pub states_distinct: i64 = 0
+    pub counterexample: str = ""
+    pub raw_json: str = ""
+}

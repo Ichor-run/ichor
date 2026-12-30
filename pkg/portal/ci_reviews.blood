@@ -1,0 +1,216 @@
+namespace portal
+
+@derive(std.Json)
+priv struct ReviewerSettings {
+    enabled: bool
+    provider: str
+    endpoint_url: str
+    model: str
+    daily_cap_usd_micros: i64
+    per_review_cap_usd_micros: i64
+}
+
+priv fn review_cap(value: str) -> Option<i64> {
+    let field: Map<str, str> = Map.new()
+    field.insert("amount", value.clone())
+    let amount = money(field, "amount", "", 6, 0) ?? return .None
+    if amount == 0 { .None } else { .Some(amount.to_i64()) }
+}
+
+pub fn reviewer_defaults() -> Option<ci_reviewer.ReviewerConfig> needs { std.sys.Env } {
+    let enabled = std.text.ascii_lower_str(std.sys.Env.var("ICHOR_REVIEWER_ENABLED") ?? "0")
+    .Some(ci_reviewer.ReviewerConfig {
+        enabled: enabled == "1" || enabled == "true",
+        api_key: (std.sys.Env.var("ICHOR_REVIEWER_API_KEY") ?? "").trim(),
+        provider: std.sys.Env.var("ICHOR_REVIEWER_PROVIDER") ?? "openai_compat",
+        endpoint_url: std.sys.Env.var("ICHOR_REVIEWER_URL") ?? "",
+        model: std.sys.Env.var("ICHOR_REVIEWER_MODEL") ?? "",
+        daily_cap_usd_micros: review_cap(std.sys.Env.var("ICHOR_REVIEWER_DAILY_CAP_USD") ?? "5.00") ?? return .None,
+        per_review_cap_usd_micros: review_cap(std.sys.Env.var("ICHOR_REVIEWER_PER_CAP_USD") ?? "0.50") ?? return .None,
+    })
+}
+
+priv fn stored_reviewer_key(file: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(file) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Some("")
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    .Some(raw.trim())
+}
+
+priv fn load_reviewer_with_source(cfg: PortalConfig) -> Option<(ci_reviewer.ReviewerConfig, str)> needs { std.sys.Fs } {
+    let file = ci_file(cfg, "ci_reviewer.json")
+    let exists = std.sys.Fs.exists(file) ?? return .None
+    let config = cfg.reviewer.clone()
+    if exists {
+        let raw = std.sys.Fs.read_text(file) ?? return .None
+        let saved = std.json.decode<ReviewerSettings>(raw) ?? return .None
+        config.enabled = saved.enabled
+        config.provider = saved.provider
+        config.endpoint_url = saved.endpoint_url
+        config.model = saved.model
+        config.daily_cap_usd_micros = saved.daily_cap_usd_micros
+        config.per_review_cap_usd_micros = saved.per_review_cap_usd_micros
+    }
+    let stored = stored_reviewer_key(ci_file(cfg, "ci_reviewer.key")) ?? return .None
+    if !stored.is_empty() {
+        config.api_key = stored
+        return .Some((config, "app"))
+    }
+    config.api_key = cfg.reviewer.api_key.trim()
+    let source = if config.api_key.is_empty() { "" } else { "env" }
+    .Some((config, source))
+}
+
+priv fn load_reviewer(cfg: PortalConfig) -> Option<ci_reviewer.ReviewerConfig> needs { std.sys.Fs } {
+    let (config, _) = load_reviewer_with_source(cfg) ?? return .None
+    .Some(config)
+}
+
+priv fn write_reviewer_key(file: str, key: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let staged = std.sys.AtomicFile.create(file, 0o600)?
+    staged.write_all(key) catch {
+        err => {
+            staged.abort()
+            fail err
+        }
+    }
+    staged.commit_durable(.Stable)?
+}
+
+priv fn invalid_reviewer_field(value: str) -> bool {
+    value.contains("\r") || value.contains("\n") || value.contains("\x00")
+}
+
+priv fn save_reviewer(cfg: PortalConfig, form: Map<str, str>) -> http.Response needs { std.sys.Fs } {
+    let target = "/ci/reviewer"
+    let raw_key = form_get(form, "api_key", "")
+    let trimmed_key = raw_key.trim()
+    let clear_key = form_get(form, "clear_api_key", "") == "1"
+    if clear_key && !trimmed_key.is_empty() {
+        return banner(cfg, target, "err", "Choose either a new API key or clear the saved key, not both.")
+    }
+    let endpoint = form_get(form, "endpoint_url", "")
+    let model = form_get(form, "model", "")
+    if invalid_reviewer_field(raw_key) || invalid_reviewer_field(endpoint) || invalid_reviewer_field(model) {
+        return banner(cfg, target, "err", "The API key, endpoint and model cannot contain line breaks or NUL bytes.")
+    }
+    let error = "Use positive dollar amounts with up to six decimal places."
+    let daily = review_cap(form_get(form, "daily_cap_usd", "")) ?? return banner(cfg, target, "err", error)
+    let each = review_cap(form_get(form, "per_review_cap_usd", "")) ?? return banner(cfg, target, "err", error)
+    if each > daily { return banner(cfg, target, "err", "The per-review cap cannot exceed the daily cap.") }
+    let saved = ReviewerSettings {
+        enabled: form_get(form, "enabled", "") == "1", provider: form_get(form, "provider", ""),
+        endpoint_url: endpoint.trim(), model: model.trim(),
+        daily_cap_usd_micros: daily, per_review_cap_usd_micros: each,
+    }
+    let invalid = "Choose a supported provider and supply an endpoint and model without credentials."
+    if (saved.provider != "openai_compat" && saved.provider != "anthropic") ||
+        (try http.parse_url(saved.endpoint_url)).is_err() || saved.model.is_empty() {
+        return banner(cfg, target, "err", invalid)
+    }
+    let file = ci_file(cfg, "ci_reviewer.key")
+    let previous = stored_reviewer_key(file) ?? return banner(cfg, target, "err", "Could not read the saved API key.")
+    let env = cfg.reviewer.api_key.trim()
+    let next_key = if !trimmed_key.is_empty() {
+        trimmed_key.clone()
+    } else if clear_key || previous.is_empty() {
+        env.clone()
+    } else { previous.clone() }
+    for key in [next_key, previous, env] {
+        if !key.is_empty() && (saved.endpoint_url.contains(key) || saved.model.contains(key)) {
+            return banner(cfg, target, "err", invalid)
+        }
+    }
+    if (try std.sys.Fs.write_durable(ci_file(cfg, "ci_reviewer.json"), std.json.encode(saved), .Stable)).is_err() {
+        return banner(cfg, target, "err", "Could not save reviewer settings.")
+    }
+    if clear_key {
+        if (try std.sys.Fs.remove(file)) is .Err(err) && !(err.kind is .NotFound) {
+            return banner(cfg, target, "err", "Settings saved, but the API key could not be cleared.")
+        }
+    } else if !trimmed_key.is_empty() && (try write_reviewer_key(file, trimmed_key)).is_err() {
+        return banner(cfg, target, "err", "Settings saved, but the API key could not be saved.")
+    }
+    banner(cfg, target, "ok", "Reviewer settings saved.")
+}
+
+priv fn reserve_review(mut fs: forge.ForgeStore, mut ci: ci_control.CiStore, settings: ci_reviewer.ReviewerConfig,
+    mut record: ci_control.CiReviewRecord) -> (i64, i64, bool) needs { std.sys.Fs } fails { forge.Error, ci_control.Error } {
+    fs.begin()?
+    defer { let _ = try fs.rollback() }
+    let spent = ci.sum_reviewer_spend_micros_since(record.created_at - record.created_at % 86400)?
+    let (allowed, _) = ci_reviewer.check_review_budget(settings, spent)
+    if allowed { record.token_cost_micros = std.num.min(settings.per_review_cap_usd_micros, settings.daily_cap_usd_micros - spent) }
+    (ci.create_review(record)?, spent, allowed)
+}
+
+priv fn open_spec_review(mut fs: forge.ForgeStore, mut ci: ci_control.CiStore, cfg: PortalConfig, repo: forge.Repo,
+    cr: forge.ChangeRequest, reason: str, now: i64) -> bool needs { std.sys.Fs, netffi.RawNet, netffi.Transport } {
+    let settings = load_reviewer(cfg) ?? return false
+    let ref_id = "CR #${cr.number} revision ${cr.current_rev}"
+    let record = ci_control.CiReviewRecord {
+        repo_id: repo.id.clone(), trigger_kind: "needs_spec_fix", ref_id: ref_id.clone(), diagnosis_md: reason.clone(), created_at: now,
+    }
+    let (id, spent, allowed) = reserve_review(mut fs, mut ci, settings, mut record) ?? return false
+    if !allowed { return true }
+    let excerpt = ""
+    if (try forge_cr.compute_cr_diff(mut fs, repo, cr.id, cr.current_rev, 0, "")) is .Ok(diff) { excerpt = diff.raw_unified.clone() }
+    let proposal = ci_reviewer.invoke_ci_reviewer(settings, ci_reviewer.ReviewRequest {
+        trigger_kind: "needs_spec_fix", repo_slug: "${repo.owner}/${repo.name}", ref_id, summary: cr.title.clone(),
+        failing_test: "", error_tail: reason.clone(), diff_excerpt: excerpt, recent_commits: [], branch_count: 1,
+        test_to_prod_ratio_x10: 0, mock_count: 0,
+    }, spent)
+    fs.begin() ?? return false
+    defer { let _ = try fs.rollback() }
+    let saved = ci.get_review(id) ?? return false
+    let .Some(current) = saved else { return false }
+    current.token_cost_micros = if proposal.blocked_by_budget { 0 } else { proposal.estimated_cost_micros }
+    if proposal.ok && pending_review(current) {
+        current.status = "proposed"
+        current.diagnosis_md = proposal.diagnosis_md.clone()
+        current.proposed_action = proposal.proposed_action.clone()
+    }
+    ci.update_review(current) ?? return false
+    true
+}
+
+priv fn decide_review(mut fs: forge.ForgeStore, mut ci: ci_control.CiStore, cfg: PortalConfig, id: i64,
+    decision: str, actor: str, now: i64) -> http.Response needs { std.sys.Fs } {
+    let target = "/ci/reviewer"
+    let status = match decision {
+        "return_to_agent" => "rejected"
+        "dismiss" => "dismissed"
+        "delete_or_fix_test" | "clarify_spec" | "approve_remedy" => "approved"
+        _ => return banner(cfg, target, "err", "Unknown decision.")
+    }
+    fs.begin() ?? return http.Response.status(500)
+    defer { let _ = try fs.rollback() }
+    let found = ci.get_review(id) ?? return http.Response.status(500)
+    let .Some(review) = found else { return http.Response.status(404) }
+    if !pending_review(review) { return banner(cfg, target, "err", "Review already decided.") }
+    if review.trigger_kind == "needs_spec_fix" {
+        let ref = review.ref_id.strip_prefix("CR #") ?? return http.Response.status(409)
+        let parts = ref.split_once(" revision ") ?? return http.Response.status(409)
+        let num = std.num.parse_i64(parts.before) ?? return http.Response.status(409)
+        let row = fs.get_cr_by_number(review.repo_id, num) ?? return http.Response.status(500)
+        let .Some(cr) = row else { return http.Response.status(404) }
+        if cr.state != "needs_spec_fix" || "${cr.current_rev}" != parts.after {
+            return banner(cfg, target, "err", "The flagged revision is no longer current.")
+        }
+        let _ = fs.create_comment(forge.CrComment {
+            cr_id: cr.id, rev_num: cr.current_rev, actor_kind: "human", actor_label: actor.clone(),
+            body: "Spec review decision: ${decision.replace("_", " ")}.", created_at: now,
+        }) ?? return http.Response.status(500)
+        cr.state = "open"
+        cr.updated_at = now
+        fs.update_cr(cr) ?? return http.Response.status(500)
+    }
+    ci.update_review(ci_control.CiReviewRecord { status, decided_by: actor.clone(), decided_at: now, ..review.clone() }) ?? return http.Response.status(500)
+    if (try fs.commit()).is_err() {
+        ci.update_review(review) ?? return http.Response.text(500, "Could not reconcile review decision.")
+        return http.Response.status(500)
+    }
+    banner(cfg, target, "ok", "Review decision recorded.")
+}

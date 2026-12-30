@@ -1,0 +1,530 @@
+namespace forge_cr
+
+priv fn fixture(mut store: forge.ForgeStore, root: str, name: str) -> forge.Repo needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { forge.Error } {
+    let cfg = forge.ForgeStorageConfig {
+        repos_dir: "$root/repos", hooks_dir: "$root/hooks", lfs_dir: "$root/lfs", logs_dir: "$root/logs",
+    }
+    let repo = forge.create_bare_repo(mut store, cfg, "org", name, "", "private", "main")?
+    let _ = branch(repo, "main", "", "base.txt", "base\n", "", "initial")?
+    repo
+}
+
+priv fn branch(repo: forge.Repo, name: str, parent: str, file: str, text: str, header: str, message: str) -> str needs { netffi.RawNet } fails { forge.Error } {
+    let blob = git_text(repo, ["hash-object", "-w", "--stdin"], text)?.trim()
+    let listing = "100644 blob $blob\t$file\n"
+    if file != "base.txt" {
+        let base = git_text(repo, ["hash-object", "-w", "--stdin"], "base\n")?.trim()
+        listing.push("100644 blob $base\tbase.txt\n")
+    }
+    let tree = git_text(repo, ["mktree"], listing)?.trim()
+    let who = "Agent <agent@example.org> 1700000000 +0000"
+    let raw = "tree $tree\n"
+    if !parent.is_empty() { raw.push("parent $parent\n") }
+    raw.push("author $who\ncommitter $who\n")
+    if !header.is_empty() { raw.push("change-id $header\n") }
+    raw.push("\n$message\n")
+    let sha = git_text(repo, ["hash-object", "-w", "-t", "commit", "--stdin"], raw)?.trim()
+    let _ = git_text(repo, ["update-ref", "refs/heads/$name", sha.clone()], "")?
+    sha
+}
+
+test "jj header, Gerrit trailer, branch fallback and immutable revisions with structured interdiff" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let r = fixture(mut s, d.path(), "one")?
+        let base = branch_sha(r, "main")?
+        let first = branch(r, "topic", base, "a b", "first\nsecond\n", "jj123", "one")?
+        let input = CrUpsertInput { repo_id: r.id.clone(), head_branch: "topic", title: "test" }
+        let (cr, v1) = upsert_cr(mut s, r, input)?
+        assert cr.change_id == "jj123" && cr.number == 1 && cr.current_rev == 1
+        assert v1.base_sha == base && v1.commit_sha == first && v1.files_changed == 1
+        assert v1.insertions == 2 && v1.deletions == 0
+        input.title = "updated"
+        input.body = "body"
+        let (same, unchanged) = upsert_cr(mut s, r, input)?
+        assert same.id == cr.id && same.title == "updated" && unchanged.id == v1.id
+        assert s.list_revisions(cr.id)?.len() == 1
+        let second = branch(r, "renamed", base, "a b", "first\n+++ new \"line\"", "jj123", "amend")?
+        input.head_branch = "renamed"
+        let (amended, v2) = upsert_cr(mut s, r, input)?
+        assert amended.id == cr.id && amended.current_rev == 2 && v2.rev_num == 2
+        assert v2.commit_sha == second && s.list_revisions(cr.id)?[0].commit_sha == first
+        let diff = compute_cr_diff(mut s, r, cr.id, 1, 0, "")?
+        assert diff.from_sha == base && diff.to_sha == first && diff.raw_unified.starts_with("diff --git ")
+        assert diff.files.len() == 1 && diff.files[0].status == "added" && diff.files[0].new_path == "a b"
+        assert diff.files[0].insertions == 2 && diff.files[0].hunks[0].old_count == 0
+        let inter = compute_cr_diff(mut s, r, cr.id, 2, 1, "a b")?
+        assert inter.from_sha == first && inter.to_sha == second && inter.files.len() == 1
+        let f = inter.files[0]
+        assert f.insertions == 1 && f.deletions == 1 && f.status == "modified"
+        let h = f.hunks[0]
+        assert !h.hunk_id.is_empty() && h.old_count == 2 && h.new_count == 2 && h.lines.len() == 3
+        assert h.lines[0].kind == "ctx" && h.lines[0].old_line == 1 && h.lines[0].new_line == 1
+        assert h.lines[1].kind == "del" && h.lines[1].old_line == 2 && h.lines[1].new_line == 0
+        assert h.lines[2].kind == "add" && h.lines[2].text == "+++ new \"line\"" && h.lines[2].new_line == 2
+        let decoded = std.json.decode<StructuredDiff>(diff_to_json(inter))?
+        assert decoded.files[0].hunks[0].lines[2].text == h.lines[2].text
+        assert compute_cr_diff(mut s, r, cr.id, 2, 1, "")?.files[0].hunks[0].hunk_id == h.hunk_id
+        assert compute_cr_diff(mut s, r, cr.id, 2, 1, "*")?.files.is_empty()
+        let _ = branch(r, "other", base, "base.txt", "other\n", "", "two\n\nChange-Id: Iabc")?
+        input.head_branch = "other"
+        let (gerrit, gv) = upsert_cr(mut s, r, input)?
+        assert gerrit.change_id == "Iabc" && gerrit.number == 2 && gv.deletions == 1
+        let (again, _) = upsert_cr(mut s, r, input)?
+        assert again.id == gerrit.id && again.current_rev == 1
+        let _ = branch(r, "other", gv.commit_sha, "base.txt", "other2\n", "", "no trailer")?
+        let (fallback, _) = upsert_cr(mut s, r, input)?
+        assert fallback.id == gerrit.id && fallback.change_id == "Iabc" && fallback.current_rev == 2
+        let other = fixture(mut s, d.path(), "two")?
+        let (random, _) = upsert_cr(mut s, other, CrUpsertInput { repo_id: other.id.clone(), head_branch: "main" })?
+        assert random.number == 1 && random.change_id.len() == 16
+        random.state = "closed"
+        s.update_cr(random)?
+        assert list_triage_crs(mut s, "all", "")?.len() == 3
+        assert list_triage_crs(mut s, "open", r.id)?.len() == 2
+        assert list_triage_crs(mut s, "closed", "")?[0].id == random.id
+        assert (try compute_cr_diff(mut s, other, cr.id, 1, 0, "")).is_err()
+    }
+}
+
+test "review writes verdict and general and inline comments together and rolls back invalid replies" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let r = fixture(mut s, d.path(), "review")?
+        let (cr, _) = upsert_cr(mut s, r, CrUpsertInput { repo_id: r.id.clone(), head_branch: "main" })?
+        let review = AtomicReviewInput {
+            rev_num: 1, verdict_state: "changes_requested", label: "Code-Review", score_bps: -1,
+            actor_label: "reviewer", body: "summary",
+            comments: [InlineCommentInput { path: "base.txt", side: "new", line_num: 1, hunk_id: "h", body: "fix" }],
+        }
+        let verdict = submit_atomic_review(mut s, cr.id, review)?
+        assert verdict.id > 0 && verdict.score_bps == -1 && verdict.summary == "summary"
+        let comments = s.list_comments(cr.id)?
+        assert comments.len() == 2 && comments[0].body == "summary" && comments[1].hunk_id == "h"
+        let parent = comments[1].id
+        review.verdict_state = "approve"
+        review.comments = [
+            InlineCommentInput { parent_id: parent, body: "done", resolve: true },
+            InlineCommentInput { parent_id: 999, body: "invalid" },
+        ]
+        assert (try submit_atomic_review(mut s, cr.id, review)).is_err()
+        assert s.list_verdicts(cr.id)?.len() == 1 && s.list_comments(cr.id)?.len() == 2
+        assert !s.list_comments(cr.id)?[1].resolved
+        let _ = review.comments.pop()?
+        review.body = ""
+        let _ = submit_atomic_review(mut s, cr.id, review)?
+        let done = s.list_comments(cr.id)?
+        assert done.len() == 3 && done[1].resolved && done[2].parent_id == parent
+        assert s.list_verdicts(cr.id)?.len() == 2
+    }
+}
+
+priv fn open_topic(mut s: forge.ForgeStore, r: forge.Repo, name: str, file: str, parent: i64, token_id: i64) -> forge.ChangeRequest needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { forge.Error } {
+    let base = branch_sha(r, "main")?
+    let _ = branch(r, name, base, file, "$name\n", "", name)?
+    let (cr, _) = upsert_cr(mut s, r, CrUpsertInput {
+        repo_id: r.id.clone(), head_branch: name.clone(), title: name.clone(), stack_parent_number: parent,
+        author_kind: "agent", author_token_id: token_id, agent_run_id: name.clone(),
+    })?
+    cr
+}
+
+priv fn queue_four(mut s: forge.ForgeStore, r: forge.Repo) -> Vec<i64> needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { forge.Error } {
+    let ids: Vec<i64> = []
+    for name in ["a", "b", "c", "d"] {
+        let (token, key) = forge.mint_token(mut s, forge.TokenSpec { name: name.clone(), kind: "agent" })?
+        assert key.starts_with("ich_agt_") && token.revoked_at == 0
+        let cr = open_topic(mut s, r, name, name, 0, token.id)?
+        let entry = enqueue_cr(mut s, r, cr.id, "build")?
+        assert entry.cr_id == cr.id && entry.state == "queued"
+        ids.push(cr.id)
+    }
+    ids
+}
+
+priv fn next_plan(mut s: forge.ForgeStore, r: forge.Repo, size: i64) -> BatchPlan needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { forge.Error } {
+    let .Some(plan) = assemble_next_batch(mut s, r, QueueConfig { max_batch_size: size })? else {
+        fail forge.Error.Invalid { detail: "expected a queued batch" }
+    }
+    plan
+}
+
+priv fn ref_exists(r: forge.Repo, name: str) -> bool needs { netffi.RawNet } fails { forge.Error } {
+    git_exec(r, ["show-ref", "--verify", "--quiet", name.clone()], "")?.exit_code == 0
+}
+
+test "single writer merges four agents by CAS, revokes their tokens and cleans up" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let r = fixture(mut s, d.path(), "success")?
+        let base = branch_sha(r, "main")?
+        let ids = queue_four(mut s, r)?
+        let plan = next_plan(mut s, r, 12)?
+        assert plan.cr_ids == ids && plan.base_sha == base && plan.test_sha != base
+        assert ref_exists(r, plan.batch_ref)? && branch_sha(r, "main")? == base
+        assert assemble_next_batch(mut s, r, QueueConfig {})?.is_none()
+        for entry in s.list_queue(r.id)? {
+            assert entry.state == "testing" && entry.test_sha == plan.test_sha && entry.batch_id == plan.batch_id
+        }
+        let result = resolve_batch_result(mut s, r, plan.batch_id, "success", "")?
+        assert result.action == "merged" && result.merged_cr_ids == ids
+        assert branch_sha(r, "main")? == plan.test_sha && !ref_exists(r, plan.batch_ref)?
+        assert git_text(r, ["rev-list", "--count", "--first-parent", "main"], "")?.trim() == "5"
+        assert list_triage_crs(mut s, "merged", r.id)?.len() == 4
+        for cr in s.list_crs(r.id)? {
+            assert cr.state == "merged" && cr.merged_sha == plan.test_sha && cr.merged_at > 0
+            assert forge.read_blob(r.disk_path, "main", cr.head_branch)? == .Some("${cr.head_branch}\n")
+            let .Some(tok) = s.get_token(cr.author_token_id)? else {
+                assert false
+                return
+            }
+            assert tok.revoked_at > 0
+        }
+        let replay = resolve_batch_result(mut s, r, plan.batch_id, "success", "")?
+        assert replay.merged_cr_ids == ids
+    }
+}
+
+test "merge conflicts eject only the overlapping change and preflight reports exact paths" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let r = fixture(mut s, d.path(), "conflict")?
+        let one = open_topic(mut s, r, "one", "shared file", 0, 0)?
+        let two = open_topic(mut s, r, "two", "shared file", 0, 0)?
+        let child = open_topic(mut s, r, "child", "dependent", two.number, 0)?
+        let (pat, _) = forge.mint_token(mut s, forge.TokenSpec { name: "keep" })?
+        let clean = open_topic(mut s, r, "clean", "other", 0, pat.id)?
+        for id in [one.id, child.id, clean.id] { let _ = enqueue_cr(mut s, r, id, "build")? }
+        let plan = next_plan(mut s, r, 12)?
+        assert plan.cr_ids == [one.id, clean.id] && plan.conflicted_cr_ids == [two.id]
+        assert plan.conflict_details == ["shared file"]
+        let entries = s.list_queue(r.id)?
+        assert entries[1].state == "ejected" && entries[1].error_tail == "shared file"
+        assert entries[2].state == "queued"
+        let _ = resolve_batch_result(mut s, r, plan.batch_id, "success", "")?
+        assert forge.read_blob(r.disk_path, "main", "shared file")? == .Some("one\n")
+        assert forge.read_blob(r.disk_path, "main", "other")? == .Some("clean\n")
+        assert s.list_tokens()?[0].revoked_at == 0
+        let rejected = try enqueue_cr(mut s, r, two.id, "retry")
+        let .Err(forge.Error.Invalid { detail }) = rejected else {
+            assert false
+            return
+        }
+        assert detail == "shared file" && s.list_queue(r.id)?[1].state == "ejected"
+        assert assemble_next_batch(mut s, r, QueueConfig {})?.is_none()
+    }
+}
+
+test "spot retries exactly, bisect creates two live halves and isolates one failing change" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let r = fixture(mut s, d.path(), "bisect")?
+        let ids = queue_four(mut s, r)?
+        let plan = next_plan(mut s, r, 4)?
+        let spot = resolve_batch_result(mut s, r, plan.batch_id, "spot_preempted", "instance gone")?
+        assert spot.action == "retry_spot" && spot.split_batches.is_empty() && spot.ejected_cr_ids.is_empty()
+        assert !ref_exists(r, plan.batch_ref)?
+        for e in s.list_queue(r.id)? { assert e.state == "queued" && e.error_tail.is_empty() }
+        let extra = open_topic(mut s, r, "extra", "extra", 0, 0)?
+        let _ = enqueue_cr(mut s, r, extra.id, "build")?
+        let retry = next_plan(mut s, r, 12)?
+        assert retry.cr_ids == ids && retry.batch_id != plan.batch_id
+        let result = resolve_batch_result(mut s, r, retry.batch_id, "failure", "failed")?
+        assert result.action == "split" && result.split_batches.len() == 2
+        assert !ref_exists(r, retry.batch_ref)? && result.ejected_cr_ids.is_empty()
+        let left = result.split_batches[0]
+        let right = result.split_batches[1]
+        assert left.cr_ids == [ids[0], ids[1]] && right.cr_ids == [ids[2], ids[3]]
+        assert left.batch_id != right.batch_id && left.base_sha == right.base_sha
+        assert ref_exists(r, left.batch_ref)? && ref_exists(r, right.batch_ref)?
+        assert forge.read_blob(r.disk_path, left.test_sha, "a")? == .Some("a\n")
+        assert forge.read_blob(r.disk_path, right.test_sha, "a")?.is_none()
+        let singles = resolve_batch_result(mut s, r, left.batch_id, "failure", "red")?
+        assert singles.split_batches.len() == 2 && singles.split_batches[0].cr_ids == [ids[0]]
+        let bad = singles.split_batches[0]
+        let culprit = resolve_batch_result(mut s, r, bad.batch_id, "failure", "failed test")?
+        assert culprit.action == "ejected" && culprit.ejected_cr_ids == [ids[0]]
+        assert !ref_exists(r, bad.batch_ref)? && s.list_queue(r.id)?[0].error_tail == "failed test"
+        assert s.list_queue(r.id)?[0].state == "ejected"
+        for tok in s.list_tokens()? { assert tok.revoked_at == 0 }
+        let _ = resolve_batch_result(mut s, r, right.batch_id, "success", "")?
+        let stale = resolve_batch_result(mut s, r, singles.split_batches[1].batch_id, "success", "")?
+        assert stale.action == "retry_stale" && branch_sha(r, "main")? == right.test_sha
+        let rebased = next_plan(mut s, r, 12)?
+        assert rebased.base_sha == right.test_sha && rebased.cr_ids == [ids[1]]
+    }
+}
+
+test "enqueue stacks bottom up, overflow keeps the chain together and stale revisions never land" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let r = fixture(mut s, d.path(), "stack")?
+        let a = open_topic(mut s, r, "a", "a", 0, 0)?
+        let b = open_topic(mut s, r, "b", "b", a.number, 0)?
+        let c = open_topic(mut s, r, "c", "c", b.number, 0)?
+        let entry = enqueue_cr(mut s, r, c.id, "build")?
+        assert entry.position == 3 && enqueue_cr(mut s, r, c.id, "again")?.id == entry.id
+        let plan = next_plan(mut s, r, 2)?
+        assert plan.cr_ids == [a.id, b.id, c.id]
+        let _ = branch(r, "a", plan.base_sha, "a", "amended\n", "", "amend")?
+        let (updated, _) = upsert_cr(mut s, r, CrUpsertInput { repo_id: r.id.clone(), head_branch: "a" })?
+        assert updated.current_rev == 2
+        let stale = resolve_batch_result(mut s, r, plan.batch_id, "success", "")?
+        assert stale.action == "retry_stale" && branch_sha(r, "main")? == plan.base_sha
+        assert !ref_exists(r, plan.batch_ref)? && list_triage_crs(mut s, "merged", "")?.is_empty()
+        let retry = next_plan(mut s, r, 2)?
+        assert forge.read_blob(r.disk_path, retry.test_sha, "a")? == .Some("amended\n")
+    }
+}
+
+test "interdiff keeps binary files, renames, type changes and multiple hunks aligned" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let r = fixture(mut s, d.path(), "paths")?
+        let main = branch_sha(r, "main")?
+        let text = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\n"
+        let first = branch(r, "topic", main, "many", text, "", "first")?
+        let input = CrUpsertInput { repo_id: r.id.clone(), head_branch: "topic", change_id: "explicit" }
+        let (cr, _) = upsert_cr(mut s, r, input)?
+        assert cr.change_id == "explicit"
+        let link = git_text(r, ["hash-object", "-w", "--stdin"], "many")?.trim()
+        let data = git_text(r, ["hash-object", "-w", "--stdin"], "a\x00b")?.trim()
+        let changed = git_text(r, ["hash-object", "-w", "--stdin"], "A\nb\nc\nd\ne\nf\ng\nh\ni\nj\nK\n")?.trim()
+        let tree = git_text(r, ["mktree"], "120000 blob $link\tbase.txt\n100644 blob $data\tbinary\n100644 blob $changed\tmany\n")?.trim()
+        let second = git_text(r, ["commit-tree", tree.clone(), "-p", first], "second")?.trim()
+        let _ = git_text(r, ["update-ref", "refs/heads/topic", second.clone()], "")?
+        let _ = upsert_cr(mut s, r, input)?
+        let inter = compute_cr_diff(mut s, r, cr.id, 2, 1, "")?
+        assert inter.files.len() == 3
+        assert inter.files[0].deletions == 1 && inter.files[0].insertions == 1
+        assert inter.files[1].new_path == "binary" && inter.files[1].hunks.is_empty()
+        let many = inter.files[2]
+        assert many.hunks.len() == 2 && many.insertions == 2 && many.deletions == 2
+        assert many.hunks[1].lines[3].old_line == 11 && many.hunks[1].lines[4].new_line == 11
+        let renamed = git_text(r, ["mktree"], "120000 blob $link\tbase.txt\n100644 blob $data\tbinary\n100644 blob $changed\tnew file\n")?.trim()
+        let third = git_text(r, ["commit-tree", renamed, "-p", second], "rename")?.trim()
+        let _ = git_text(r, ["update-ref", "refs/heads/topic", third], "")?
+        let _ = upsert_cr(mut s, r, input)?
+        let renames = compute_cr_diff(mut s, r, cr.id, 3, 2, "")?
+        assert renames.files.len() == 1 && renames.files[0].status == "renamed"
+        assert renames.files[0].old_path == "many" && renames.files[0].new_path == "new file"
+    }
+}
+
+test "a bisected stack cannot merge through its failed parent or block the next change" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let r = fixture(mut s, d.path(), "blocked")?
+        let a = open_topic(mut s, r, "a", "base.txt", 0, 0)?
+        let _ = branch(r, "b", branch_sha(r, "a")?, "base.txt", "child\n", "", "child")?
+        let (b, _) = upsert_cr(mut s, r, CrUpsertInput {
+            repo_id: r.id.clone(), head_branch: "b", stack_parent_number: a.number,
+        })?
+        let _ = enqueue_cr(mut s, r, b.id, "build")?
+        let batch = next_plan(mut s, r, 2)?
+        let split = resolve_batch_result(mut s, r, batch.batch_id, "failure", "bad")?
+        let _ = resolve_batch_result(mut s, r, split.split_batches[0].batch_id, "failure", "bad")?
+        let dependent = resolve_batch_result(mut s, r, split.split_batches[1].batch_id, "success", "")?
+        assert dependent.merged_cr_ids.is_empty() && branch_sha(r, "main")? == batch.base_sha
+        let clean = open_topic(mut s, r, "clean", "clean", 0, 0)?
+        let _ = enqueue_cr(mut s, r, clean.id, "build")?
+        assert next_plan(mut s, r, 2)?.cr_ids == [clean.id]
+    }
+}
+
+test "queue isolates release from main and squash has only the tested release parent" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let r = fixture(mut s, d.path(), "release")?
+        r.merge_strategy = "squash"
+        let base = branch_sha(r, "main")?
+        let release = branch(r, "release", base, "fix", "release\n", "", "release")?
+        let _ = branch(r, "hotfix", release, "fix", "hotfix\n", "", "fix")?
+        let main = branch(r, "main", base, "fix", "incompatible\n", "", "main")?
+        let (fix, _) = upsert_cr(mut s, r, CrUpsertInput {
+            repo_id: r.id.clone(), head_branch: "hotfix", base_branch: "release",
+        })?
+        let other = open_topic(mut s, r, "later", "later", 0, 0)?
+        let _ = enqueue_cr(mut s, r, fix.id, "build")?
+        let _ = enqueue_cr(mut s, r, other.id, "build")?
+        let plan = next_plan(mut s, r, 12)?
+        assert plan.cr_ids == [fix.id] && plan.base_sha == release
+        let result = resolve_batch_result(mut s, r, plan.batch_id, "success", "")?
+        assert result.merged_cr_ids == [fix.id]
+        assert branch_sha(r, "main")? == main && branch_sha(r, "release")? == plan.test_sha
+        let parents = git_text(r, ["rev-list", "--parents", "-n", "1", "refs/heads/release"], "")?.trim().split(" ")
+        assert parents == [plan.test_sha.clone(), release.clone()]
+        assert next_plan(mut s, r, 12)?.cr_ids == [other.id]
+    }
+}
+
+test "fast forward reuses the exact commit and retargeting to an identical base invalidates a batch" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let r = fixture(mut s, d.path(), "ff")?
+        let base = branch_sha(r, "main")?
+        let _ = git_text(r, ["update-ref", "refs/heads/release", base.clone()], "")?
+        let cr = open_topic(mut s, r, "fast", "fast", 0, 0)?
+        let _ = enqueue_cr(mut s, r, cr.id, "build")?
+        let plan = next_plan(mut s, r, 12)?
+        assert plan.test_sha == branch_sha(r, "fast")?
+        cr.base_branch = "release"
+        s.update_cr(cr)?
+        assert resolve_batch_result(mut s, r, plan.batch_id, "success", "")?.action == "retry_stale"
+        assert branch_sha(r, "main")? == base && branch_sha(r, "release")? == base
+        r.merge_strategy = "merge"
+        let retry = next_plan(mut s, r, 12)?
+        let parents = git_text(r, ["rev-list", "--parents", "-n", "1", retry.test_sha.clone()], "")?.trim().split(" ")
+        assert parents == [retry.test_sha.clone(), base, plan.test_sha.clone()]
+    }
+}
+
+test "parallel queue separates branches and overlapping lanes, retrying only failed targets" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let r = fixture(mut s, d.path(), "lanes")?
+        let ids = queue_four(mut s, r)?
+        let _ = git_text(r, ["update-ref", "refs/heads/release", branch_sha(r, "main")?], "")?
+        let release = repo_cr(mut s, r, ids[3])?
+        release.base_branch = "release"
+        s.update_cr(release)?
+        let sigs: Vec<(i64, Vec<u64>)> = [(ids[0], [11]), (ids[1], [22]), (ids[2], [11]), (ids[3], [11])]
+        let plans = assemble_parallel_batches(mut s, r, QueueConfig {}, sigs)?
+        assert plans.len() == 3 && plans[0].cr_ids == [ids[0], ids[2]] && plans[1].cr_ids == [ids[1]]
+        assert plans[2].target_branch == "release" && plans[2].cr_ids == [ids[3]]
+        for plan in plans { assert ref_exists(r, plan.batch_ref)? }
+        assert assemble_parallel_batches(mut s, r, QueueConfig {}, sigs)?.is_empty()
+        let (out, targets) = resolve_batch_with_failed_targets(mut s, r, plans[0].batch_id, "failure", ["only-this-test"], "failed")?
+        assert out.action == "split" && out.split_batches.len() == 2 && targets == ["only-this-test"]
+        assert out.split_batches[0].cr_ids == [ids[0]] && out.split_batches[1].cr_ids == [ids[2]]
+        let (single, remaining) = resolve_batch_with_failed_targets(mut s, r, out.split_batches[0].batch_id, "failure", targets, "failed")?
+        assert single.ejected_cr_ids == [ids[0]] && remaining.is_empty()
+    }
+}
+
+test "four disjoint parallel lanes land in one test round in any completion order" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let r = fixture(mut s, d.path(), "green")?
+        let base = branch_sha(r, "main")?
+        let ids = queue_four(mut s, r)?
+        let sigs: Vec<(i64, Vec<u64>)> = [(ids[0], [11]), (ids[1], [22]), (ids[2], [33]), (ids[3], [44])]
+        let plans = assemble_parallel_batches(mut s, r, QueueConfig {}, sigs)?
+        assert plans.len() == 4
+        for i in [2u64, 0u64, 3u64, 1u64] {
+            let plan = plans[i]
+            assert plan.base_sha == base && plan.cr_ids == [ids[i]]
+            let kind = if i == 1 { "pass" } else { "success" }
+            let result = resolve_batch_result(mut s, r, plan.batch_id, kind, "")?
+            assert result.action == "merged" && result.merged_cr_ids == [ids[i]]
+            let tip = branch_sha(r, "main")?
+            assert repo_cr(mut s, r, ids[i])?.merged_sha == tip && !ref_exists(r, plan.batch_ref)?
+            assert git_exec(r, ["merge-base", "--is-ancestor", plan.test_sha.clone(), tip], "")?.exit_code == 0
+        }
+        for name in ["a", "b", "c", "d"] { assert forge.read_blob(r.disk_path, "main", name)? == .Some("$name\n") }
+        for row in s.list_queue(r.id)? { assert row.state == "merged" }
+        assert assemble_parallel_batches(mut s, r, QueueConfig {}, sigs)?.is_empty()
+    }
+}
+
+test "parallel lanes retry after a real conflict or an unqueued branch advance" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let r = fixture(mut s, d.path(), "drift")?
+        let a = open_topic(mut s, r, "a", "shared", 0, 0)?
+        let b = open_topic(mut s, r, "b", "shared", 0, 0)?
+        let c = open_topic(mut s, r, "c", "independent", 0, 0)?
+        for id in [a.id, b.id, c.id] { let _ = enqueue_cr(mut s, r, id, "build")? }
+        let sigs: Vec<(i64, Vec<u64>)> = [(a.id, [1]), (b.id, [2]), (c.id, [3])]
+        let plans = assemble_parallel_batches(mut s, r, QueueConfig {}, sigs)?
+        assert plans.len() == 3
+        assert resolve_batch_result(mut s, r, plans[0].batch_id, "success", "")?.action == "merged"
+        assert resolve_batch_result(mut s, r, plans[1].batch_id, "success", "")?.action == "retry_stale"
+        assert branch_sha(r, "main")? == plans[0].test_sha && repo_cr(mut s, r, b.id)?.state == "open"
+        let external = branch(r, "main", plans[0].test_sha, "external", "external\n", "", "direct push")?
+        assert resolve_batch_result(mut s, r, plans[2].batch_id, "success", "")?.action == "retry_stale"
+        assert branch_sha(r, "main")? == external && repo_cr(mut s, r, c.id)?.state == "open"
+    }
+}
+
+test "parallel queue serializes unknown impact and returns an empty full suite marker" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let r = fixture(mut s, d.path(), "unknown")?
+        let ids = queue_four(mut s, r)?
+        let cfg = QueueConfig { max_batch_size: 2 }
+        let plans = assemble_parallel_batches(mut s, r, cfg, [])?
+        assert plans.len() == 1 && plans[0].cr_ids == [ids[0], ids[1]]
+        assert assemble_parallel_batches(mut s, r, cfg, [])?.is_empty()
+        let (spot, _) = resolve_batch_with_failed_targets(mut s, r, plans[0].batch_id, "spot_preempted", [], "lost host")?
+        assert spot.action == "retry_spot"
+        let retried = assemble_parallel_batches(mut s, r, cfg, [])?
+        assert retried.len() == 1 && retried[0].cr_ids == plans[0].cr_ids
+        let (out, targets) = resolve_batch_with_failed_targets(mut s, r, retried[0].batch_id, "failure", [], "failed")?
+        assert out.split_batches.len() == 2 && targets.is_empty()
+    }
+}
+
+test "needs_spec_fix records one auditable comment and takes queued changes out of rotation" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let r = fixture(mut s, d.path(), "contradiction")?
+        let cr = open_topic(mut s, r, "topic", "topic.txt", 0, 0)?
+        let _ = enqueue_cr(mut s, r, cr.id, "worker")?
+        assert (try flag_cr_needs_spec_fix(mut s, cr.id, "agent", "worker", "  ")).is_err()
+        assert (try flag_cr_needs_spec_fix(mut s, cr.id, "unknown", "worker", "invalid actor")).is_err()
+        let updated = flag_cr_needs_spec_fix(mut s, cr.id, "agent", "worker", "expects true and false")?
+        assert updated.state == "needs_spec_fix" && repo_cr(mut s, r, cr.id)?.state == updated.state
+        assert (try flag_cr_needs_spec_fix(mut s, cr.id, "agent", "worker", "duplicate")).is_err()
+        assert assemble_next_batch(mut s, r, QueueConfig {})?.is_none()
+        let events = s.list_audit_events(r.id)?
+        assert events.len() == 1 && events[0].action == "cr.needs_spec_fix" && events[0].actor_label == "worker"
+        let notes = s.list_comments(cr.id)?
+        assert notes.len() == 1 && notes[0].body.contains("expects true and false") && notes[0].rev_num == cr.current_rev
+    }
+}

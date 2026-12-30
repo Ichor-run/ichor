@@ -1,0 +1,259 @@
+namespace core
+
+@derive(std.Json)
+pub struct JobRequirements {
+    pub eligible: bool
+    pub os: str
+    pub arch: str
+    pub min_vcpu: u64
+    pub min_ram_gb: u64
+    pub force_provider: Option<ProviderKind>
+    pub require_ondemand: bool
+    pub is_heavy: bool
+}
+
+@derive(std.Json)
+pub enum DispatchDecision {
+    Selected { pool_id: str, provider: ProviderKind, reason: str }
+    QueueLocal { reason: str }
+    Rejected { reason: str }
+}
+
+/// Returns true only for workflows targeting self-hosted or Ichor runners (never `ubuntu-latest`, etc.).
+pub fn is_self_hosted_eligible(labels: Vec<str>) -> bool {
+    for lbl in labels {
+        let low = ascii_lower(lbl.trim())
+        if low == "self-hosted" || low == "ichor" || low == "local-mac" || low == "macos-arm64" || low == "ci-heavy" || low == "coolify" {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses GitHub workflow `runs-on:` labels into normalized hardware & affinity requirements.
+pub fn parse_job_requirements(labels: Vec<str>, job_name: str) -> JobRequirements {
+    let eligible = is_self_hosted_eligible(labels)
+    let os: str = "linux"
+    let arch: str = "x64"
+    let min_vcpu: u64 = 2
+    let min_ram_gb: u64 = 4
+    let force_provider: Option<ProviderKind> = .None
+    let require_ondemand: bool = false
+    let is_heavy: bool = false
+
+    for lbl in labels {
+        let low = ascii_lower(lbl.trim())
+        if low == "macos" || low == "local-mac" || low == "macos-arm64" || low == "mac" {
+            os = "macos"
+            arch = "arm64"
+            force_provider = .Some(.Local)
+        } else if low == "windows" || low == "local-windows" || low == "win32" {
+            os = "windows"
+        } else if low == "arm64" || low == "aarch64" {
+            arch = "arm64"
+        } else if low == "ci-heavy" || low == "cpu4" || low == "4vcpu" {
+            if min_vcpu < 4 { min_vcpu = 4 }
+            if min_ram_gb < 8 { min_ram_gb = 8 }
+            is_heavy = true
+        } else if low == "ram16" || low == "16gb" {
+            if min_vcpu < 4 { min_vcpu = 4 }
+            if min_ram_gb < 16 { min_ram_gb = 16 }
+            is_heavy = true
+        } else if low == "cpu8" || low == "8vcpu" {
+            if min_vcpu < 8 { min_vcpu = 8 }
+            if min_ram_gb < 16 { min_ram_gb = 16 }
+            is_heavy = true
+        } else if low == "azure" {
+            force_provider = .Some(.Azure)
+        } else if low == "aws" {
+            force_provider = .Some(.Aws)
+        } else if low == "local" {
+            force_provider = .Some(.Local)
+        } else if low == "ondemand" || low == "no-spot" {
+            require_ondemand = true
+        }
+    }
+
+    if job_name.contains("backend-shard") || job_name.contains("e2e") || job_name.contains("wasm") {
+        if min_vcpu < 4 { min_vcpu = 4 }
+        if min_ram_gb < 8 { min_ram_gb = 8 }
+        is_heavy = true
+    }
+
+    JobRequirements { eligible, os, arch, min_vcpu, min_ram_gb, force_provider, require_ondemand, is_heavy }
+}
+
+pub fn effective_pools_for_nodes(pools: [RunnerPool], nodes: [LocalNode]) -> Vec<RunnerPool> {
+    let effective: Vec<RunnerPool> = []
+    for pool in pools {
+        let p = pool.clone()
+        if p.provider is .Local {
+            let online = for node in nodes {
+                if node.online && node.os == p.os && node.arch == p.arch { break true }
+            } else { false }
+            if !online {
+                p.enabled = false
+                p.max_concurrency = 0
+            }
+        }
+        effective.push(p)
+    }
+    effective
+}
+
+/// Local-first hybrid spillover router:
+/// 0. Rejects GitHub-hosted jobs (`ubuntu-latest`, `windows-latest`, etc.) cleanly.
+/// 1. Routes macOS jobs to the local macOS pool.
+/// 2. Routes small/steady Linux loads to local self-hosted capacity up to `policy.local_max_concurrent`.
+/// 3. Spills heavy/overflow concurrent loads to the cheapest enabled cloud Spot pool (Azure eastus2 first, AWS us-east-1 second).
+/// 4. Enforces hard daily and monthly spend guardrails; if budget is exceeded, queues onto local capacity.
+pub fn choose_pool(
+    req: JobRequirements,
+    policy: PolicyConfig,
+    costs: CostSummary,
+    pools: Vec<RunnerPool>,
+) -> DispatchDecision {
+    if !req.eligible {
+        return .Rejected { reason: "job does not target self-hosted or ichor labels" }
+    }
+
+    // Hard macOS affinity -> local macOS runner
+    if req.os == "macos" {
+        for p in pools {
+            if p.enabled && p.max_concurrency > 0 && p.os == "macos" && p.arch == req.arch && p.provider is .Local {
+                let cap = std.num.min(p.max_concurrency, policy.mac_max_concurrent)
+                if p.active_count < cap {
+                    return .Selected {
+                        pool_id: p.id.clone(),
+                        provider: .Local,
+                        reason: "macOS job pinned to local macOS runner",
+                    }
+                }
+                return .QueueLocal { reason: "All local macOS runner slots are busy, queueing locally" }
+            }
+        }
+        return .Rejected { reason: "no enabled macOS pool" }
+    }
+
+    let try_local_first = match req.force_provider {
+        .Some(.Local) => true
+        .Some(.Azure) | .Some(.Aws) => false
+        .None => !(policy.mode is .Performance && req.is_heavy)
+    }
+
+    // 1. Try local Linux capacity first (respecting the concurrency cap)
+    if try_local_first {
+        for p in pools {
+            if p.enabled && p.max_concurrency > 0 && p.provider is .Local && p.os == req.os && p.arch == req.arch && p.vcpu >= req.min_vcpu && p.ram_gb >= req.min_ram_gb {
+                let cap = std.num.min(p.max_concurrency, policy.local_max_concurrent)
+                if p.active_count < cap {
+                    return .Selected {
+                        pool_id: p.id.clone(),
+                        provider: .Local,
+                        reason: "local capacity available under host cap",
+                    }
+                }
+            }
+        }
+    }
+
+    if req.force_provider is .Some(.Local) {
+        return .QueueLocal { reason: "local-only job waiting for local slot" }
+    }
+
+    // 2. Enforce budget guardrail before launching any cloud VM
+    if costs.budget_exceeded {
+        return .QueueLocal { reason: "cloud budget ceiling reached; holding overflow for local runners" }
+    }
+
+    // 3. Pick cheapest eligible cloud Spot pool (Azure eastus2 -> AWS us-east-1)
+    let best_idx: Option<u64> = .None
+    let best_price: u64 = std.u64.MAX
+    let best_prio: u64 = std.u64.MAX
+
+    for i in 0..pools.len() {
+        let p = pools.get_view(i)
+        let .Some(pool) = p else { continue }
+        if !pool.enabled || pool.provider is .Local { continue }
+        if pool.os != req.os || pool.arch != req.arch || pool.vcpu < req.min_vcpu || pool.ram_gb < req.min_ram_gb { continue }
+        if pool.active_count >= pool.max_concurrency { continue }
+        if req.force_provider is .Some(fp) && pool.provider != fp { continue }
+        if req.require_ondemand && pool.spot { continue }
+        if !req.require_ondemand && !pool.spot { continue }
+
+        let better = if pool.hourly_usd_micros < best_price {
+            true
+        } else if pool.hourly_usd_micros == best_price && pool.priority < best_prio {
+            true
+        } else {
+            false
+        }
+        if better {
+            best_idx = .Some(i)
+            best_price = pool.hourly_usd_micros
+            best_prio = pool.priority
+        }
+    }
+
+    if best_idx is .Some(idx) {
+        let p = pools[idx]
+        let reason = if p.spot {
+            "spilled burst to cheapest Spot pool"
+        } else {
+            "dispatched to On-Demand pool as requested"
+        }
+        return .Selected { pool_id: p.id.clone(), provider: p.provider, reason }
+    }
+
+    // 4. Optional On-Demand cloud fallback if Spot pools are saturated
+    let allow_od = policy.allow_ondemand_fallback && !(policy.mode is .Economy)
+    if allow_od && !req.require_ondemand {
+        for p in pools {
+            if !p.enabled || p.provider is .Local || p.spot { continue }
+            if p.os != req.os || p.arch != req.arch || p.vcpu < req.min_vcpu || p.ram_gb < req.min_ram_gb { continue }
+            if p.active_count >= p.max_concurrency { continue }
+            if req.force_provider is .Some(fp) && p.provider != fp { continue }
+            return .Selected {
+                pool_id: p.id.clone(),
+                provider: p.provider,
+                reason: "Spot pools saturated; fell back to On-Demand",
+            }
+        }
+    }
+
+    // 5. Performance mode heavy job fallback: try local ONLY when provider was NOT explicitly forced to cloud
+    if !try_local_first && req.force_provider is .None {
+        for p in pools {
+            if p.enabled && p.max_concurrency > 0 && p.provider is .Local && p.os == req.os && p.arch == req.arch && p.vcpu >= req.min_vcpu && p.ram_gb >= req.min_ram_gb {
+                let cap = std.num.min(p.max_concurrency, policy.local_max_concurrent)
+                if p.active_count < cap {
+                    return .Selected {
+                        pool_id: p.id.clone(),
+                        provider: .Local,
+                        reason: "cloud pools saturated; using spare local slot",
+                    }
+                }
+            }
+        }
+    }
+
+    if req.force_provider is .Some(.Azure) | .Some(.Aws) {
+        return .Rejected { reason: "forced cloud provider has no eligible capacity" }
+    }
+
+    .QueueLocal { reason: "all eligible pools at capacity; waiting for next free slot" }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}

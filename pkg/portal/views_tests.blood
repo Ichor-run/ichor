@@ -1,0 +1,1427 @@
+namespace portal
+
+const NOW: i64 = 1_767_000_000
+
+const EVIL: str = "<script>alert('x')</script>&\""
+const EVIL_SAFE: str = "&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;&amp;&quot;"
+
+priv fn test_runner(id: str, pool_id: str, provider: core.ProviderKind, state: core.RunnerState, rate: u64) -> core.RunnerInstance {
+    core.RunnerInstance {
+        id: id.clone(),
+        pool_id: pool_id.clone(),
+        provider,
+        external_id: "ext-$id",
+        name: "br-$id",
+        instance_type: "sku-$id",
+        state,
+        github_job_id: 9001,
+        repo: "demo-app $EVIL",
+        workflow: "CI $EVIL",
+        created_at_s: NOW - 1800,
+        started_at_s: NOW - 1760,
+        finished_at_s: 0,
+        last_heartbeat_s: NOW,
+        hourly_usd_micros: rate,
+        billed_usd_micros: 0,
+        spot_evicted: false,
+    }
+}
+
+priv fn test_job(id: i64, pool_id: str, status_word: str) -> core.JobRecord {
+    core.JobRecord {
+        github_job_id: id,
+        run_id: 77,
+        repo: "demo-app",
+        workflow: "CI",
+        job_name: "shard $EVIL",
+        labels_csv: "self-hosted,linux,ci-heavy",
+        status: status_word.clone(),
+        pool_id: pool_id.clone(),
+        runner_id: "",
+        queued_at_s: NOW - 1900,
+        started_at_s: NOW - 1760,
+        completed_at_s: NOW - 1000,
+        cost_usd_micros: 7_410,
+    }
+}
+
+/// Two local runners, one Azure, one AWS and one finished Azure runner, plus jobs, caches and
+/// images carrying hostile text.
+priv fn seeded_snapshot() -> core.DashboardSnapshot needs { std.sys.Fs } fails { core.StoreError } {
+    let store = core.Store.open_memory()?
+    defer store.close()
+    store.seed_defaults(NOW)?
+    store.upsert_local_node(core.LocalNode {
+        id: "node-local-macos",
+        name: "Local macOS Host",
+        os: "macos",
+        arch: "arm64",
+        endpoint: "http://macos-runner.local:9410",
+        max_slots: 2,
+        active_slots: 1,
+        cpu_pct: 4,
+        mem_used_gb: 6,
+        mem_total_gb: 16,
+        load_1m_x100: 65,
+        last_heartbeat_s: NOW,
+        online: true,
+    })?
+    store.upsert_local_node(core.LocalNode {
+        id: "node-local-linux",
+        name: "Local Linux Host",
+        os: "linux",
+        arch: "x64",
+        endpoint: "http://linux-runner.local:9410",
+        max_slots: 6,
+        active_slots: 1,
+        cpu_pct: 12,
+        mem_used_gb: 88,
+        mem_total_gb: 504,
+        load_1m_x100: 420,
+        last_heartbeat_s: NOW,
+        online: true,
+    })?
+    store.upsert_runner(test_runner("loc-1", "local-linux-std", .Local, .Running, 0))?
+    store.upsert_runner(test_runner("loc-2", "local-macos-arm64", .Local, .Draining, 0))?
+    store.upsert_runner(test_runner("az-1", "azure-eus2-4vcpu-spot", .Azure, .Running, 35_100))?
+    store.upsert_runner(test_runner("aws-1", "aws-use1-4vcpu-spot", .Aws, .Booting, 62_000))?
+    store.upsert_runner(test_runner("az-old", "azure-eus2-4vcpu-spot", .Azure, .Running, 35_100))?
+    store.mark_runner_state("az-old", .Terminated, NOW)?
+    store.upsert_job(test_job(501, "azure-eus2-4vcpu-spot", "in_progress"))?
+    store.upsert_job(test_job(502, "", "queued"))?
+    let _ = store.upsert_cache(core.CacheEntry {
+        id: 0,
+        repo: "demo-app $EVIL",
+        cache_key: "cargo-$EVIL",
+        version: "v1",
+        scope: "refs/heads/main",
+        backend: "azure_blob",
+        object_path: "a/b",
+        size_bytes: 42_949_672_960,
+        hit_count: 12_480,
+        created_at_s: NOW - 9000,
+        last_hit_at_s: NOW - 60,
+    })?
+    store.upsert_image(core.ImageBuild {
+        id: "img-az-1",
+        target: .AzureGallery,
+        name: "ichor-ubuntu-24.04",
+        tag: "1.0.0",
+        status: "ready",
+        artifact_ref: "/subscriptions/<sub-id>/resourceGroups/ichor-rg/images/ubuntu24",
+        active: true,
+        started_at_s: NOW - 600,
+        finished_at_s: NOW - 120,
+        log_tail: "Packer build complete",
+    })?
+    store.upsert_image(core.ImageBuild {
+        id: "img-aws-1",
+        target: .AwsAmi,
+        name: "ichor-ubuntu-24.04-ami",
+        tag: "1.0.0",
+        status: "ready",
+        artifact_ref: "ami-ichor-1",
+        active: true,
+        started_at_s: NOW - 500,
+        finished_at_s: NOW - 150,
+        log_tail: "AMI ready",
+    })?
+    store.upsert_image(core.ImageBuild {
+        id: "img-dk-1",
+        target: .LocalDocker,
+        name: "ichor-runner",
+        tag: "latest",
+        status: "ready",
+        artifact_ref: "ichor-runner:latest",
+        active: true,
+        started_at_s: NOW - 400,
+        finished_at_s: NOW - 200,
+        log_tail: "Docker ready",
+    })?
+    store.upsert_image(core.ImageBuild {
+        id: "img-mac-1",
+        target: .MacTart,
+        name: "ichor-macos-sequoia",
+        tag: "1.0.0",
+        status: "ready",
+        artifact_ref: "tart://local/ichor-macos",
+        active: true,
+        started_at_s: NOW - 300,
+        finished_at_s: NOW - 180,
+        log_tail: "Tart ready",
+    })?
+    store.upsert_image(core.ImageBuild {
+        id: "img-bad",
+        target: .AwsAmi,
+        name: "ami $EVIL",
+        tag: "1.0.1",
+        status: "failed",
+        artifact_ref: "pending",
+        active: false,
+        started_at_s: NOW - 90,
+        finished_at_s: NOW - 30,
+        log_tail: "error: $EVIL",
+    })?
+    store.snapshot(NOW)?
+}
+
+priv fn count_of(html: str, needle: str) -> u64 { html.split(needle).len() - 1 }
+
+/// Every page is one complete document with balanced tags, no script, no inline handler and no raw input.
+priv fn assert_document(html: str) {
+    assert html.starts_with("<!doctype html><html lang=\"en\"")
+    assert html.ends_with("</body></html>")
+    for tag in ["div", "section", "form", "table", "thead", "tbody", "tr", "td", "th", "span", "button", "select", "details", "summary", "fieldset", "label", "ul", "li", "pre", "p", "a", "b", "header", "nav", "aside", "main", "h1", "h2", "h3", "textarea", "code", "svg"] {
+        let opened = count_of(html, "<$tag>") + count_of(html, "<$tag ")
+        assert opened == count_of(html, "</$tag>")
+    }
+    for banned in ["<script", "javascript:", " onclick=", " onchange=", " onsubmit=", "stylesheet", "src=\"http", "@import"] {
+        assert !html.contains(banned)
+    }
+    assert count_of(html, "<h1") == 1
+    assert count_of(html, "<main") == 1
+}
+
+/// A signed-in page: the whole rail, and `active` marked in it.
+priv fn assert_page(html: str, active: str) {
+    assert_document(html)
+    for href in ["/", "/repos", "/crs", "/tokens", "/pools", "/images", "/caches", "/policy", "/github"] {
+        assert html.contains("<a href=\"$href\"")
+    }
+    assert html.contains("<a href=\"$active\" aria-current=\"page\"")
+    let marked = count_of(html, "aria-current=\"page\"")
+    assert marked == count_of(html, "<a href=\"$active\" aria-current=\"page\"")
+    for group in ["Code", "Compute", "Spend"] {
+        assert html.contains(">$group</b>")
+    }
+    assert_form(html, "/mode", ["mode", "next"])
+    assert_form(html, "/theme", ["theme", "next"])
+    assert count_of(html, "<a class=\"by\" href=\"https://ichor.run\" target=\"_blank\" rel=\"noopener noreferrer\">") == 1
+}
+
+/// Each confirmation opens from its own button, can be cancelled, and ids never repeat.
+priv fn assert_confirms(html: str) {
+    let opened = html.split("<div class=\"ask\" id=\"")
+    for i in 1..opened.len() {
+        let id = opened[i].split("\"")[0].clone()
+        assert count_of(html, " id=\"$id\"") == 1
+        assert count_of(html, "popovertarget=\"$id\"") == 2
+        assert html.contains("popovertarget=\"$id\" popovertargetaction=\"hide\" autofocus>Cancel</button>")
+    }
+}
+
+/// The first form for `action` posts exactly `fields`. Radios may repeat a name.
+priv fn assert_form(html: str, action: str, fields: Vec<str>) {
+    let parts = html.split("action=\"$action\"")
+    assert parts.len() > 1
+    let form = parts[1].split("</form>")[0].clone()
+    for field in fields {
+        assert form.contains(" name=\"$field\"")
+    }
+    let named = form.split(" name=\"")
+    for i in 1..named.len() {
+        let name = named[i].split("\"")[0].clone()
+        assert fields.contains(name)
+    }
+}
+
+priv fn test_badges(snap: core.DashboardSnapshot) -> RailBadges { rail_badges(snap, 12, 14, 50) }
+
+priv fn test_viewer(is_admin: bool) -> ViewerContext {
+    ViewerContext { is_admin, username: "alex $EVIL", email: "alex@example.org", current_path: "/crs?state=ready&q=\"", github_connected: true, azure_connected: true, aws_connected: true, has_tokens: true }
+}
+
+priv fn viewer_badges(snap: core.DashboardSnapshot, is_admin: bool) -> RailBadges { with_viewer(test_badges(snap), test_viewer(is_admin)) }
+
+priv fn test_repo(name: str, visibility: str) -> RepoCardView {
+    RepoCardView {
+        id: "r1", owner: "acme", name: name.clone(), description: "About $EVIL", visibility: visibility.clone(), default_branch: "main",
+        mirror_url: "https://github.com/acme/$name.git", mirror_mode: "push", disable_github_actions: true,
+        branch_count: 3, agent_branch_count: 2, open_cr_count: 4, queued_cr_count: 1, lfs_count: 128, lfs_bytes: 1_181_116_006,
+        updated_ago: "2m ago", clone_url: "https://ichor.run/acme/$name.git",
+    }
+}
+
+priv fn test_cr(number: i64, check_ok: bool, queue_state: str) -> CrRowView {
+    CrRowView {
+        number, repo_slug: "acme/ichor", change_id: "kxqwzmvtrlno", stack_badge: "2/3", title: "Fix $EVIL", base_branch: "main", head_branch: "agent/$EVIL",
+        author_kind: "agent", author_label: "worker $EVIL", files_changed: 3, insertions: 1_200, deletions: 34,
+        check_summary: if check_ok { "4/4 passed" } else { "unit failed" }, check_ok, verdict_summary: "Review +1", queue_state: queue_state.clone(), state: "open", updated_ago: "5m ago",
+    }
+}
+
+priv fn test_comment(id: str, path: str, line_num: i64, resolved: bool) -> CrCommentView {
+    CrCommentView { id: id.clone(), actor_kind: "agent", actor_label: "reviewer", path: path.clone(), line_num, body: "$id says $EVIL", resolved, age: "1m ago" }
+}
+
+priv fn test_token(id: str, revoked: bool) -> TokenRowView {
+    TokenRowView { id: id.clone(), prefix: "ich_agt_9f2c", name: "tok $EVIL", kind: "agent", repos: "*", scopes: "git:write", branch_prefix: "agent/task-42/", read_only: false, expires_text: "In 22h", revoked }
+}
+
+priv fn repo_page(tab: str, path: str, blob: str, anonymous: bool) -> str needs { std.sys.Fs } fails { core.StoreError } {
+    let snap = seeded_snapshot()?
+    let tree: Vec<TreeRowView> = [TreeRowView { name: "src $EVIL", kind: "tree", path: "src $EVIL", size_bytes: 0 }, TreeRowView { name: "README.md", kind: "blob", path: "README.md", size_bytes: 3_292 }]
+    let commits: Vec<CommitRowView> = [CommitRowView { sha: "4401737abcdef", short_sha: "4401737", change_id: "kxqwzmvt", summary: "feat $EVIL", author: "Alex $EVIL", age: "2h ago" }]
+    let branches: Vec<BranchRowView> = [BranchRowView { name: "main", sha: "4401737abcdef", is_default: true, is_agent: false }, BranchRowView { name: "agent/a b&c", sha: "9901737abcdef", is_default: false, is_agent: true }]
+    render_repo_detail_page(test_badges(snap), test_repo("ichor", "public"), tab, "main", path, tree, blob, "# Read $EVIL", commits, branches, [test_cr(7, true, "ready")], anonymous, "", "")
+}
+
+const DIFF: str = """
+diff --git a/a.sql b/a.sql
+--- a/a.sql
++++ b/a.sql
+@@ -10,3 +10,3 @@ fn <b>x</b>
+ keep
+--- old note
++new <i>note</i>
+ last
+diff --git a/new.txt b/new.txt
+new file mode 100644
+--- /dev/null
++++ b/new.txt
+@@ -0,0 +1 @@
++hello
+diff --git a/logo.png b/logo.png
+Binary files a/logo.png and b/logo.png differ
+"""
+
+priv fn test_allowance(used: u64, spill: bool) -> core.GithubAllowanceSummary {
+    let included: u64 = 18_000_000
+    core.GithubAllowanceSummary {
+        plan: core.GithubPlanConfig { plan_name: "Team $EVIL", auto_spill_to_ichor: spill, ..core.default_github_plan() },
+        mtd_linux_min: 120,
+        mtd_windows_min: 1_250,
+        mtd_macos_min: 0,
+        mtd_total_min: 1_370,
+        mtd_used_usd_micros: used,
+        included_usd_micros: included,
+        remaining_usd_micros: if included > used { included - used } else { 0 },
+        used_pct: used * 100 / included,
+        reserve_reached: used * 100 / included >= 85,
+        overage_usd_micros: if used > included { used - included } else { 0 },
+    }
+}
+
+priv fn test_mix(workflow: str, os: str, host: str, advised: core.AllocationTarget) -> core.WorkflowMixRow {
+    core.WorkflowMixRow {
+        repo: "demo-app $EVIL",
+        workflow: workflow.clone(),
+        os: os.clone(),
+        mtd_runs: 1_420,
+        mtd_minutes: 8_520,
+        current_host: host.clone(),
+        est_github_usd_micros: 51_120_000,
+        est_ichor_usd_micros: 5_026_800,
+        recommended_target: advised,
+        recommendation_reason: "why $EVIL",
+    }
+}
+
+priv fn test_usage(id: i64) -> core.GithubUsageRecord {
+    core.GithubUsageRecord {
+        github_job_id: id,
+        repo: "demo-app $EVIL",
+        workflow: "Desktop $EVIL",
+        job_name: "win-build $EVIL",
+        runner_os: "windows",
+        runner_label: "windows-latest $EVIL",
+        billed_minutes: 52,
+        cost_usd_micros: 520_000,
+        completed_at_s: NOW,
+    }
+}
+
+test "escape_html covers every special character and keeps UTF-8" {
+    assert escape_html(EVIL) == EVIL_SAFE
+    assert escape_html("caf\u{e9} main") == "caf\u{e9} main"
+    assert escape_html("") == ""
+}
+
+test "overview joins jobs to runners and offers a confirmed stop" {
+    provide { std.sys.MemFs } {
+        let snap = seeded_snapshot()?
+        let html = render_overview_v2(test_badges(snap), snap, [test_repo("ichor", "private")], "ok", "Saved $EVIL")
+        assert_page(html, "/")
+        assert html.contains("Saved $EVIL_SAFE")
+        for stage in ["Waiting", "Your machines", "Azure Spot", "AWS Spot"] {
+            assert html.contains("<h3>$stage</h3>")
+        }
+        assert html.contains("shard $EVIL_SAFE")
+        assert count_of(html, "action=\"/runners/stop\"") == 3
+        assert_form(html, "/runners/stop", ["runner_id"])
+        assert html.contains("name=\"runner_id\" value=\"az-1\"")
+        assert !html.contains("name=\"runner_id\" value=\"az-old\"")
+        assert_form(html, "/runners/reap", [])
+        assert_confirms(html)
+        assert html.contains("popovertarget=\"sweep\"")
+        assert_form(html, "/runners/simulate", ["repo", "job_name", "labels"])
+        assert html.contains("Test a job")
+        assert !html.contains("Dispatch Test Job")
+        assert_form(html, "/repos/create", ["name", "visibility", "description", "default_branch", "mirror_url", "mirror_mode", "disable_github_actions"])
+        assert html.contains("Local Linux Host")
+        assert html.contains("href=\"/repos/acme/ichor\"")
+        for pill in ["f-all", "f-wait", "f-run", "f-done"] {
+            assert html.contains("id=\"$pill\"")
+        }
+    }
+}
+
+test "overview reports an eviction and stays quiet without one" {
+    provide { std.sys.MemFs } {
+        let base = seeded_snapshot()?
+        let badges = test_badges(base)
+        assert !render_overview_v2(badges, base, [], "", "").contains("was evicted")
+        let runners = base.runners.clone()
+        runners.push(core.RunnerInstance { id: "aws-gone", state: .Terminated, finished_at_s: NOW, spot_evicted: true, ..test_runner("aws-gone", "aws-use1-4vcpu-spot", .Aws, .Terminated, 62_000) })
+        let html = render_overview_v2(badges, core.DashboardSnapshot { runners, ..base }, [], "", "")
+        assert_page(html, "/")
+        assert html.contains("was evicted")
+        assert html.contains("AWS reclaimed the Spot VM")
+    }
+}
+
+test "overview handles an empty store" {
+    provide { std.sys.MemFs } {
+        let store = core.Store.open_memory()?
+        defer store.close()
+        store.seed_defaults(NOW)?
+        let html = render_overview(store.snapshot(NOW)?, "")
+        assert_page(html, "/")
+        assert !html.contains("action=\"/runners/stop\"")
+        assert !html.contains("role=\"alert\"")
+    }
+}
+
+test "the three flash kinds look different and escape their text" {
+    provide { std.sys.MemFs } {
+        let snap = seeded_snapshot()?
+        let badges = test_badges(snap)
+        for kind in ["ok", "err", "info"] {
+            let html = render_pools_v2(badges, snap, kind, "Saved $EVIL")
+            assert_page(html, "/pools")
+            assert html.contains("class=\"flash $kind\"")
+            assert html.contains("Saved $EVIL_SAFE")
+        }
+        assert !render_pools_v2(badges, snap, "ok", "").contains("class=\"flash")
+    }
+}
+
+test "the old render functions still serve every page" {
+    provide { std.sys.MemFs } {
+        let snap = seeded_snapshot()?
+        assert_page(render_overview(snap, "Saved $EVIL"), "/")
+        assert_page(render_policy_page(snap, "Saved $EVIL"), "/policy")
+        assert_page(render_pools_page(snap, "Saved $EVIL"), "/pools")
+        assert_page(render_caches_page(snap, "Saved $EVIL"), "/caches")
+        assert_page(render_images_page(snap, "Saved $EVIL"), "/images")
+        let html = render_github_page(snap, "Saved $EVIL")
+        assert_page(html, "/github")
+        assert html.contains("Saved $EVIL_SAFE")
+    }
+}
+
+test "the rail shows live badges, spend and the month tick" {
+    provide { std.sys.MemFs } {
+        let snap = seeded_snapshot()?
+        let badges = RailBadges { month_spend_micros: 75_000_000, month_budget_micros: 150_000_000, ..test_badges(snap) }
+        assert badges.live_runners == 4
+        let html = render_pools_v2(badges, snap, "", "")
+        assert html.contains("4 live")
+        assert html.contains("$$75.00")
+        assert html.contains("aria-valuenow=\"50\"")
+        assert html.contains("<i style=\"left:50%\"")
+        let early = render_pools_v2(RailBadges { month_day_pct: 0, ..badges }, snap, "", "")
+        assert !early.contains("Month elapsed")
+        for id in ["Auto", "Light", "Dark", "Economy", "Balanced", "Fast"] {
+            assert html.contains(id)
+        }
+    }
+}
+
+test "policy form uses dollars and posts every setting" {
+    provide { std.sys.MemFs } {
+        let base = seeded_snapshot()?
+        let snap = core.DashboardSnapshot { policy: core.PolicyConfig { azure_region: "eastus2 $EVIL", daily_budget_cents: 1_500, monthly_budget_cents: 15_000, max_job_secs: 5_400, ..base.policy.clone() }, ..base }
+        let html = render_policy_v2(test_badges(snap), snap, "", "")
+        assert_page(html, "/policy")
+        assert_form(html, "/policy", ["mode", "allow_ondemand_fallback", "daily_budget_usd", "monthly_budget_usd", "local_max_concurrent", "mac_max_concurrent", "boot_timeout_secs", "idle_reap_secs", "max_job_secs", "azure_region", "aws_region", "cache_max_gb", "cache_ttl_days"])
+        assert html.contains("value=\"15.00\"")
+        assert html.contains("value=\"150.00\"")
+        assert html.contains("value=\"5400\"")
+        assert html.contains("eastus2 $EVIL_SAFE")
+        assert !html.contains("_cents")
+    }
+}
+
+test "pools, caches and images keep one table row per record" {
+    provide { std.sys.MemFs } {
+        let snap = seeded_snapshot()?
+        let badges = test_badges(snap)
+        let pools = render_pools_v2(badges, snap, "", "")
+        assert count_of(pools, "action=\"/pools/toggle\"") == snap.pools.len()
+        assert_form(pools, "/pools/toggle", ["pool_id", "enabled"])
+        assert_form(pools, "/pools/sync-prices", [])
+        for p in snap.pools {
+            assert pools.contains("name=\"pool_id\" value=\"${p.id}\"")
+        }
+
+        let caches = render_caches_v2(badges, snap, "", "")
+        assert_page(caches, "/caches")
+        assert caches.contains("cargo-$EVIL_SAFE")
+        assert caches.contains("demo-app $EVIL_SAFE")
+        assert caches.contains("12,480")
+        assert_form(caches, "/caches/prune", [])
+
+        let images = render_images_v2(badges, snap, "", "")
+        assert_page(images, "/images")
+        assert_form(images, "/images/build", ["target", "tag"])
+        assert images.contains("ami $EVIL_SAFE")
+        assert images.contains("error: $EVIL_SAFE")
+        assert images.contains("&lt;sub-id&gt;")
+        for target in ["Azure Gallery", "AWS AMI", "Local Docker", "macOS Tart"] {
+            assert images.contains(target)
+        }
+    }
+}
+
+test "github credit shows what is left, the pace and the reserve" {
+    provide { std.sys.MemFs } {
+        let base = seeded_snapshot()?
+        let snap = core.DashboardSnapshot { github_allowance: test_allowance(6_800_000, true), github_usage: [test_usage(88_001)], ..base }
+        let badges = test_badges(snap)
+        let html = render_github_v2(badges, snap, no_route_test(), "", "")
+        assert_page(html, "/github")
+        assert html.contains("$$11.20")
+        assert html.contains("$$18.00")
+        assert html.contains("$$15.30")
+        assert html.contains("1,250 min")
+        assert html.contains("On pace for $$13.60")
+        assert html.contains("win-build $EVIL_SAFE")
+        assert html.contains("$$0.5200")
+        assert_form(html, "/github/plan", ["auto_spill_to_ichor"])
+        assert html.contains("name=\"included_credit_usd\"")
+        assert html.contains("value=\"18.00\"")
+        assert_form(html, "/github/rules", ["name", "os_filter", "max_monthly_runs", "repo_pattern", "workflow_pattern", "job_pattern", "target", "priority", "runs_on_label", "notes"])
+        assert html.contains("method=\"get\" action=\"/github#route-result\"")
+        assert_form(html, "/github#route-result", ["test_repo", "test_workflow", "test_job", "test_os", "test_min"])
+        assert !html.contains("id=\"route-result\"")
+        assert html.contains("runs-on: $${{ fromJson(needs.route.outputs.runs_on) }}")
+
+        let over = render_github_v2(badges, core.DashboardSnapshot { github_allowance: test_allowance(20_100_000, false), ..snap }, no_route_test(), "", "")
+        assert_page(over, "/github")
+        assert over.contains("$$2.10")
+    }
+}
+
+test "a route test traces the rules down to the match" {
+    provide { std.sys.MemFs } {
+        let snap = seeded_snapshot()?
+        let rules = snap.allocation_rules.clone()
+        let hit = rules.len() - 1
+        let trace: Vec<RuleTraceStep> = [RuleTraceStep { rule_id: rules[i].id.clone(), rule_name: rules[i].name.clone(), priority: rules[i].priority.to_i64(), matched: i == hit, enabled: true, reason: "because $EVIL" } for i in 0..rules.len()]
+        let routed = RouteTestResultView { has_result: true, repo: "r $EVIL", workflow: "w", job: "j", os: "linux", minutes: 22, target: "Azure $EVIL", runner_label: "self-hosted,linux", summary: "s $EVIL", cost_ichor_text: "$$0.01", cost_github_text: "$$0.13", trace }
+        let html = render_github_v2(test_badges(snap), snap, routed.clone(), "", "")
+        assert_page(html, "/github")
+        assert count_of(html, "class=\"rule hit") == 1
+        assert count_of(html, "class=\"rule skip-r") == hit
+        assert html.contains("because $EVIL_SAFE")
+        assert html.contains("Azure $EVIL_SAFE")
+        assert html.contains("value=\"r $EVIL_SAFE\"")
+        assert count_of(html, "id=\"route-result\"") == 1
+        assert html.contains("About $$0.01 on Ichor, $$0.13 on GitHub")
+        let free = render_github_v2(test_badges(snap), snap, RouteTestResultView { cost_ichor_text: "$$0.000", ..routed.clone() }, "", "")
+        assert free.contains("Free on local, about $$0.13 on GitHub")
+        let none = render_github_v2(test_badges(snap), snap, RouteTestResultView { cost_ichor_text: "no eligible pool", ..routed.clone() }, "", "")
+        assert none.contains("No eligible Ichor pool, about $$0.13 on GitHub")
+
+        let idle = render_github_v2(test_badges(snap), snap, no_route_test(), "", "")
+        assert !idle.contains("class=\"rule hit")
+        assert !idle.contains("class=\"rule skip-r")
+    }
+}
+
+test "rules toggle to the opposite value and escape their text" {
+    provide { std.sys.MemFs } {
+        let base = seeded_snapshot()?
+        let rules = base.allocation_rules.clone()
+        rules.push(core.AllocationRule { id: "rule-$EVIL", name: "name $EVIL", repo_pattern: "repo $EVIL", workflow_pattern: "", job_pattern: "*", os_filter: "any", max_monthly_runs: 0, target: .Ichor, runs_on_label: "label-$EVIL", priority: 99, enabled: false, notes: "" })
+        let html = render_github_v2(test_badges(base), core.DashboardSnapshot { allocation_rules: rules.clone(), ..base.clone() }, no_route_test(), "", "")
+        assert_page(html, "/github")
+        assert count_of(html, "action=\"/github/rules/toggle\"") == rules.len()
+        assert count_of(html, "action=\"/github/rules/delete\"") == rules.len()
+        assert_form(html, "/github/rules/toggle", ["rule_id", "enabled"])
+        assert html.contains("name=\"rule_id\" value=\"rule-win-github\"><input type=\"hidden\" name=\"enabled\" value=\"0\">")
+        assert html.contains("name=\"rule_id\" value=\"rule-$EVIL_SAFE\"><input type=\"hidden\" name=\"enabled\" value=\"1\">")
+        assert html.contains("name $EVIL_SAFE")
+        assert html.contains("repo $EVIL_SAFE")
+
+        let bare = render_github_v2(test_badges(base), core.DashboardSnapshot { allocation_rules: [], workflow_mix: [], ..base }, no_route_test(), "", "")
+        assert_page(bare, "/github")
+        assert !bare.contains("action=\"/github/rules/toggle\"")
+    }
+}
+
+test "workflow mix offers only cheaper moves that have a pool" {
+    provide { std.sys.MemFs } {
+        let base = seeded_snapshot()?
+        let mix: Vec<core.WorkflowMixRow> = [
+            test_mix("CI $EVIL", "linux", "github_hosted", .Ichor),
+            test_mix("Docs", "linux", "ichor", .GithubHosted),
+            test_mix("Desktop", "windows", "github_hosted", .Ichor),
+        ]
+        let html = render_github_v2(test_badges(base), core.DashboardSnapshot { workflow_mix: mix, ..base.clone() }, no_route_test(), "", "")
+        assert_page(html, "/github")
+        assert html.contains("Worth moving")
+        assert html.contains("In the right place")
+        assert count_of(html, "action=\"/github/quick-allocate\"") == 1
+        assert_form(html, "/github/quick-allocate", ["repo", "workflow", "os", "target"])
+        assert html.contains("name=\"workflow\" value=\"CI $EVIL_SAFE\"")
+        assert html.contains("name=\"target\" value=\"ichor\"")
+        assert html.contains("No Windows pool")
+        assert !html.contains("name=\"target\" value=\"github_hosted\"")
+    }
+}
+
+test "github runs stop at the row limit" {
+    provide { std.sys.MemFs } {
+        let base = seeded_snapshot()?
+        let usage = [test_usage(i.to_i64()) for i in 0..USAGE_ROWS + 5]
+        let html = render_github_v2(test_badges(base), core.DashboardSnapshot { github_usage: usage, ..base }, no_route_test(), "", "")
+        assert count_of(html, "$$0.5200</td>") == USAGE_ROWS
+    }
+}
+
+test "repos page lists clone commands, counts and both create paths" {
+    provide { std.sys.MemFs } {
+        let snap = seeded_snapshot()?
+        let html = render_repos_page(test_badges(snap), [test_repo("ichor", "public"), test_repo("secret", "private")], "https://ichor.run", "", "")
+        assert_page(html, "/repos")
+        assert html.contains("git clone https://ichor.run/acme/ichor.git")
+        assert html.contains("About $EVIL_SAFE")
+        assert html.contains("Public</span>")
+        assert html.contains("Private</span>")
+        assert html.contains("128 objects")
+        assert_form(html, "/repos/create", ["name", "visibility", "description", "default_branch", "mirror_url", "mirror_mode", "disable_github_actions"])
+        assert_form(html, "/repos/import", ["source_url", "name", "visibility", "mirror_mode", "disable_github_actions"])
+        assert_form(html, "/repos/acme/ichor/visibility", ["visibility"])
+        assert html.contains("name=\"visibility\" value=\"private\"")
+        assert_confirms(html)
+        assert html.contains("Publish acme/secret?</h3><p>Anyone on the internet can clone and read it.</p>")
+        assert !html.contains("Publish acme/ichor?")
+        assert html.contains("Signed-in workspace users and scoped tokens you mint.")
+        for mode in ["none", "push", "pull", "both"] {
+            assert html.contains("<option value=\"$mode\"")
+        }
+
+        let bare = render_repos_page(test_badges(snap), [], "https://ichor.run", "", "")
+        assert_page(bare, "/repos")
+        assert bare.contains("action=\"/repos/create\"")
+        assert bare.contains("<div class=\"acts\"><button class=\"btn\" type=\"button\" popovertarget=\"new\">New repo</button>")
+    }
+}
+
+test "repo tabs render and escape names, paths and content" {
+    provide { std.sys.MemFs } {
+        let code = repo_page("code", "", "", false)?
+        assert_page(code, "/repos")
+        assert code.contains("src $EVIL_SAFE")
+        assert code.contains("path=src%20%3Cscript%3E")
+        assert code.contains("# Read $EVIL_SAFE")
+        assert code.contains("action=\"/repos/acme/ichor/mirror-sync\"")
+
+        let blob = repo_page("code", "src/a.txt", "one\n$EVIL\n", false)?
+        assert_page(blob, "/repos")
+        assert blob.contains("id=\"L2\"")
+        assert !blob.contains("id=\"L3\"")
+        assert blob.contains(EVIL_SAFE)
+
+        let commits = repo_page("commits", "", "", false)?
+        assert_page(commits, "/repos")
+        assert commits.contains("feat $EVIL_SAFE")
+        assert commits.contains("4401737")
+
+        let branches = repo_page("branches", "", "", false)?
+        assert_page(branches, "/repos")
+        assert branches.contains("agent/a b&amp;c")
+        assert branches.contains("ref=agent%2Fa%20b%26c") || branches.contains("ref=agent/a%20b%26c")
+
+        let crs = repo_page("crs", "", "", false)?
+        assert_page(crs, "/repos")
+        assert crs.contains("href=\"/repos/acme/ichor/crs/7\"")
+
+        let settings = repo_page("settings", "", "", false)?
+        assert_page(settings, "/repos")
+        assert_form(settings, "/repos/acme/ichor/settings", ["description", "default_branch", "mirror_url", "mirror_mode", "disable_github_actions"])
+        assert_confirms(settings)
+        assert_form(settings, "/repos/acme/ichor/delete", [])
+        assert settings.contains("Delete acme/ichor?")
+        assert !code.contains("/delete\"")
+    }
+}
+
+test "anonymous visitors can read and clone but see no controls" {
+    provide { std.sys.MemFs } {
+        for tab in ["code", "commits", "branches", "crs", "settings"] {
+            let html = repo_page(tab, "", "", true)?
+            assert_document(html)
+            assert html.contains("git clone https://ichor.run/acme/ichor.git")
+            assert html.contains("href=\"/login?next=%2Frepos%2Facme%2Fichor\">Sign in</a>")
+            for hidden_part in ["method=\"post\"", "class=\"rail\"", "class=\"dock\"", "/tokens", "/policy", "/pools", "tab=settings", "tab=crs", "github.com/", "Balanced", "Fix &lt;"] {
+                assert !html.contains(hidden_part)
+            }
+        }
+    }
+}
+
+test "merge queue offers approve only where it can work" {
+    provide { std.sys.MemFs } {
+        let snap = seeded_snapshot()?
+        let done = CrRowView { state: "merged", queue_state: "merged", ..test_cr(5, true, "") }
+        let crs: Vec<CrRowView> = [test_cr(1, true, "ready"), test_cr(2, false, ""), test_cr(3, true, "queued"), test_cr(4, true, "conflict"), done]
+        let html = render_cr_triage_page(test_badges(snap), "all", crs, 1, "", "")
+        assert_page(html, "/crs")
+        assert count_of(html, "action=\"/crs/approve-enqueue\"") == 1
+        assert_form(html, "/crs/approve-enqueue", ["repo_slug", "number", "rev_num"])
+        assert html.contains("name=\"repo_slug\" value=\"acme/ichor\"><input type=\"hidden\" name=\"number\" value=\"1\">")
+        assert html.contains("Fix $EVIL_SAFE")
+        assert html.contains("worker $EVIL_SAFE")
+        assert html.contains("+1,200")
+        for state in ["ready", "review", "running", "failed", "queued", "all"] {
+            assert html.contains("href=\"/crs?state=$state\"")
+        }
+        let bare = render_cr_triage_page(test_badges(snap), "ready", [], 0, "", "")
+        assert_page(bare, "/crs")
+        assert bare.contains("Nothing is ready to merge.")
+        let fresh = render_cr_triage_page(test_badges(snap), "all", [], 0, "", "")
+        assert_page(fresh, "/crs")
+        assert fresh.contains("git push -o cr.create -o &quot;cr.title=Fix bug&quot; origin HEAD:t3/fix")
+    }
+}
+
+test "cr detail numbers the diff and places each comment once" {
+    provide { std.sys.MemFs } {
+        let snap = seeded_snapshot()?
+        let checks: Vec<CrCheckView> = [CrCheckView { context: "unit $EVIL", state: "failure", duration_text: "3m", summary: "2 failed", log_tail: "\u{1b}[31mFAIL\u{1b}[0m $EVIL" }]
+        let comments: Vec<CrCommentView> = [test_comment("inline", "a.sql", 11, false), test_comment("general", "", 0, false), test_comment("moved", "a.sql", 900, true)]
+        let html = render_cr_detail_page(test_badges(snap), test_repo("ichor", "public"), test_cr(7, true, "ready"), 3, 3, 0, DIFF.trim(), checks, comments, "", "")
+        assert_page(html, "/crs")
+        assert html.contains("new &lt;i&gt;note&lt;/i&gt;")
+        assert html.contains("fn &lt;b&gt;x&lt;/b&gt;")
+        assert html.contains("--- old note")
+        assert count_of(html, "<table class=\"code\"") == 2
+        assert html.contains("new.txt")
+        assert html.contains("logo.png")
+        for id in ["inline", "general", "moved"] {
+            assert count_of(html, "$id says $EVIL_SAFE") == 1
+        }
+        assert count_of(html, "<tr class=\"cm\"") == 1
+        assert html.contains("FAIL $EVIL_SAFE")
+        assert !html.contains("[31m")
+        assert_form(html, "/crs/approve-enqueue", ["repo_slug", "number", "rev_num"])
+        assert_form(html, "/repos/acme/ichor/crs/7/review", ["verdict", "body", "rev_num"])
+        assert html.contains("value=\"changes_requested\"")
+        assert_form(html, "/repos/acme/ichor/crs/7/comments", ["path", "line_num", "body", "rev_num"])
+        assert_form(html, "/repos/acme/ichor/crs/7/comments/resolve", ["comment_id"])
+        assert_form(html, "/repos/acme/ichor/crs/7/close", [])
+        assert_form(html, "/repos/acme/ichor/crs/7", ["rev", "base_rev"])
+
+        let merged = CrRowView { state: "merged", ..test_cr(7, true, "merged") }
+        let done = render_cr_detail_page(test_badges(snap), test_repo("ichor", "public"), merged, 1, 1, 0, "", [], [], "", "")
+        assert_page(done, "/crs")
+        assert !done.contains("action=\"/crs/approve-enqueue\"")
+        assert !done.contains("crs/7/close")
+    }
+}
+
+test "a merged or closed change keeps its history and takes no input" {
+    provide { std.sys.MemFs } {
+        let snap = seeded_snapshot()?
+        let comments: Vec<CrCommentView> = [test_comment("inline", "a.sql", 11, false), test_comment("general", "", 0, false)]
+        for state in ["merged", "closed"] {
+            let cr = CrRowView { state: state.clone(), ..test_cr(7, true, "ready") }
+            let html = render_cr_detail_page(test_badges(snap), test_repo("ichor", "public"), cr, 1, 1, 0, DIFF.trim(), [], comments, "", "")
+            assert_page(html, "/crs")
+            assert !html.contains("action=\"/repos/acme/ichor/crs/7/")
+            assert !html.contains("<textarea")
+            assert html.contains("Reviews and comments are read-only.")
+            for id in ["inline", "general"] {
+                assert count_of(html, "$id says $EVIL_SAFE") == 1
+            }
+        }
+        let batch = render_cr_detail_page(test_badges(snap), test_repo("ichor", "public"), test_cr(7, true, "running"), 1, 1, 0, "", [], [], "", "")
+        assert batch.contains("href=\"/crs?state=queued\">View queue</a>")
+        assert !batch.contains("action=\"/crs/approve-enqueue\"")
+        let checking = render_cr_detail_page(test_badges(snap), test_repo("ichor", "public"), CrRowView { check_summary: "1/4 passed", ..test_cr(7, false, "running") }, 1, 1, 0, "", [], [], "", "")
+        assert !checking.contains("View queue")
+    }
+}
+
+test "tokens show the plaintext only when just minted" {
+    provide { std.sys.MemFs } {
+        let snap = seeded_snapshot()?
+        let html = render_tokens_page(test_badges(snap), [test_token("t1", false), test_token("t2", true)], "ich_agt_secret", "", "")
+        assert_page(html, "/tokens")
+        assert count_of(html, "ich_agt_secret") == 1
+        assert html.contains("tok $EVIL_SAFE")
+        assert html.contains("agent/task-42/")
+        assert_form(html, "/tokens/mint", ["name", "kind", "repos", "branch_prefix", "ttl_hours", "read_only"])
+        assert_form(html, "/tokens/revoke", ["token_id", "children"])
+        assert html.contains("name=\"token_id\" value=\"t1\"")
+        assert !html.contains("name=\"token_id\" value=\"t2\"")
+        assert html.contains("data-l=\"Repos:\"")
+        assert count_of(html, "data-l=\"Expires:\"") == 1
+        assert_confirms(html)
+        let bare = render_tokens_page(test_badges(snap), [], "", "", "")
+        assert !bare.contains("Copy this token now")
+        assert count_of(bare, "popovertarget=\"mint\">Mint token</button>") == 2
+    }
+}
+
+test "the rail says who is signed in, signs them out and returns to the same page" {
+    provide { std.sys.MemFs } {
+        let snap = seeded_snapshot()?
+        let html = render_pools_v2(viewer_badges(snap, true), snap, "", "")
+        assert_page(html, "/pools")
+        assert html.contains("<b>alex $EVIL_SAFE</b><span class=\"tag pub\">Admin</span>")
+        assert html.contains("alex@example.org")
+        assert count_of(html, "<form method=\"post\" action=\"/auth/logout\">") == 2
+        assert count_of(html, "name=\"next\" value=\"/crs?state=ready&amp;q=&quot;\"") == 2
+        assert html.contains("<summary aria-current=\"true\">")
+        assert !render_repos_page(viewer_badges(snap, true), [], "", "", "").contains("<summary aria-current")
+
+        let local = render_pools_v2(test_badges(snap), snap, "", "")
+        assert local.contains("<b>Local operator</b>")
+        assert !local.contains("/auth/logout")
+        assert local.contains("name=\"next\" value=\"/pools\"")
+        assert monogram("alex") == "A"
+        assert short_name("Linux Host 1 (Local Linux)") == "Linux Host 1"
+        assert monogram("\u{e9}va") == "\u{e9}"
+    }
+}
+
+test "members see every page without the controls only admins may use" {
+    provide { std.sys.MemFs } {
+        let base = seeded_snapshot()?
+        let snap = core.DashboardSnapshot { workflow_mix: [test_mix("CI", "linux", "github_hosted", .Ichor)], ..base }
+        let badges = viewer_badges(snap, false)
+        let repo = test_repo("secret", "private")
+        let pages: Vec<(str, bool)> = [
+            (render_overview_v2(badges, snap, [repo.clone()], "", ""), false),
+            (render_policy_v2(badges, snap, "", ""), true),
+            (render_pools_v2(badges, snap, "", ""), true),
+            (render_caches_v2(badges, snap, "", ""), true),
+            (render_images_v2(badges, snap, "", ""), true),
+            (render_github_v2(badges, snap, no_route_test(), "", ""), true),
+            (render_repos_page(badges, [repo.clone()], "", "", ""), false),
+            (render_repo_detail_page(badges, repo, "settings", "main", "", [], "", "", [], [], [], false, "", ""), true),
+            (render_cr_triage_page(badges, "all", [test_cr(1, true, "ready")], 0, "", ""), false),
+            (render_cr_detail_page(badges, repo, test_cr(1, true, "ready"), 1, 1, 0, DIFF.trim(), [], [], "", ""), false),
+            (render_tokens_page(badges, [test_token("t1", false)], "", "", ""), true),
+        ]
+        let allowed: Vec<str> = ["/theme", "/auth/logout", "/runners/simulate", "/repos/create", "/repos/acme/secret/crs/1/review", "/repos/acme/secret/crs/1/comments"]
+        for page in pages {
+            assert_document(page.0)
+            assert page.0.contains("<span class=\"tag\">Member</span>")
+            assert page.0.contains("Read-only for Members - ask an admin") == page.1
+            let forms = page.0.split("<form ")
+            for i in 1..forms.len() {
+                let head = forms[i].split(">")[0].clone()
+                if !head.contains("method=\"post\"") { continue }
+                assert allowed.contains(head.split("action=\"")[1].split("\"")[0].clone())
+            }
+            let targets = page.0.split("popovertarget=\"")
+            for i in 1..targets.len() {
+                assert page.0.contains(" id=\"${targets[i].split("\"")[0]}\" popover")
+            }
+        }
+        assert pages[0].0.contains("action=\"/runners/simulate\"")
+        assert pages[1].0.contains("<fieldset disabled")
+        assert pages[5].0.contains("action=\"/github#route-result\"")
+        assert pages[6].0.contains("action=\"/repos/create\"")
+        assert pages[9].0.contains("action=\"/repos/acme/secret/crs/1/review\"")
+    }
+}
+
+test "a saved theme is on the page and any other value follows the system" {
+    provide { std.sys.MemFs } {
+        let snap = seeded_snapshot()?
+        for theme in ["light", "dark"] {
+            let badges = with_viewer(test_badges(snap), ViewerContext { theme: theme.clone() })
+            let html = render_pools_v2(badges, snap, "", "")
+            assert_page(html, "/pools")
+            assert html.starts_with("<!doctype html><html lang=\"en\" data-theme=\"$theme\">")
+            assert html.contains("name=\"theme\" value=\"$theme\" title=\"${sentence_case(theme)} theme\" aria-pressed=\"true\"")
+            assert render_login_page("SSO", true, false, "", false, "/", theme).contains("data-theme=\"$theme\"")
+        }
+        for theme in ["auto", "", "\"><script>"] {
+            let html = render_pools_v2(with_viewer(test_badges(snap), ViewerContext { theme: theme.clone() }), snap, "", "")
+            assert html.starts_with("<!doctype html><html lang=\"en\"><head>")
+            assert html.contains("value=\"auto\" title=\"Auto theme\" aria-pressed=\"true\"")
+        }
+    }
+}
+
+test "setup steps show until the install can run a job" {
+    provide { std.sys.MemFs } {
+        let snap = seeded_snapshot()?
+        let ready = viewer_badges(snap, true)
+        assert !render_overview_v2(ready, snap, [], "", "").contains("Set up Ichor")
+        let bare = core.DashboardSnapshot { nodes: [], ..snap.clone() }
+        for page in [render_overview_v2(RailBadges { repo_count: 0, ..ready.clone() }, snap, [], "", ""), render_overview_v2(ready, bare, [], "", ""), render_overview_v2(test_badges(snap), snap, [], "", "")] {
+            assert_page(page, "/")
+            assert page.contains("Set up Ichor")
+            for step in ["Create or import a Git repository", "Mint an agent or personal token", "Connect a local ichor-agent host", "Configure GitHub App &amp; Azure/AWS Spot credentials"] {
+                assert page.contains(step)
+            }
+        }
+    }
+}
+
+test "nothing claims to be connected, online or metered before it is" {
+    provide { std.sys.MemFs } {
+        let base = seeded_snapshot()?
+        let idle = core.DashboardSnapshot { runners: [], nodes: [], costs: core.CostSummary { active_local_runners: 0, active_azure_runners: 0, active_aws_runners: 0, current_burn_usd_micros_per_hr: 0, mtd_spend_usd_micros: 0, today_spend_usd_micros: 0, ..base.costs.clone() }, ..base.clone() }
+        let fresh = render_overview_v2(test_badges(idle), idle, [], "", "")
+        assert count_of(fresh, "<p class=\"dim sm\">Not connected</p>") == 2
+        assert !fresh.contains("Idle, from")
+        assert fresh.contains("No runs metered yet")
+        assert !fresh.contains("On pace for")
+        assert !fresh.contains("Month elapsed")
+        assert !fresh.contains("0%</em>")
+
+        let live = render_overview_v2(viewer_badges(idle, true), idle, [], "", "")
+        assert live.contains("Idle, from $$0.0176 an hour")
+        let spot: u64 = 0
+        for p in base.pools {
+            if p.provider is .Aws && p.enabled && p.spot { spot += p.max_concurrency }
+        }
+        assert live.contains("<h3>AWS Spot</h3><strong class=\"fig\">0 <small>of $spot</small>")
+
+        let mixed = core.DashboardSnapshot { runners: [test_runner("od", "aws-use1-4vcpu-od", .Aws, .Running, 178_500)], costs: core.CostSummary { active_aws_runners: 1, ..idle.costs.clone() }, ..idle.clone() }
+        let page = render_overview_v2(viewer_badges(mixed, true), mixed, [], "", "")
+        assert page.contains("<h3>AWS Spot</h3><strong class=\"fig\">0 <small>")
+        assert page.contains(", with 1 On-Demand")
+
+        let pools = render_pools_v2(test_badges(idle), idle, "", "")
+        assert_page(pools, "/pools")
+        assert count_of(pools, "<span class=\"st bad\">Offline</span>") == 2
+        assert count_of(pools, "<span>0 of 0 slots</span>") == 2
+        assert !render_pools_v2(test_badges(base), base, "", "").contains("Offline")
+
+        let credit = render_github_v2(test_badges(idle), idle, no_route_test(), "", "")
+        assert_page(credit, "/github")
+        assert credit.contains("No runs metered yet")
+        assert !credit.contains("On pace for")
+        assert !credit.contains("class=\"gauge\"")
+        assert render_github_v2(viewer_badges(idle, true), idle, no_route_test(), "", "").contains("class=\"gauge\"")
+    }
+}
+
+test "sign in leads with single sign-on and keeps the token behind a disclosure" {
+    let html = render_login_page("Acme & Co", true, true, "", false, "/", "auto")
+    assert_document(html)
+    assert html.contains("<h1>Sign in</h1>")
+    assert html.contains("Self-Hosted CI &amp; Agentic Git Forge")
+    assert html.contains("<a class=\"by\" href=\"https://ichor.run\" target=\"_blank\" rel=\"noopener noreferrer\">Powered by ichor.run</a>")
+    assert html.contains("<a href=\"/auth/login\" class=\"btn main\">Sign in with Acme &amp; Co</a>")
+    assert html.contains("<details><summary>")
+    assert count_of(html, "btn main") == 1 + count_of(CSS, "btn main")
+    assert !html.contains("role=\"alert\"")
+    assert_form(html, "/login", ["next", "token"])
+
+    let failed = render_login_page("SSO", true, true, "Invalid $EVIL", true, "/repos?tab=a&b=\"", "dark")
+    assert_document(failed)
+    assert failed.contains("<details open><summary>")
+    assert failed.contains("role=\"alert\"")
+    assert failed.contains("Invalid $EVIL_SAFE")
+    assert failed.contains("href=\"/auth/login?next=%2Frepos%3Ftab%3Da%26b%3D%22\"")
+    assert failed.contains("name=\"next\" value=\"/repos?tab=a&amp;b=&quot;\"")
+
+    let token_only = render_login_page("SSO", false, true, "", false, "/", "auto")
+    assert_document(token_only)
+    assert !token_only.contains("/auth/login")
+    assert !token_only.contains("<details")
+    assert token_only.contains("Admin token")
+    assert !render_login_page("SSO", true, false, "", true, "/", "auto").contains("name=\"token\"")
+}
+
+test "error pages explain themselves and offer the right way back" {
+    provide { std.sys.MemFs } {
+        let snap = seeded_snapshot()?
+        let denied = render_error_page(viewer_badges(snap, false), 403, "", "")
+        assert_document(denied)
+        assert denied.contains("class=\"rail\"")
+        assert denied.contains("<h1>Admins only</h1>")
+        assert denied.contains("You are signed in as alex $EVIL_SAFE, a Member.")
+        assert denied.contains("href=\"/\">Back to Overview</a>")
+
+        let missing = render_error_page(viewer_badges(snap, true), 404, "No $EVIL", "Gone $EVIL")
+        assert_document(missing)
+        assert missing.contains("<p class=\"fig\">404</p>")
+        assert missing.contains("Gone $EVIL_SAFE")
+        assert !missing.contains("signed in as")
+
+        let guest = render_error_page(with_viewer(test_badges(snap), ViewerContext { authenticated: false, is_admin: false, current_path: "/repos/a/b" }), 404, "", "")
+        assert_document(guest)
+        assert guest.contains("href=\"/login?next=%2Frepos%2Fa%2Fb\">Sign in</a>")
+        for private_part in ["class=\"rail\"", "class=\"dock\"", "/tokens", "method=\"post\""] {
+            assert !guest.contains(private_part)
+        }
+    }
+}
+
+test "urls, logs and diff headers survive hostile input" {
+    assert url_part("a b/c?d=\"<x>&#", true) == "a%20b/c%3Fd%3D%22%3Cx%3E%26%23"
+    assert url_part("a/b", false) == "a%2Fb"
+    assert url_part("\u{e9}", false) == "%C3%A9"
+    assert plain_log("\u{1b}[1;31mred\u{1b}[0m end") == "red end"
+    assert hunk_header("@@ -1,4 +10,6 @@ fn") == (1, 4, 10, 6)
+    assert hunk_header("@@ -7 +9 @@") == (7, 1, 9, 1)
+    assert hunk_header("@@") == (0, 0, 0, 0)
+    assert clip("h\u{e9}llo", 2) == "h"
+}
+
+test "money, durations and percentages format at their edges" {
+    assert dollars(15_000_000) == "15.00"
+    assert dollars(0) == "0.00"
+    assert grouped(1_234_567) == "1,234,567"
+    assert grouped(999) == "999"
+    assert nat(-5) == 0
+    assert format_duration(45) == "45s"
+    assert format_duration(180) == "3m"
+    assert format_duration(192) == "3m 12s"
+    assert format_duration(7_500) == "2h 5m"
+    assert format_duration(93_600) == "1d 2h"
+    assert format_when(0) == "-"
+    assert format_when(NOW) == "Dec 29 09:20"
+    assert pct(5, 0) == 0
+    assert pct(1, 3) == 33
+    assert pct(9, 3) == 100
+    assert pace(50_000_000, 50) == 100_000_000
+}
+
+priv fn test_check(id: i64, name: str, critical: bool) -> CiCheckView {
+    CiCheckView { id, repo_slug: "acme/api $EVIL", name: name.clone(), lang_tier: 1, adapter: "rust", owner: "own $EVIL", tier: "queue", command: "cargo test $EVIL", budget_ms: 90_000, critical_invariant: critical, policy_version: 7 }
+}
+
+priv fn test_proposal(id: i64, check_id: i64, direction: str, state: str) -> CiProposalView {
+    CiProposalView { id, check_id, check_name: "check-$id $EVIL", repo_slug: "acme/api $EVIL", proposer: "bot $EVIL", direction: direction.clone(), rationale: "because $EVIL", state: state.clone(), created_label: "2h ago $EVIL" }
+}
+
+priv fn test_review(id: i64, trigger_kind: str, action: str, state: str) -> CiReviewView {
+    CiReviewView { id, repo_slug: "acme/api $EVIL", trigger_kind: trigger_kind.clone(), ref_id: "cr/$id $EVIL", status: state.clone(), root_cause_kind: "bad_test", proposed_action: action.clone(), diagnosis_md: "diagnosis-$id $EVIL", remedy_cr_url: "/repos/acme/api/crs/$id", cost_usd: "$$0.04 $EVIL", created_label: "1h ago" }
+}
+
+priv fn test_settings(spent_pct: i64) -> ReviewerSettingsView {
+    ReviewerSettingsView { enabled: true, provider: "anthropic", endpoint_url: "https://llm.example/$EVIL", model: "model $EVIL", daily_cap_usd: "$$5.00", per_review_cap_usd: "0.50", spent_today_usd: "1.84", spent_pct, api_key_source: "app" }
+}
+
+priv fn test_flake(id: i64, classification: str, state: str) -> FlakeCaseView {
+    FlakeCaseView { id, repo_slug: "acme/api $EVIL", test_id: "case-$id $EVIL", classification: classification.clone(), error_sig: "timeout $EVIL", onset_sha: "4401737abcdef", branch_count: 4, failure_rate_pct: "12.5", owner: "own $EVIL", state: state.clone(), sla_label: "Due in 2d $EVIL" }
+}
+
+priv fn test_roi(check_id: i64, box_kind: str, critical: bool) -> CheckRoiView {
+    CheckRoiView { check_id, check_name: "roi-$check_id $EVIL", repo_slug: "acme/api $EVIL", box_kind: box_kind.clone(), compute_mins: 1_240, flake_tax: 3, faults_caught: 0, roi_label: "0.0 an hour $EVIL", critical_invariant: critical }
+}
+
+priv fn test_graph(slug: str, tier: i64, disabled: bool, mismatches: i64) -> GraphRepoView {
+    GraphRepoView { repo_slug: slug.clone(), adapter: if tier == 1 { "go" } else { "python_compat" }, lang_tier: tier, node_count: 12_400, edge_count: 48_100, cert_count: 3_310, hit_rate_pct: 80, saved_mins: 1_500, active_epsilon: 3, reuse_disabled: disabled, canary_status: "passed", last_canary_mismatches: mismatches }
+}
+
+priv fn ci_pages(b: RailBadges) -> Vec<str> {
+    [
+        render_ci_checks_page(b, [test_check(1, "auth", true), test_check(2, "unit", false)], [test_proposal(11, 1, "prune", "pending"), test_proposal(12, 2, "weaker", "pending"), test_proposal(13, 2, "stronger", "pending"), test_proposal(14, 2, "weaker", "approved")], ["acme/api", "acme/$EVIL"], "ok", "Saved $EVIL"),
+        render_ci_reviewer_page(b, test_settings(37), [test_review(21, "cross_branch_outbreak", "quarantine", "proposed"), test_review(22, "needs_spec_fix", "spec_clarify", "open"), test_review(23, "test_bloat", "fix_cr", "proposed"), test_review(24, "needs_spec_fix", "delete_test", "approved")], "err", "Saved $EVIL"),
+        render_ci_flakes_page(b, [test_flake(31, "flake", "open"), test_flake(32, "product_bug", "investigating"), test_flake(33, "infra", "quarantined"), test_flake(34, "flake", "fixed")], [FaultEntryView { id: 1, repo_slug: "acme/api $EVIL", bad_sha: "bad0bad0ffff", good_sha: "900d900dffff", catching_test: "caught $EVIL", severity: "sev1", source: "revert", verified_k: 3 }], [test_roi(41, "load_bearing", false), test_roi(42, "noisy_flake", false), test_roi(43, "redundant_candidate", false), test_roi(44, "redundant_candidate", true), test_roi(45, "surprise", false)], [HygieneFlagView { repo_slug: "acme/api", cr_number: 88, cr_title: "Bloat $EVIL", test_lines: 1_900, prod_lines: 12, mock_count: 31, reasons: "too many $EVIL" }], "info", "Saved $EVIL"),
+        render_ci_graph_page(b, [test_graph("acme/$EVIL", 1, false, 0), test_graph("acme/bad", 1, true, 2), test_graph("acme/py", 2, false, 0)], 6_620, 3_000, false, "ok", "Saved $EVIL"),
+    ]
+}
+
+test "every ci page is sound, marks its tab and escapes hostile text" {
+    provide { std.sys.MemFs } {
+        let pages = ci_pages(viewer_badges(seeded_snapshot()?, true))
+        let tabs = ["/ci", "/ci/reviewer", "/ci/flakes", "/ci/graph"]
+        for i in 0..4 {
+            let html = pages[i]
+            assert_page(html, "/ci")
+            assert_confirms(html)
+            assert html.contains("Saved $EVIL_SAFE")
+            assert !html.contains(EVIL)
+            for t in tabs { assert count_of(html, "<a href=\"$t\" aria-label=\"") == 1 }
+            assert html.contains("<a href=\"${tabs[i]}\" aria-label=\"${["Checks &amp; Policy", "AI Reviewer", "Flakes &amp; ROI", "Code Map"][i]}\" aria-current=\"true\">")
+        }
+    }
+}
+
+test "members read every ci page and can post nothing on it" {
+    provide { std.sys.MemFs } {
+        for html in ci_pages(viewer_badges(seeded_snapshot()?, false)) {
+            assert_document(html)
+            assert html.contains("Read-only for Members - ask an admin")
+            assert !html.contains("action=\"/ci")
+            assert !html.contains("popovertarget=")
+            assert !html.contains(" popover ")
+            assert !html.contains("role=\"switch\"")
+            assert !html.contains("llm.example")
+        }
+    }
+}
+
+test "the rail and the bottom bar count what waits for a decision" {
+    provide { std.sys.MemFs } {
+        let snap = seeded_snapshot()?
+        let quiet = render_pools_v2(test_badges(snap), snap, "", "")
+        assert count_of(quiet, "<a href=\"/ci\">") == 2
+        assert !quiet.contains("Waiting for a decision")
+        let busy = render_pools_v2(RailBadges { ci_pending_count: 7, ..test_badges(snap) }, snap, "", "")
+        assert count_of(busy, "title=\"Waiting for a decision\">7</em>") == 2
+        assert count_of(render_pools_v2(RailBadges { ci_pending_count: 140, ..test_badges(snap) }, snap, "", ""), ">99+</em>") == 2
+    }
+}
+
+test "loosening a check asks first and tightening one does not" {
+    provide { std.sys.MemFs } {
+        let badges = viewer_badges(seeded_snapshot()?, true)
+        let html = ci_pages(badges)[0]
+        for id in ["11", "12"] { assert html.contains("id=\"approve-$id\" popover") }
+        assert !html.contains("id=\"approve-13\"")
+        assert !html.contains("/ci/proposals/14/")
+        for id in ["11", "12", "13"] {
+            assert_form(html, "/ci/proposals/$id/approve", [])
+            assert_form(html, "/ci/proposals/$id/reject", [])
+        }
+        assert count_of(html, "It guards a critical invariant.") == 1
+        assert count_of(html, "class=\"tag pub\">${icon("shield")}Critical") == 2
+        assert html.contains("3 waiting for an admin")
+        assert html.contains("1m 30s")
+        assert_form(html, "/ci/checks", ["repo_slug", "name", "command", "adapter", "tier", "budget_ms", "owner", "critical_invariant"])
+
+        let odd = render_ci_checks_page(badges, [], [test_proposal(15, 9, "sideways", "pending")], [], "", "")
+        assert_page(odd, "/ci")
+        assert odd.contains("id=\"approve-15\" popover")
+        assert !odd.contains("action=\"/ci/checks\"")
+        assert odd.contains("Create a repo first")
+    }
+}
+
+test "a spec conflict gets three rulings and any other finding gets approve or dismiss" {
+    provide { std.sys.MemFs } {
+        let badges = viewer_badges(seeded_snapshot()?, true)
+        let html = ci_pages(badges)[1]
+        assert html.find("diagnosis-22")? < html.find("diagnosis-21")?
+        for ruling in ["delete_or_fix_test", "return_to_agent", "clarify_spec"] {
+            assert count_of(html, "name=\"decision\" value=\"$ruling\"") == 1
+        }
+        assert html.contains("id=\"ruling-22\" popover")
+        assert_form(html, "/ci/reviews/22/decide", ["decision"])
+        assert count_of(html, "action=\"/ci/reviews/22/decide\"") == 3
+        assert count_of(html, "value=\"approve_remedy\"") == 2
+        assert count_of(html, "value=\"dismiss\"") == 2
+        assert html.contains("id=\"remedy-21\" popover")
+        assert !html.contains("id=\"remedy-23\"")
+        assert !html.contains("/ci/reviews/24/")
+        assert html.contains("$$1.84 <small>of $$5.00</small>")
+        assert !html.contains("$$$$")
+        assert html.contains("aria-valuenow=\"37\"")
+        assert_form(html, "/ci/reviewer/settings", ["enabled", "provider", "endpoint_url", "api_key", "clear_api_key", "model", "daily_cap_usd", "per_review_cap_usd"])
+        assert html.contains("name=\"daily_cap_usd\" inputmode=\"decimal\"")
+
+        let capped = render_ci_reviewer_page(badges, test_settings(240), [CiReviewView { remedy_cr_url: "javascript:alert(1)", ..test_review(25, "test_bloat", "", "open") }], "", "")
+        assert_page(capped, "/ci")
+        assert capped.contains("Paused at the daily cap")
+        assert capped.contains("width:100%")
+        assert !capped.contains("value=\"approve_remedy\"")
+        let off = render_ci_reviewer_page(badges, ReviewerSettingsView {}, [], "", "")
+        assert_page(off, "/ci")
+        assert off.contains("<span class=\"st off\">Off</span>")
+        assert render_ci_reviewer_page(badges, ReviewerSettingsView { enabled: true }, [], "", "").contains("Needs an endpoint and model")
+    }
+}
+
+test "the reviewer key shows its state to admins, is never filled in and stays hidden from members" {
+    provide { std.sys.MemFs } {
+        let snap = seeded_snapshot()?
+        let admin = viewer_badges(snap, true)
+        let member = viewer_badges(snap, false)
+        let notice = "Reviewer enabled, add an API key to activate"
+        let states = [
+            ("app", "<span class=\"st ok\">Saved in app</span>", "Saved in app - leave blank to keep"),
+            ("env", "<span class=\"st ok\">From env</span>", "Set via env - enter key to override"),
+            ("", "<span class=\"st off\">Not set</span>", "Enter provider API key"),
+        ]
+        for s in states {
+            let configured = !s.0.is_empty()
+            let settings = ReviewerSettingsView { api_key_source: s.0.clone(), ..test_settings(37) }
+            let html = render_ci_reviewer_page(admin, settings, [], "", "")
+            assert_page(html, "/ci")
+            assert html.contains("<span class=\"dim\">API key</span>${s.1}</p>")
+            let fields: Vec<str> = ["enabled", "provider", "endpoint_url", "api_key", "model", "daily_cap_usd", "per_review_cap_usd"]
+            if s.0 == "app" { fields.push("clear_api_key") }
+            assert_form(html, "/ci/reviewer/settings", fields)
+            assert count_of(html, "type=\"password\"") == 1
+            let input = html.split("<input type=\"password\"")[1].split(">")[0].clone()
+            assert input == " name=\"api_key\" autocomplete=\"new-password\" spellcheck=\"false\" placeholder=\"${s.2}\""
+            assert count_of(html, "<input type=\"checkbox\" name=\"clear_api_key\" value=\"1\"><span>Clear saved key<") == if s.0 == "app" { 1 } else { 0 }
+            assert html.contains(notice) == !configured
+            assert html.contains("Needs an API key") == !configured
+
+            let seen = render_ci_reviewer_page(member, settings, [], "", "")
+            assert_document(seen)
+            for hidden_text in ["api_key", "API key", "type=\"password\"", "Saved in app", "From env", "Clear saved key", "/ci/reviewer/settings", "id=\"reviewer\"", notice.clone()] {
+                assert !seen.contains(hidden_text)
+            }
+        }
+        assert !render_ci_reviewer_page(admin, ReviewerSettingsView {}, [], "", "").contains(notice)
+    }
+}
+
+test "flake cases put real bugs first and protect critical checks from pruning" {
+    provide { std.sys.MemFs } {
+        let badges = viewer_badges(seeded_snapshot()?, true)
+        let html = ci_pages(badges)[2]
+        assert html.find("case-32")? < html.find("case-31")?
+        assert !html.contains("case-34")
+        assert html.contains("1 product bug, 1 flake, 1 infra")
+        for word in ["fixed", "quarantined", "deleted"] { assert html.contains("name=\"state\" value=\"$word\"") }
+        assert_form(html, "/ci/flakes/31/state", ["state"])
+        for id in ["quarantine-31", "delete-31", "quarantine-32", "delete-32", "delete-33"] { assert html.contains("id=\"$id\" popover") }
+        assert !html.contains("id=\"quarantine-33\"")
+        assert count_of(html, "This looks like a real bug") == 2
+
+        assert_form(html, "/ci/proposals", ["check_id", "direction", "rationale"])
+        assert count_of(html, "action=\"/ci/proposals\"") == 1
+        assert html.contains("name=\"check_id\" value=\"43\"")
+        let safe = html.split("class=\"panel box safe\"")[1].split("class=\"panel box\"")[0].clone()
+        assert safe.contains("roi-44")
+        assert html.split("Too new to judge")[1].contains("roi-45")
+        assert html.contains("href=\"/repos/acme/api/crs/88\"")
+        assert html.contains("Real faults")
+
+        let bare = render_ci_flakes_page(badges, [], [], [], [], "", "")
+        assert_page(bare, "/ci")
+        assert !bare.contains("class=\"quad\"")
+        let many: Vec<CheckRoiView> = []
+        for id in [1i64, 2, 3, 4, 5, 6, 7, 8, 9] { many.push(test_roi(id, "load_bearing", false)) }
+        let long = render_ci_flakes_page(badges, [], [], many, [], "", "")
+        assert_page(long, "/ci")
+        assert long.contains("<summary>3 more</summary>")
+    }
+}
+
+test "the code map names five languages and never trusts a failed canary quietly" {
+    provide { std.sys.MemFs } {
+        let badges = viewer_badges(seeded_snapshot()?, true)
+        let html = ci_pages(badges)[3]
+        for lang in ["Blood", "Strict TS 7.1+", "Rust", "Go", "Swift"] { assert html.contains("<h3>$lang</h3><span class=\"tag t1\">Tier 1</span>") }
+        assert html.contains("Nightly canary disagreed")
+        assert html.contains("80% <small>average of 2 mapped repos</small>")
+        assert_form(html, "/ci/graph/bump-epoch", ["repo_slug"])
+        assert_form(html, "/ci/graph/toggle-reuse", ["repo_slug", "enabled"])
+        assert count_of(html, "action=\"/ci/graph/bump-epoch\"") == 2
+        assert html.contains("id=\"reuse-1\" popover")
+        assert html.contains("Reuse certificates for acme/$EVIL_SAFE")
+
+        let loose = render_ci_graph_page(badges, [test_graph("acme/bad", 1, false, 2)], 1, 1, false, "", "")
+        assert loose.contains("Reuse is still on for 1 of them.")
+        let good = render_ci_graph_page(badges, [test_graph("acme/ok", 1, false, 0)], 1, 1, true, "", "")
+        assert good.contains("agreed with every certificate")
+        let fresh = render_ci_graph_page(badges, [], 0, 0, true, "", "")
+        assert_page(fresh, "/ci")
+        assert !fresh.contains("agreed with every certificate")
+        assert fresh.contains("no certificate has been cross-checked")
+    }
+}
+
+test "a change that needs a spec fix is held, shown and flagged by admins only" {
+    provide { std.sys.MemFs } {
+        let snap = seeded_snapshot()?
+        let admin = viewer_badges(snap, true)
+        let held = CrRowView { hygiene_note: "9x tests $EVIL", ..test_cr(9, true, "needs_spec_fix") }
+        let list = render_cr_triage_page(admin, "needs_spec_fix", [held.clone(), test_cr(1, true, "ready")], 0, "", "")
+        assert_page(list, "/crs")
+        assert list.contains("<a href=\"/crs?state=needs_spec_fix\" aria-current=\"true\">")
+        assert list.contains("<span class=\"st warn\">Needs spec fix</span>")
+        assert count_of(list, "Heavy on tests: 9x tests $EVIL_SAFE") == 1
+        assert count_of(list, "action=\"/crs/approve-enqueue\"") == 1
+        assert list.contains("href=\"/ci/reviewer\">Decide</a>")
+        assert render_cr_triage_page(admin, "needs_spec_fix", [], 0, "", "").contains("No test disagrees with its spec.")
+
+        let repo = test_repo("ichor", "public")
+        let open = render_cr_detail_page(admin, repo, test_cr(7, true, "ready"), 2, 2, 0, "", [], [], "", "")
+        assert_page(open, "/crs")
+        assert_confirms(open)
+        assert_form(open, "/repos/acme/ichor/crs/7/needs-spec-fix", ["rev_num", "reason"])
+        let page = render_cr_detail_page(admin, repo, held.clone(), 1, 1, 0, "", [], [], "", "")
+        assert_page(page, "/crs")
+        assert page.contains("waits until an admin rules")
+        assert page.contains("Heavy on tests: 9x tests $EVIL_SAFE")
+        assert !page.contains("/needs-spec-fix\"")
+        assert !page.contains("action=\"/crs/approve-enqueue\"")
+        let member = viewer_badges(snap, false)
+        for cr in [held.clone(), test_cr(7, true, "ready")] {
+            let seen = render_cr_detail_page(member, repo, cr, 1, 1, 0, "", [], [], "", "")
+            assert !seen.contains("/needs-spec-fix\"")
+            assert !seen.contains("href=\"/ci/reviewer\"")
+        }
+        let merged = render_cr_detail_page(admin, repo, CrRowView { state: "merged", ..held }, 1, 1, 0, "", [], [], "", "")
+        assert !merged.contains("Needs spec fix")
+    }
+}
+
+const SECRETS: Vec<str> = ["github_private_key_pem", "github_webhook_secret", "github_token", "azure_client_secret", "azure_ssh_public_key", "azure_storage_key", "aws_secret_access_key", "oidc_client_secret", "cache_token", "agent_token"]
+
+/// Every text value is hostile and every secret has the same origin.
+priv fn test_connections(on: bool, source: str) -> SettingsPageView {
+    let x = EVIL
+    SettingsPageView {
+        public_url: "https://ichor.example/$EVIL",
+        github_connected: on, mirror_connected: on, github_org: x.clone(), github_app_id: x.clone(), github_installation_id: x.clone(),
+        github_private_key_source: source.clone(), github_webhook_secret_source: source.clone(), github_token_source: source.clone(),
+        azure_connected: on, azure_cache_connected: on, azure_tenant_id: x.clone(), azure_client_id: x.clone(), azure_client_secret_source: source.clone(),
+        azure_subscription_id: x.clone(), azure_resource_group: x.clone(), azure_vmss_id: x.clone(), azure_subnet_id: x.clone(), azure_gallery_image_id: x.clone(),
+        azure_ssh_public_key_source: source.clone(), azure_storage_account: x.clone(), azure_storage_container: x.clone(), azure_storage_key_source: source.clone(),
+        aws_connected: on, aws_access_key_id: x.clone(), aws_secret_access_key_source: source.clone(), aws_region: x.clone(), aws_subnet_id: x.clone(), aws_security_group_id: x.clone(), aws_ami_id: x.clone(),
+        oidc_connected: on, oidc_issuer: x.clone(), oidc_client_id: x.clone(), oidc_client_secret_source: source.clone(), oidc_display_name: x.clone(),
+        admins: x.clone(), default_owner: x.clone(), cache_token_source: source.clone(), agent_token_source: source.clone(), enable_image_runner: on,
+    }
+}
+
+/// The strip's words, in the order of its five links.
+priv fn strip_states(html: str) -> str {
+    let links = html.split("<nav class=\"panel hop\"")[1].split("</nav>")[0].split("</span></a>")
+    let words: Vec<str> = []
+    for i in 0..links.len() - 1 {
+        let parts = links[i].split(">")
+        words.push(parts[parts.len() - 1].clone())
+    }
+    std.text.join(words, ",")
+}
+
+test "each settings form posts only its own section and never holds a secret" {
+    provide { std.sys.MemFs } {
+        let admin = viewer_badges(seeded_snapshot()?, true)
+        for source in ["app", "env", ""] {
+            let html = render_settings_page(admin, test_connections(source == "app", source), "ok", "Saved $EVIL")
+            assert_page(html, "/settings")
+            assert_confirms(html)
+            assert !html.contains(EVIL)
+            assert html.contains("Saved $EVIL_SAFE")
+            let forms: Vec<(str, Vec<str>, Vec<str>)> = [
+                ("github", ["github_org", "github_app_id", "github_installation_id"], ["github_private_key_pem", "github_webhook_secret", "github_token"]),
+                ("azure", ["azure_tenant_id", "azure_client_id", "azure_subscription_id", "azure_resource_group", "azure_vmss_id", "azure_subnet_id", "azure_gallery_image_id", "azure_storage_account", "azure_storage_container"], ["azure_client_secret", "azure_ssh_public_key", "azure_storage_key"]),
+                ("aws", ["aws_access_key_id", "aws_region", "aws_subnet_id", "aws_security_group_id", "aws_ami_id"], ["aws_secret_access_key"]),
+                ("auth", ["oidc_issuer", "oidc_client_id", "oidc_display_name", "admins", "default_owner"], ["oidc_client_secret"]),
+                ("runtime", ["enable_image_runner"], ["cache_token", "agent_token"]),
+            ]
+            for f in forms {
+                assert count_of(html, " id=\"${f.0}\"") == 1
+                assert count_of(html, "action=\"/settings/${f.0}\"") == 1
+                let fields: Vec<str> = []
+                for name in f.1 { fields.push(name.clone()) }
+                for name in f.2 {
+                    fields.push(name.clone())
+                    if source == "app" { fields.push("clear_$name") }
+                }
+                assert_form(html, "/settings/${f.0}", fields)
+            }
+            for name in SECRETS {
+                assert count_of(html, " name=\"$name\"") == 1
+                assert count_of(html, "name=\"clear_$name\" value=\"1\"><span>") == if source == "app" { 1 } else { 0 }
+                let badge = match source {
+                    "app" => "<span class=\"st ok\">Saved in app</span>"
+                    "env" => "<span class=\"st ok\">From env</span>"
+                    _ => "<span class=\"st off\">Not set</span>"
+                }
+                assert html.split("<label for=\"$name\">")[1].split("</div>")[0].contains(badge)
+            }
+            let inputs = html.split("<input type=\"password\"")
+            assert inputs.len() == 9
+            for i in 1..inputs.len() {
+                let input = inputs[i].split(">")[0].clone()
+                assert !input.contains("value=")
+                assert input.contains("autocomplete=\"new-password\"")
+            }
+            assert count_of(html, "<textarea ") == 2
+            assert count_of(html, "\"></textarea>") == 2
+        }
+    }
+}
+
+test "the connections strip tells connected, partial and not set apart" {
+    provide { std.sys.MemFs } {
+        let admin = viewer_badges(seeded_snapshot()?, true)
+        let states = [
+            (SettingsPageView {}, "Not set,Not set,Not set,Not set,Not set"),
+            (SettingsPageView { github_org: "acme", azure_resource_group: "ichor-rg", azure_storage_container: "ichor-cache", aws_region: "us-east-1", oidc_display_name: "SSO", admins: "alex", default_owner: "ichor" }, "Not set,Not set,Not set,Not set,Not set"),
+            (SettingsPageView { github_token_source: "env", azure_tenant_id: "t", aws_ami_id: "ami-1", oidc_issuer: "https://id", cache_token_source: "env" }, "Partial,Partial,Partial,Partial,Partial"),
+            (test_connections(true, "app"), "Connected,Connected,Connected,Connected,Connected"),
+        ]
+        for s in states {
+            let html = render_settings_page(admin, s.0, "", "")
+            assert_page(html, "/settings")
+            assert strip_states(html) == s.1
+            for id in ["github", "azure", "aws", "auth", "runtime"] { assert count_of(html, "href=\"#$id\"") == 1 }
+            assert html.contains("AI CI Reviewer settings live on <a href=\"/ci/reviewer\">/ci/reviewer</a>")
+        }
+    }
+}
+
+test "a rotated token shows once and rotating asks first" {
+    provide { std.sys.MemFs } {
+        let admin = viewer_badges(seeded_snapshot()?, true)
+        let warning = "Copy this new token now; it will not be shown again"
+        let plain = render_settings_page(admin, test_connections(true, "app"), "", "")
+        assert !plain.contains(warning)
+        assert_confirms(plain)
+        for target in ["cache_token", "agent_token"] {
+            let ask = plain.split("<div class=\"ask\" id=\"rotate-$target\"")[1].split("</form>")[0].clone()
+            assert ask.contains("<form method=\"post\" action=\"/settings/runtime/rotate\">")
+            assert ask.contains("name=\"target\" value=\"$target\"")
+            assert ask.contains("The current one stops working right away.")
+        }
+        assert count_of(plain, "action=\"/settings/runtime/rotate\"") == 2
+        assert plain.contains("ICHOR_PORTAL_URL=https://ichor.example/$EVIL_SAFE \\\nICHOR_AGENT_TOKEN=YOUR_AGENT_TOKEN \\\n")
+        assert render_settings_page(admin, SettingsPageView {}, "", "").contains("ICHOR_PORTAL_URL=https://YOUR_ICHOR_HOST \\\n")
+
+        let fresh = render_settings_page(admin, SettingsPageView { newly_rotated_label: "Agent token $EVIL", newly_rotated_secret: "ich_$EVIL", ..test_connections(true, "app") }, "", "")
+        assert_page(fresh, "/settings")
+        assert count_of(fresh, warning) == 1
+        assert fresh.contains("<p>Agent token $EVIL_SAFE</p>")
+        assert count_of(fresh, "ich_$EVIL_SAFE") == 1
+    }
+}
+
+test "only admins get settings, in the rail, the setup steps and the page itself" {
+    provide { std.sys.MemFs } {
+        let snap = seeded_snapshot()?
+        for is_admin in [true, false] {
+            let bare = with_viewer(test_badges(snap), ViewerContext { is_admin, username: "alex" })
+            let overview = render_overview_v2(bare, snap, [], "", "")
+            let routing = render_policy_v2(bare, snap, "", "")
+            assert_document(overview)
+            assert_document(routing)
+            assert overview.contains("Not connected: ")
+            for page in [overview, routing] {
+                assert count_of(page, "<a href=\"/settings\">") == if is_admin { 1 } else { 0 }
+                for id in ["github", "azure", "aws"] { assert count_of(page, "href=\"/settings#$id\"") == if is_admin { 1 } else { 0 } }
+                assert !page.contains("GITHUB_APP_ID")
+                assert is_admin || !page.contains("/settings")
+            }
+        }
+
+        let linked = with_viewer(test_badges(snap), ViewerContext { azure_connected: true })
+        let partly = render_overview_v2(linked, snap, [], "", "")
+        assert partly.contains("Not connected: <a href=\"/settings#github\">GitHub</a>, <a href=\"/settings#aws\">AWS</a>.")
+
+        let full = SettingsPageView { newly_rotated_secret: "ich_plain", ..test_connections(true, "app") }
+        for viewer in [test_viewer(false), ViewerContext { authenticated: false }, ViewerContext { authenticated: false, is_admin: false }] {
+            let html = render_settings_page(with_viewer(test_badges(snap), viewer), full, "ok", "Saved")
+            assert_document(html)
+            assert html.contains("<p class=\"fig\">403</p>")
+            assert html.contains("Only admins can open Settings.")
+            for text in ["ich_plain", "action=\"/settings", "<a href=\"/settings", "type=\"password\"", "ichor.example", "Saved in app"] {
+                assert !html.contains(text)
+            }
+        }
+    }
+}

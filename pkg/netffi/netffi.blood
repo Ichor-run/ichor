@@ -1,0 +1,334 @@
+namespace netffi
+
+pub struct HttpReply {
+    pub status: u32
+    pub body: str
+    pub headers: str
+}
+
+pub enum Error {
+    Transport { code: i32, detail: str }
+    Crypto { code: i32, detail: str }
+    Utf8 { detail: str }
+}
+
+pub struct ExecResult {
+    pub stdout: Vec<u8>
+    pub stderr: Vec<u8>
+    pub exit_code: i32
+}
+
+pub shareable extern service RawNet {
+    fn exec_pipe(
+        argv: [u8], env: [u8], cwd: [u8], stdin: [u8],
+        mut out: Option<std.ffi.MutPtr<u8>>, mut out_len: u64,
+        mut err: Option<std.ffi.MutPtr<u8>>, mut err_len: u64, mut exit_code: i32,
+    ) -> i32 = "ichor_exec_pipe"
+    fn exec_pipe_files(
+        argv: [u8], env: [u8], cwd: [u8], stdin_path: [u8], stdout_path: [u8],
+        mut err: Option<std.ffi.MutPtr<u8>>, mut err_len: u64, mut exit_code: i32,
+    ) -> i32 = "ichor_exec_pipe_files"
+    fn take_buffer(src: std.ffi.MutPtr<u8>, mut dst: [u8]) = "ichor_take_buffer"
+    fn gunzip(src: [u8], mut dst: Option<std.ffi.MutPtr<u8>>, mut len: u64) -> i32 = "ichor_gunzip"
+    fn sha256_hex(data: [u8], mut digest: [u8]) -> i32 = "ichor_sha256_hex"
+    fn sha256_file(path: [u8], mut digest: [u8]) -> i32 = "ichor_sha256_file"
+    fn random_hex(mut dst: [u8]) -> i32 = "ichor_random_hex"
+
+    fn http_request(
+        method: [u8],
+        url: [u8],
+        headers: [u8],
+        body: [u8],
+        timeout_ms: u64,
+        mut out_body: [u8],
+        mut out_body_len: u64,
+        mut out_hdr: [u8],
+        mut out_hdr_len: u64,
+        mut out_status: u32,
+    ) -> i32 = "ichor_http_request"
+
+    fn rs256_sign(
+        pem: [u8],
+        msg: [u8],
+        mut sig: [u8],
+        mut sig_len: u64,
+    ) -> i32 = "ichor_rs256_sign"
+
+    fn rs256_verify(
+        pem: [u8],
+        msg: [u8],
+        sig: [u8],
+    ) -> i32 = "ichor_rs256_verify"
+
+    fn rs256_generate_test_keypair(
+        mut pem: [u8],
+        mut pem_len: u64,
+    ) -> i32 = "ichor_rs256_generate_test_keypair"
+}
+
+/// Pluggable outbound HTTPS client service (backed by libcurl in Live, fakeable in tests).
+pub service Transport {
+    fn request(
+        method: str,
+        url: str,
+        headers_nl: str,
+        body: str,
+        timeout_ms: u64,
+    ) -> HttpReply fails { Error }
+}
+
+/// Pluggable RS256 signer service (backed by Security.framework on macOS / OpenSSL on Linux).
+pub service Rs256 {
+    fn sign(pem: str, message: [u8]) -> Vec<u8> fails { Error }
+    fn verify(pem: str, message: [u8], sig: [u8]) -> bool fails { Error }
+}
+
+pub layer TransportLive: Transport needs { RawNet } {
+    fn request(
+        method: str,
+        url: str,
+        headers_nl: str,
+        body: str,
+        timeout_ms: u64,
+    ) -> HttpReply fails { Error } {
+        let method_v = std.bytes.of_str(method)
+        let url_v = std.bytes.of_str(url)
+        let hdrs_v = std.bytes.of_str(headers_nl)
+        let body_v = std.bytes.of_str(body)
+        let out_body_vec: Vec<u8> = Vec.zeroed_u8(2_097_152)
+        let out_hdr_vec: Vec<u8> = Vec.zeroed_u8(65_536)
+        let out_body_len: u64 = 0
+        let out_hdr_len: u64 = 0
+        let out_status: u32 = 0
+
+        let rc = RawNet.http_request(
+            method_v.view_of(),
+            url_v.view_of(),
+            hdrs_v.view_of(),
+            body_v.view_of(),
+            timeout_ms,
+            mut out_body_vec.slice_mut(0, out_body_vec.len()),
+            mut out_body_len,
+            mut out_hdr_vec.slice_mut(0, out_hdr_vec.len()),
+            mut out_hdr_len,
+            mut out_status,
+        )
+        if rc != 0 && rc != -10002 {
+            fail Error.Transport { code: rc, detail: "libcurl request failed" }
+        }
+        let blen = if out_body_len < out_body_vec.len() { out_body_len } else { out_body_vec.len() }
+        let hlen = if out_hdr_len < out_hdr_vec.len() { out_hdr_len } else { out_hdr_vec.len() }
+        let body_str = std.text.from_utf8_slice(out_body_vec.view_of()[0..blen]) ?? ""
+        let hdr_str = std.text.from_utf8_slice(out_hdr_vec.view_of()[0..hlen]) ?? ""
+        HttpReply { status: out_status, body: body_str, headers: hdr_str }
+    }
+}
+
+pub layer Rs256Live: Rs256 needs { RawNet } {
+    fn sign(pem: str, message: [u8]) -> Vec<u8> fails { Error } {
+        let pem_v = std.bytes.of_str(pem)
+        let sig_buf: Vec<u8> = Vec.zeroed_u8(1024)
+        let sig_len: u64 = 0
+        let rc = RawNet.rs256_sign(
+            pem_v.view_of(),
+            message,
+            mut sig_buf.slice_mut(0, sig_buf.len()),
+            mut sig_len,
+        )
+        if rc != 0 {
+            fail Error.Crypto { code: rc, detail: "RS256 sign failed" }
+        }
+        let out: Vec<u8> = Vec.with_capacity(sig_len)
+        for i in 0..sig_len {
+            out.push(sig_buf[i])
+        }
+        out
+    }
+
+    fn verify(pem: str, message: [u8], sig: [u8]) -> bool fails { Error } {
+        let pem_v = std.bytes.of_str(pem)
+        let rc = RawNet.rs256_verify(pem_v.view_of(), message, sig)
+        rc == 0
+    }
+}
+
+/// Generates a 2048-bit RSA PEM private key for tests.
+pub fn generate_test_rsa_pem() -> str needs { RawNet } fails { Error } {
+    let buf: Vec<u8> = Vec.zeroed_u8(4096)
+    let len: u64 = 0
+    let rc = RawNet.rs256_generate_test_keypair(mut buf.slice_mut(0, buf.len()), mut len)
+    if rc != 0 {
+        fail Error.Crypto { code: rc, detail: "RSA keygen failed" }
+    }
+    let s = std.text.from_utf8_slice(buf.view_of()[0..len]) catch {
+        std.Malformed { .. } => fail Error.Utf8 { detail: "invalid PEM UTF-8" }
+    }
+    s
+}
+
+/// Base64URL (RFC 4648 section 5, no padding) encoder for JWTs and signatures.
+pub fn base64url_encode(data: [u8]) -> str {
+    let table_v = std.bytes.of_str("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+    let table = table_v.view_of()
+    let out = std.bytes.Bytes.with_capacity((data.len() * 4) / 3 + 4)
+    let n = data.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b0 = data[i].to_u64()
+        let rem = n - i
+        if rem >= 3 {
+            let b1 = data[i + 1].to_u64()
+            let b2 = data[i + 2].to_u64()
+            let triple = (b0 << 16) | (b1 << 8) | b2
+            out.push_byte(table[(triple >> 18) & 63])
+            out.push_byte(table[(triple >> 12) & 63])
+            out.push_byte(table[(triple >> 6) & 63])
+            out.push_byte(table[triple & 63])
+            continue(i + 3)
+        } else if rem == 2 {
+            let b1 = data[i + 1].to_u64()
+            let pair = (b0 << 16) | (b1 << 8)
+            out.push_byte(table[(pair >> 18) & 63])
+            out.push_byte(table[(pair >> 12) & 63])
+            out.push_byte(table[(pair >> 6) & 63])
+            break
+        } else {
+            let single = b0 << 16
+            out.push_byte(table[(single >> 18) & 63])
+            out.push_byte(table[(single >> 12) & 63])
+            break
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Standard Base64 (with '=' padding) encoder for Azure customData / AWS UserData.
+pub fn base64_encode(data: [u8]) -> str {
+    let table_v = std.bytes.of_str("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+    let table = table_v.view_of()
+    let out = std.bytes.Bytes.with_capacity((data.len() * 4) / 3 + 4)
+    let n = data.len()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b0 = data[i].to_u64()
+        let rem = n - i
+        if rem >= 3 {
+            let b1 = data[i + 1].to_u64()
+            let b2 = data[i + 2].to_u64()
+            let triple = (b0 << 16) | (b1 << 8) | b2
+            out.push_byte(table[(triple >> 18) & 63])
+            out.push_byte(table[(triple >> 12) & 63])
+            out.push_byte(table[(triple >> 6) & 63])
+            out.push_byte(table[triple & 63])
+            continue(i + 3)
+        } else if rem == 2 {
+            let b1 = data[i + 1].to_u64()
+            let pair = (b0 << 16) | (b1 << 8)
+            out.push_byte(table[(pair >> 18) & 63])
+            out.push_byte(table[(pair >> 12) & 63])
+            out.push_byte(table[(pair >> 6) & 63])
+            out.push_byte('=')
+            break
+        } else {
+            let single = b0 << 16
+            out.push_byte(table[(single >> 18) & 63])
+            out.push_byte(table[(single >> 12) & 63])
+            out.push_byte('=')
+            out.push_byte('=')
+            break
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Lowercase hex encoding for SHA-256 / HMAC-SHA256 digests.
+pub fn hex_encode(data: [u8]) -> str {
+    let hex_v = std.bytes.of_str("0123456789abcdef")
+    let hex = hex_v.view_of()
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2)
+    for i in 0..data.len() {
+        let b = data[i].to_u64()
+        out.push_byte(hex[(b >> 4) & 15])
+        out.push_byte(hex[b & 15])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn pack_args(args: [str], env: bool) -> Vec<u8> fails { Error } {
+    let buf: Vec<u8> = []
+    for arg in args {
+        if arg.contains("\x00") || (env && (!arg.contains("=") || arg.starts_with("="))) {
+            fail Error.Transport { code: -1, detail: "invalid command argument or environment" }
+        }
+        buf.push_str(arg)
+        buf.push(0)
+    }
+    buf
+}
+
+priv fn take_bytes(src: Option<std.ffi.MutPtr<u8>>, n: u64) -> Vec<u8> needs { RawNet } {
+    let result = Vec.zeroed_u8(n)
+    if src is .Some(p) { RawNet.take_buffer(p, mut result.slice_mut(0, n)) }
+    result
+}
+
+pub fn exec_pipe(argv: [str], env: [str], cwd: str, stdin: [u8]) -> ExecResult needs { RawNet } fails { Error } {
+    let args = pack_args(argv, false)?
+    let vars = pack_args(env, true)?
+    let dir = std.bytes.of_str(cwd)
+    let out: Option<std.ffi.MutPtr<u8>> = .None
+    let err: Option<std.ffi.MutPtr<u8>> = .None
+    let out_len: u64 = 0
+    let err_len: u64 = 0
+    let code: i32 = 0
+    let rc = RawNet.exec_pipe(args, vars, dir, stdin, mut out, mut out_len, mut err, mut err_len, mut code)
+    if rc != 0 { fail Error.Transport { code: rc, detail: "exec pipe failed" } }
+    ExecResult { stdout: take_bytes(out, out_len), stderr: take_bytes(err, err_len), exit_code: code }
+}
+
+pub fn exec_pipe_files(argv: [str], env: [str], cwd: str, stdin_path: str, stdout_path: str) -> ExecResult needs { RawNet } fails { Error } {
+    let args = pack_args(argv, false)?
+    let vars = pack_args(env, true)?
+    let dir = std.bytes.of_str(cwd)
+    let src = std.bytes.of_str(stdin_path)
+    let dst = std.bytes.of_str(stdout_path)
+    let err: Option<std.ffi.MutPtr<u8>> = .None
+    let err_len: u64 = 0
+    let code: i32 = 0
+    let rc = RawNet.exec_pipe_files(args, vars, dir, src, dst, mut err, mut err_len, mut code)
+    if rc != 0 { fail Error.Transport { code: rc, detail: "file-backed exec failed" } }
+    ExecResult { stdout: [], stderr: take_bytes(err, err_len), exit_code: code }
+}
+
+pub fn gunzip(data: [u8]) -> Vec<u8> needs { RawNet } fails { Error } {
+    let out: Option<std.ffi.MutPtr<u8>> = .None
+    let n: u64 = 0
+    let rc = RawNet.gunzip(data, mut out, mut n)
+    if rc != 0 { fail Error.Transport { code: rc, detail: "gzip decompression failed" } }
+    take_bytes(out, n)
+}
+
+priv fn hex_result(rc: i32, out: Vec<u8>) -> str fails { Error } {
+    if rc != 0 { fail Error.Crypto { code: rc, detail: "digest or random generation failed" } }
+    std.text.from_utf8(out) catch { _ => fail Error.Utf8 { detail: "invalid hex output" } }
+}
+
+pub fn sha256_hex(data: [u8]) -> str needs { RawNet } fails { Error } {
+    let out = Vec.zeroed_u8(64)
+    let rc = RawNet.sha256_hex(data, mut out.slice_mut(0, 64))
+    hex_result(rc, out)?
+}
+
+pub fn sha256_file(path: str) -> str needs { RawNet } fails { Error } {
+    let input = std.bytes.of_str(path)
+    let out = Vec.zeroed_u8(64)
+    let rc = RawNet.sha256_file(input, mut out.slice_mut(0, 64))
+    hex_result(rc, out)?
+}
+
+pub fn random_hex(nbytes: u64) -> str needs { RawNet } fails { Error } {
+    if nbytes == 0 || nbytes > 1_048_576 { fail Error.Crypto { code: -1, detail: "invalid random byte count" } }
+    let out = Vec.zeroed_u8(nbytes * 2)
+    let rc = RawNet.random_hex(mut out.slice_mut(0, out.len()))
+    hex_result(rc, out)?
+}

@@ -1,0 +1,278 @@
+namespace forge_api
+
+@derive(std.Json)
+pub struct CiDispatchSummary {
+    pub workflows_matched: i64 = 0
+    pub jobs_enqueued: i64 = 0
+    pub check_runs_created: i64 = 0
+    pub job_tokens_minted: i64 = 0
+    pub notes: Vec<str> = []
+}
+
+priv fn claim_check(mut s: forge.ForgeStore, run: forge.CheckRun) -> i64 needs { std.sys.Fs } fails { forge.Error } {
+    s.begin()?
+    errdefer { let _ = try s.rollback() }
+    if s.get_check_run(run.repo_id, run.commit_sha, run.context)?.is_some() {
+        s.rollback()?
+        return 0
+    }
+    let id = s.create_check_run(run)?
+    s.commit()?
+    id
+}
+
+priv fn enqueue_ci_job(mut fstore: forge.ForgeStore, mut cstore: core.Store, repo: forge.Repo, run: forge.CheckRun,
+    workflow: str, job: forge_ci.ParsedJob) -> bool needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { forge.Error } {
+    let id = claim_check(mut fstore, run)?
+    if id == 0 { return false }
+    errdefer { let _ = try fstore.delete_check_run(id) }
+    let (token, _) = forge.mint_token(mut fstore, forge.TokenSpec {
+        name: "ICHOR_JOB_TOKEN/$id", kind: "agent", read_only: true, expires_at: now_seconds() + 7200,
+        scopes_json: "[\"git:read\",\"cache:rw\",\"check:write\"]", repos_json: std.json.encode<Vec<str>>([repo.id.clone()]),
+    })?
+    errdefer { let _ = try forge.revoke_token(mut fstore, token.id, false) }
+    let added = cstore.enqueue_job_if_new(core.JobRecord {
+        github_job_id: -id, run_id: id, repo: "${repo.owner}/${repo.name}", workflow: workflow.clone(),
+        job_name: job.name.clone(), labels_csv: std.text.join(job.runs_on, ","), status: "queued",
+        pool_id: "", runner_id: "", queued_at_s: run.created_at, started_at_s: 0, completed_at_s: 0, cost_usd_micros: 0,
+    }) catch { _ => fail forge.Error.Db { detail: "scheduler enqueue failed" } }
+    if !added { fail forge.Error.Db { detail: "job already queued" } }
+    true
+}
+
+pub fn dispatch_repo_event_to_ci(mut fstore: forge.ForgeStore, mut cstore: core.Store, repo: forge.Repo,
+    event_name: str, branch: str, commit_sha: str, cr_id: i64, ci_mode: str) -> CiDispatchSummary
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, netffi.RawNet } {
+    let result = CiDispatchSummary {}
+    if ci_mode == "skip" { return result }
+    let now = now_seconds()
+    for wf in forge_ci.discover_workflows_at_sha(repo.disk_path, commit_sha) {
+        if !forge_ci.workflow_matches_event(wf, event_name, branch) { continue }
+        result.workflows_matched += 1
+        let name = if wf.name.is_empty() { wf.source_kind.clone() } else { wf.name.clone() }
+        for job in wf.jobs {
+            let run = forge.CheckRun {
+                repo_id: repo.id.clone(), cr_id, commit_sha: commit_sha.clone(), context: "$name/${job.id}",
+                state: "pending", created_at: now, updated_at: now,
+            }
+            let added = enqueue_ci_job(mut fstore, mut cstore, repo, run, name, job) catch {
+                forge.Error.Db { .. } | forge.Error.Io { .. } | forge.Error.Invalid { .. } | forge.Error.Git { .. } => {
+                    result.notes.push("Could not enqueue ${run.context}")
+                    continue
+                }
+            }
+            if added {
+                result.check_runs_created += 1
+                result.job_tokens_minted += 1
+                result.jobs_enqueued += 1
+            }
+        }
+    }
+    result
+}
+
+priv fn mirror(repo: forge.Repo, github_token: str) -> forge_ci.MirrorResult needs { std.sys.Process, netffi.Transport } {
+    let mode = repo.mirror_mode
+    if mode == "pull" { return forge_ci.import_from_github(repo.disk_path, repo.mirror_url, github_token) }
+    if mode == "both" {
+        let pulled = forge_ci.pull_fast_forward(repo.disk_path, repo.mirror_url, github_token)
+        if !pulled.ok { return pulled }
+    }
+    if mode != "push" && mode != "both" {
+        return forge_ci.MirrorResult { message: "Mirror disabled" }
+    }
+    let filters: Vec<str> = []
+    for item in repo.mirror_branch_filter.split(",") {
+        if !item.trim().is_empty() { filters.push(item.trim()) }
+    }
+    if filters.is_empty() { filters = ["main", "release/*"] }
+    forge_ci.push_selective_mirror(repo.disk_path, forge_ci.MirrorConfig {
+        remote_url: repo.mirror_url.clone(), token: github_token.clone(), branch_filter: filters,
+        disable_github_actions: repo.disable_github_actions,
+    })
+}
+
+pub fn sync_repo_mirror(mut fstore: forge.ForgeStore, repo: forge.Repo, github_token: str) -> forge_ci.MirrorResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, netffi.Transport } {
+    audit_mirror(mut fstore, repo, mirror(repo, github_token))
+}
+
+priv fn audit_mirror(mut fstore: forge.ForgeStore, repo: forge.Repo, move result: forge_ci.MirrorResult)
+    -> forge_ci.MirrorResult needs { std.sys.Fs, std.sys.Clock } {
+    let event = forge.AuditEvent {
+        repo_id: repo.id.clone(), actor_label: "ichor", action: "mirror.sync", target: repo.mirror_mode.clone(),
+        meta_json: "{\"ok\":${result.ok},\"message\":${std.json.encode(result.message)},\"actions_disabled\":${result.actions_disabled}}",
+        created_at: now_seconds(),
+    }
+    if (try fstore.create_audit_event(event)).is_err() {
+        result.ok = false
+        result.message.push(", audit write failed")
+    }
+    result
+}
+
+pub fn sync_repo_mirror_with_storage(mut fstore: forge.ForgeStore, storage: forge.ForgeStorageConfig, repo: forge.Repo,
+    github_token: str) -> forge_ci.MirrorResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, netffi.RawNet, netffi.Transport } {
+    let result = mirror(repo, github_token)
+    if result.ok && (repo.mirror_mode == "pull" || repo.mirror_mode == "both") {
+        let (count, reason) = import_lfs_objects(mut fstore, storage, repo, repo.mirror_url, github_token)
+        if !reason.is_empty() {
+            result.ok = false
+            result.message = "LFS import failed after $count objects, $reason"
+        } else if count > 0 { result.message = "Imported $count LFS objects" }
+    }
+    audit_mirror(mut fstore, repo, move result)
+}
+
+priv fn lfs_batch(remote_url: str, token: str, objects: Vec<forge.LfsBatchObject>) -> Option<std.json.Value>
+    needs { netffi.Transport } {
+    let base = remote_url.strip_suffix("/") ?? remote_url.clone()
+    if base.starts_with("git@github.com:") { base = base.replace("git@github.com:", "https://github.com/") }
+    if !base.starts_with("https://") && !base.starts_with("http://") { return .None }
+    if !base.ends_with(".git") { base.push(".git") }
+    let headers = "Accept: application/vnd.git-lfs+json\nContent-Type: application/vnd.git-lfs+json"
+    if !token.is_empty() {
+        if !valid_remote(base) { return .None }
+        let encoded = std.enc.base64_str(std.bytes.of_str("x-access-token:$token"), .Standard)
+        headers.push("\nAuthorization: Basic $encoded")
+    }
+    let body = "{\"operation\":\"download\",\"transfers\":[\"basic\"],\"objects\":${std.json.encode(objects)}}"
+    let reply = netffi.Transport.request("POST", "$base/info/lfs/objects/batch", headers, body, 30_000) ?? return .None
+    if reply.status != 200 { return .None }
+    let response = std.json.Value.parse(reply.body) ?? return .None
+    let items = response.get("objects") ?? return .None
+    if !items.is_array() { return .None }
+    .Some(items)
+}
+
+priv fn lfs_download(items: std.json.Value, obj: forge.LfsBatchObject) -> Option<Vec<u8>>
+    needs { netffi.Transport, netffi.RawNet } {
+    for i in 0..items.len() {
+        let .Some(item) = items.at_view(i) else { continue }
+        if field_text(item, "oid") != obj.oid || field_num(item, "size") != obj.size { continue }
+        let .Some(actions) = item.get_view("actions") else { return .None }
+        let .Some(download) = actions.get_view("download") else { return .None }
+        let url = field_text(download, "href")
+        if !url.starts_with("https://") && !url.starts_with("http://") { return .None }
+        let headers = "Accept: application/octet-stream"
+        if download.get_view("header") is .Some(h) {
+            let .Object { keys, values } = h else { return .None }
+            for j in 0..keys.len() {
+                let key = keys[j]
+                let value = values[j].as_str() ?? return .None
+                if key.is_empty() || key.contains(":") || key.contains("\n") || key.contains("\r") || key.contains("\x00") ||
+                    value.contains("\n") || value.contains("\r") || value.contains("\x00") { return .None }
+                headers.push("\n$key: $value")
+            }
+        }
+        if obj.size <= 2_097_152 {
+            let reply = netffi.Transport.request("GET", url, headers, "", 120_000) ?? return .None
+            if reply.status != 200 { return .None }
+            if !reply.body.is_empty() || obj.size == 0 { return .Some(std.bytes.of_str(reply.body)) }
+        }
+        let binary = netffi.exec_pipe(["curl", "-fsSL", "--max-time", "120", "--max-filesize", "${obj.size}",
+            "--proto", "=https,http", "--header", "@-", "--", url], [], "", std.bytes.of_str(headers)) ?? return .None
+        if binary.exit_code != 0 { return .None }
+        return .Some(binary.stdout)
+    }
+    .None
+}
+
+pub fn import_lfs_objects(mut fstore: forge.ForgeStore, storage: forge.ForgeStorageConfig, repo: forge.Repo,
+    remote_url: str, token: str) -> (i64, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, netffi.RawNet, netffi.Transport } {
+    let pending: Vec<forge.LfsBatchObject> = []
+    let .Some(pointers) = forge_ci.try_scan_lfs_pointers(repo.disk_path) else { return (0, "cannot scan Git blobs for LFS pointers") }
+    for (oid, size) in pointers {
+        let existing = forge.lfs_get_object_path(mut fstore, storage, repo.id, oid) ?? return (0, "LFS lookup failed")
+        if existing.is_none() { pending.push(forge.LfsBatchObject { oid: oid.clone(), size }) }
+    }
+    let count: i64 = 0
+    let disk = remote_url.strip_prefix("file://") ?? remote_url.clone()
+    let start: u64 = 0
+    while start < pending.len() {
+        let end = std.num.min(start + 100, pending.len())
+        let objects = pending.slice(start, end)
+        let items = std.json.Value.Null
+        if !disk.starts_with("/") {
+            items = lfs_batch(remote_url, token, objects) ?? return (count, "LFS batch request failed")
+        }
+        for obj in objects {
+            let oid = obj.oid
+            let data = if disk.starts_with("/") {
+                let file = "lfs/objects/${oid[0..2]}/${oid[2..4]}/$oid"
+                std.sys.Fs.read("$disk/$file") ?? std.sys.Fs.read("$disk/.git/$file") ?? return (count, "missing LFS object $oid")
+            } else {
+                lfs_download(items, obj) ?? return (count, "cannot download LFS object $oid")
+            }
+            forge.lfs_put_object(mut fstore, storage, repo.id, oid, obj.size, data) catch {
+                forge.Error.Invalid { detail } => return (count, "$detail for $oid")
+                forge.Error.Db { .. } | forge.Error.Io { .. } | forge.Error.Git { .. } => return (count, "cannot store LFS object $oid")
+            }
+            count += 1
+        }
+        start = end
+    }
+    (count, "")
+}
+
+pub fn check_cr_test_hygiene(unified_diff: str) -> ci_control.TestHygieneResult {
+    ci_control.audit_diff_test_hygiene(unified_diff, 20, 5)
+}
+
+priv fn tree_path_ok(name: str) -> bool {
+    if name.contains("\x00") || name.contains("\\") || std.path.has_win_prefix(name) { return false }
+    for part in name.split("/") {
+        if part.is_empty() || part == "." || part == ".." || part.eq_ignore_ascii_case(".git") { return false }
+    }
+    true
+}
+
+priv fn tree_oid(oid: str) -> bool {
+    (oid.len() == 40 || oid.len() == 64) && std.enc.is_lower_hex(oid)
+}
+
+priv fn effective_tree_in(disk: str, base: str, overlay: [(str, str)], deletions: [str]) -> str needs { netffi.RawNet } {
+    if !tree_oid(base) { return "" }
+    if overlay.is_empty() && deletions.is_empty() { return base.clone() }
+    let updates: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    if !deletions.is_empty() {
+        let removed: Vec<str> = ["--literal-pathspecs", "ls-tree", "-rz", "--name-only", base.clone(), "--"]
+        for name in deletions {
+            if !tree_path_ok(name) || !seen.insert(name.clone()) { return "" }
+            removed.push(name.clone())
+        }
+        let names = git(disk, removed, "") ?? return ""
+        let zero = std.text.repeat("0", base.len())
+        for name in names.split("\x00") {
+            if !name.is_empty() { updates.push("0 $zero\t$name\x00") }
+        }
+    }
+    let added: Vec<str> = []
+    for (name, value) in overlay {
+        if !tree_path_ok(name) || !seen.insert(name.clone()) { return "" }
+        let previous = git(disk, ["--literal-pathspecs", "ls-tree", "-z", base.clone(), "--", name.clone()], "") ?? return ""
+        let mode = if previous.starts_with("100755 ") { "100755" } else { "100644" }
+        let oid = if tree_oid(value) && (git(disk, ["cat-file", "-t", value.clone()], "") ?? "").trim() == "blob" {
+            value.clone()
+        } else { (git(disk, ["hash-object", "-w", "--stdin"], value) ?? return "").trim() }
+        added.push("$mode $oid\t$name\x00")
+    }
+    added.sort()
+    updates.append_cloned(added)
+    let script = r#"set -eu
+dir=$(mktemp -d /tmp/ichor-index.XXXXXXXX)
+trap 'rm -rf "$dir"' EXIT
+export GIT_INDEX_FILE="$dir/index"
+git read-tree "$1"
+git update-index -z --index-info
+git write-tree"#
+    let result = netffi.exec_pipe(["/bin/sh", "-c", script, "ichor-index", base.clone()],
+        ["GIT_CONFIG_NOSYSTEM=1", "HOME=/nonexistent", "LC_ALL=C"], disk, std.text.join(updates, "")) ?? return ""
+    if result.exit_code != 0 { return "" }
+    (std.text.from_utf8(result.stdout) ?? "").trim()
+}
+
+pub fn compute_effective_tree_sha(base_tree_sha: str, overlay_entries: [(str, str)], deleted_paths: [str]) -> str needs { netffi.RawNet } {
+    effective_tree_in(".", base_tree_sha, overlay_entries, deleted_paths)
+}

@@ -1,0 +1,466 @@
+namespace forge_cr
+
+@derive(Copy, std.Json)
+pub struct QueueConfig {
+    pub max_batch_size: i64 = 12
+    pub stack_overflow_pct: i64 = 50
+}
+
+@derive(std.Json)
+pub struct BatchPlan {
+    pub batch_id: str
+    pub repo_id: str
+    pub target_branch: str
+    pub base_sha: str
+    pub test_sha: str
+    pub batch_ref: str
+    pub cr_ids: Vec<i64> = []
+    pub conflicted_cr_ids: Vec<i64> = []
+    pub conflict_details: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct BatchOutcome {
+    pub action: str
+    pub merged_cr_ids: Vec<i64> = []
+    pub ejected_cr_ids: Vec<i64> = []
+    pub split_batches: Vec<BatchPlan> = []
+    pub message: str = ""
+}
+
+priv fn merge_tree(repo: forge.Repo, base: str, head: str) -> (str, str) needs { netffi.RawNet } fails { forge.Error } {
+    let result = git_exec(repo, ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", base.clone(), head.clone()], "")?
+    if result.exit_code != 0 && result.exit_code != 1 {
+        fail forge.Error.Git { detail: std.text.from_utf8(result.stderr) ?? "merge-tree failed" }
+    }
+    let output = std.text.from_utf8(result.stdout) catch { _ => fail forge.Error.Git { detail: "non-UTF8 conflict path" } }
+    let parts = output.split("\x00")
+    if parts.is_empty() || parts[0].is_empty() { fail forge.Error.Git { detail: "missing merge tree" } }
+    if result.exit_code == 0 { return (parts[0].clone(), "") }
+    let paths: Vec<str> = []
+    for i in 1..parts.len() {
+        if parts[i].is_empty() { break }
+        paths.push(parts[i].clone())
+    }
+    let detail = if paths.is_empty() { "merge conflict" } else { std.text.join(paths, "\n") }
+    ("", detail)
+}
+
+priv fn target_branch(repo: forge.Repo, cr: forge.ChangeRequest) -> str {
+    if cr.base_branch.is_empty() { repo.default_branch.clone() } else { cr.base_branch.clone() }
+}
+
+priv fn target_suffix(branch: str) -> str {
+    let digest = netffi.hex_encode(std.crypto.sha256(std.bytes.of_str(branch)))
+    "-$digest"
+}
+
+pub fn enqueue_cr(mut store: forge.ForgeStore, repo: forge.Repo, cr_id: i64, enqueued_by: str) -> forge.QueueEntry needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { forge.Error } {
+    store.begin()?
+    errdefer { let _ = try store.rollback() }
+    let stack: Vec<i64> = []
+    let id = cr_id
+    while id != 0 {
+        if stack.contains(id) { fail forge.Error.Invalid { detail: "cyclic stack" } }
+        let cr = repo_cr(mut store, repo, id)?
+        if cr.state == "merged" && id != cr_id { break }
+        if cr.state != "open" { fail forge.Error.Invalid { detail: "change request is not open" } }
+        stack.push(id)
+        id = cr.stack_parent_id
+    }
+    let tail: i64 = 0
+    for row in store.list_queue(repo.id)? { tail = std.num.max(tail, row.position) }
+    let last = forge.QueueEntry {}
+    while !stack.is_empty() {
+        let current = stack.pop() catch { _ => fail forge.Error.Invalid { detail: "missing stack member" } }
+        let cr = repo_cr(mut store, repo, current)?
+        let old = store.get_queue_entry(current)? ?? forge.QueueEntry {}
+        if old.id != 0 && (old.state == "testing" || old.state == "queued") && old.position > last.position {
+            last = old
+            continue
+        }
+        if old.state == "testing" { fail forge.Error.Invalid { detail: "already testing" } }
+        let rev = revision(mut store, current, cr.current_rev)?
+        let base = branch_sha(repo, target_branch(repo, cr))?
+        let (_, conflict) = merge_tree(repo, base, rev.commit_sha)?
+        if !conflict.is_empty() { fail forge.Error.Invalid { detail: conflict } }
+        tail += 1
+        let entry = forge.QueueEntry {
+            id: old.id, repo_id: repo.id.clone(), cr_id: current, rev_num: cr.current_rev, position: tail,
+            enqueued_by: enqueued_by.clone(), enqueued_at: now_seconds(),
+        }
+        if old.id == 0 { entry.id = store.create_queue_entry(entry)? } else { store.update_queue_entry(entry)? }
+        last = entry
+    }
+    if last.id == 0 { fail forge.Error.Invalid { detail: "missing change request" } }
+    store.commit()?
+    last
+}
+
+priv fn batch_ref(batch_id: str) -> str {
+    "refs/ichor/queue/batch-$batch_id"
+}
+
+priv fn eject(mut store: forge.ForgeStore, mut row: forge.QueueEntry, detail: str) needs { std.sys.Fs, std.sys.Clock } fails { forge.Error } {
+    row.state = "ejected"
+    row.error_tail = detail.clone()
+    row.finished_at = now_seconds()
+    store.update_queue_entry(row)?
+}
+
+priv fn reset_entry(mut store: forge.ForgeStore, row: forge.QueueEntry, group: str) needs { std.sys.Fs } fails { forge.Error } {
+    store.update_queue_entry(forge.QueueEntry {
+        id: row.id, repo_id: row.repo_id.clone(), cr_id: row.cr_id, rev_num: row.rev_num,
+        position: row.position, batch_id: group.clone(), enqueued_by: row.enqueued_by.clone(),
+        enqueued_at: row.enqueued_at,
+    })?
+}
+
+priv fn build_batch(mut store: forge.ForgeStore, repo: forge.Repo, target: str, base: str, rows: [forge.QueueEntry], round: str = "") -> BatchPlan needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { forge.Error } {
+    let id = "$round${random_id()?}${target_suffix(target)}"
+    let plan = BatchPlan {
+        batch_id: id.clone(), repo_id: repo.id.clone(), batch_ref: batch_ref(id),
+        target_branch: target.clone(), base_sha: base.clone(), test_sha: base.clone(),
+    }
+    let accepted: Vec<forge.QueueEntry> = []
+    let blocked: Vec<i64> = []
+    for row in rows {
+        let entry = row.clone()
+        let cr = repo_cr(mut store, repo, row.cr_id)?
+        if blocked.contains(cr.stack_parent_id) {
+            blocked.push(cr.id)
+            reset_entry(mut store, row, "")?
+            continue
+        }
+        let rev = revision(mut store, cr.id, cr.current_rev)?
+        let (tree, conflict) = merge_tree(repo, plan.test_sha, rev.commit_sha)?
+        if !conflict.is_empty() || cr.state != "open" {
+            let detail = if cr.state != "open" { "change request is not open" } else { conflict.clone() }
+            eject(mut store, mut entry, detail)?
+            blocked.push(cr.id)
+            plan.conflicted_cr_ids.push(cr.id)
+            plan.conflict_details.push(detail)
+            continue
+        }
+        let message = "Merge CR #${cr.number} (revision ${cr.current_rev})\n"
+        if repo.merge_strategy == "ff" && git_exec(repo, [
+            "merge-base", "--is-ancestor", plan.test_sha.clone(), rev.commit_sha.clone(),
+        ], "")?.exit_code == 0 {
+            plan.test_sha = rev.commit_sha.clone()
+        } else {
+            let args: Vec<str> = ["commit-tree", tree, "-p", plan.test_sha.clone()]
+            if repo.merge_strategy == "merge" || repo.merge_strategy == "ff" {
+                args.append_cloned(["-p", rev.commit_sha.clone()])
+            } else if repo.merge_strategy != "squash" {
+                fail forge.Error.Invalid { detail: "unknown merge strategy" }
+            }
+            plan.test_sha = git_text(repo, args, message)?.trim()
+        }
+        entry.rev_num = cr.current_rev
+        accepted.push(entry)
+        plan.cr_ids.push(cr.id)
+    }
+    if accepted.is_empty() { return plan }
+    let started = now_seconds()
+    for entry in mut accepted {
+        entry.state = "testing"
+        entry.batch_id = id.clone()
+        entry.base_sha = base.clone()
+        entry.test_sha = plan.test_sha.clone()
+        entry.started_at = started
+        store.update_queue_entry(entry)?
+    }
+    let _ = git_text(repo, ["update-ref", plan.batch_ref.clone(), plan.test_sha.clone(), ""], "")?
+    plan
+}
+
+priv fn drop_ref(repo: forge.Repo, name: str) needs { netffi.RawNet } fails { forge.Error } {
+    let _ = git_text(repo, ["update-ref", "-d", name.clone()], "")?
+}
+
+priv fn pick_batch(mut store: forge.ForgeStore, repo: forge.Repo, cfg: QueueConfig) -> Vec<forge.QueueEntry> needs { std.sys.Fs } fails { forge.Error } {
+    if cfg.max_batch_size < 1 || cfg.stack_overflow_pct < 0 || cfg.stack_overflow_pct > 100 {
+        fail forge.Error.Invalid { detail: "invalid queue configuration" }
+    }
+    let queue = store.list_queue(repo.id)?
+    let selected: Vec<forge.QueueEntry> = []
+    let retry = ""
+    let busy = false
+    for row in queue {
+        if row.state == "testing" { busy = true }
+        if row.state == "queued" && !row.batch_id.is_empty() && retry.is_empty() { retry = row.batch_id.clone() }
+    }
+    if busy && retry.is_empty() { return selected }
+    let size = std.num.min(cfg.max_batch_size, queue.len().to_i64())
+    let limit = size + size * cfg.stack_overflow_pct / 100
+    let ids: Vec<i64> = []
+    let target = ""
+    for row in queue {
+        if row.state != "queued" || row.batch_id != retry { continue }
+        let cr = repo_cr(mut store, repo, row.cr_id)?
+        let branch = target_branch(repo, cr)
+        if !target.is_empty() && branch != target { continue }
+        if retry.is_empty() {
+            if ids.len().to_i64() >= limit { break }
+            let chained = ids.contains(cr.stack_parent_id)
+            if ids.len().to_i64() >= size && !chained { break }
+            if cr.stack_parent_id != 0 && !chained && repo_cr(mut store, repo, cr.stack_parent_id)?.state != "merged" { continue }
+        }
+        if target.is_empty() { target = branch }
+        ids.push(row.cr_id)
+        selected.push(row.clone())
+    }
+    selected
+}
+
+pub fn assemble_next_batch(mut store: forge.ForgeStore, repo: forge.Repo, cfg: QueueConfig) -> Option<BatchPlan> needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { forge.Error } {
+    store.begin()?
+    errdefer { let _ = try store.rollback() }
+    let rows = pick_batch(mut store, repo, cfg)?
+    if rows.is_empty() {
+        store.commit()?
+        return .None
+    }
+    let target = target_branch(repo, repo_cr(mut store, repo, rows[0].cr_id)?)
+    let base = branch_sha(repo, target)?
+    let plan = build_batch(mut store, repo, target, base, rows)?
+    errdefer { let _ = try drop_ref(repo, plan.batch_ref) }
+    store.commit()?
+    if plan.cr_ids.is_empty() { .None } else { .Some(plan) }
+}
+
+priv fn requeue(mut store: forge.ForgeStore, rows: [forge.QueueEntry], group: str) needs { std.sys.Fs } fails { forge.Error } {
+    for row in rows { reset_entry(mut store, row, group)? }
+}
+
+priv fn can_land(mut store: forge.ForgeStore, repo: forge.Repo, rows: [forge.QueueEntry]) -> bool needs { std.sys.Fs } fails { forge.Error } {
+    let included: Vec<i64> = []
+    for row in rows {
+        let cr = repo_cr(mut store, repo, row.cr_id)?
+        if cr.state != "open" || cr.current_rev != row.rev_num { return false }
+        if cr.stack_parent_id != 0 && !included.contains(cr.stack_parent_id) {
+            if repo_cr(mut store, repo, cr.stack_parent_id)?.state != "merged" { return false }
+        }
+        included.push(cr.id)
+    }
+    true
+}
+
+priv fn sibling_advances(mut store: forge.ForgeStore, repo: forge.Repo, target: str, lane: forge.QueueEntry, current: str)
+    -> bool needs { std.sys.Fs, netffi.RawNet } fails { forge.Error } {
+    let round = lane.batch_id.split_once("-") ?? return false
+    if !round.before.starts_with("p") { return false }
+    let prefix = "${round.before}-"
+    let suffix = target_suffix(target)
+    let siblings: Map<str, str> = Map.new()
+    for row in store.list_queue(repo.id)? {
+        if row.state != "merged" || row.base_sha != lane.base_sha || !row.batch_id.starts_with(prefix) || !row.batch_id.ends_with(suffix) { continue }
+        let cr = repo_cr(mut store, repo, row.cr_id)?
+        if cr.state == "merged" && target_branch(repo, cr) == target { siblings.insert(cr.merged_sha.clone(), row.test_sha.clone()) }
+    }
+    if siblings.is_empty() { return false }
+    let history = git_text(repo, ["rev-list", "--first-parent", "--max-count=${siblings.len()}", "${lane.base_sha}..$current"], "")?
+    for sha in history.lines() {
+        let tested = siblings.lookup(sha) ?? return false
+        if sha == tested { return true }
+    }
+    false
+}
+
+priv fn land(mut store: forge.ForgeStore, repo: forge.Repo, target: str, rows: [forge.QueueEntry]) -> bool needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { forge.Error } {
+    let head = "refs/heads/$target"
+    let base = branch_sha(repo, target)?
+    let tip = rows[0].test_sha.clone()
+    if base != rows[0].base_sha && base != tip {
+        if !sibling_advances(mut store, repo, target, rows[0], base)? { return false }
+        let (tree, conflict) = merge_tree(repo, base, tip)?
+        if !conflict.is_empty() { return false }
+        let args: Vec<str> = ["commit-tree", tree, "-p", base.clone()]
+        if repo.merge_strategy != "squash" { args.append_cloned(["-p", tip.clone()]) }
+        tip = git_text(repo, args, "Merge tested lane ${rows[0].batch_id}\n")?.trim()
+    }
+    let result = git_exec(repo, ["update-ref", "--no-deref", head, tip.clone(), base.clone()], "")?
+    if result.exit_code != 0 {
+        let actual = branch_sha(repo, target)?
+        if actual == base { fail forge.Error.Git { detail: std.text.from_utf8(result.stderr) ?? "cannot advance branch" } }
+        if actual != tip { return false }
+    }
+    let now = now_seconds()
+    for row in rows {
+        let cr = repo_cr(mut store, repo, row.cr_id)?
+        cr.state = "merged"
+        cr.merged_sha = tip.clone()
+        cr.merged_at = now
+        cr.updated_at = now
+        store.update_cr(cr)?
+        let entry = row.clone()
+        entry.state = "merged"
+        entry.finished_at = now
+        store.update_queue_entry(entry)?
+    }
+    true
+}
+
+priv fn finish_merge(mut store: forge.ForgeStore, repo: forge.Repo, rows: [forge.QueueEntry]) -> BatchOutcome needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { forge.Error } {
+    let out = BatchOutcome { action: "merged" }
+    for row in rows {
+        let cr = repo_cr(mut store, repo, row.cr_id)?
+        if cr.author_token_id != 0 {
+            if store.get_token(cr.author_token_id)? is .Some(token) {
+                if token.kind == "agent" && token.revoked_at == 0 { forge.revoke_token(mut store, token.id, false)? }
+            }
+        }
+        out.merged_cr_ids.push(cr.id)
+    }
+    drop_ref(repo, batch_ref(rows[0].batch_id))?
+    out
+}
+
+priv fn split_batch(mut store: forge.ForgeStore, repo: forge.Repo, target: str, base: str, rows: Vec<forge.QueueEntry>, step: ci_exec.BisectStep) -> BatchOutcome needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { forge.Error } {
+    let out = BatchOutcome { action: "split" }
+    let mid = step.left_cr_ids.len()
+    errdefer {
+        for candidate in out.split_batches.clone() { let _ = try drop_ref(repo, candidate.batch_ref) }
+    }
+    for half in [rows.slice(0, mid), rows.slice(mid, rows.len())] {
+        let candidate = build_batch(mut store, repo, target, base, half)?
+        for id in candidate.conflicted_cr_ids { out.ejected_cr_ids.push(id) }
+        if !candidate.cr_ids.is_empty() { out.split_batches.push(candidate) }
+    }
+    store.commit()?
+    out
+}
+
+pub fn resolve_batch_result(mut store: forge.ForgeStore, repo: forge.Repo, batch_id: str, result_kind: str, error_tail: str) -> BatchOutcome needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { forge.Error } {
+    let (outcome, _) = resolve_batch_with_failed_targets(mut store, repo, batch_id, result_kind, [], error_tail)?
+    outcome
+}
+
+pub fn resolve_batch_with_failed_targets(mut store: forge.ForgeStore, repo: forge.Repo, batch_id: str, result_kind: str,
+    failed_targets: [str], error_tail: str) -> (BatchOutcome, Vec<str>) needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { forge.Error } {
+    if batch_id.is_empty() { fail forge.Error.Invalid { detail: "missing batch id" } }
+    store.begin()?
+    errdefer { let _ = try store.rollback() }
+    let rows: Vec<forge.QueueEntry> = []
+    let passed = result_kind == "success" || result_kind == "pass"
+    for row in store.list_queue(repo.id)? {
+        if row.batch_id == batch_id && (row.state == "testing" || (row.state == "merged" && passed)) {
+            rows.push(row.clone())
+        }
+    }
+    if rows.is_empty() { fail forge.Error.Invalid { detail: "unknown or inactive batch" } }
+    let out = BatchOutcome { action: "" }
+    let targets: Vec<str> = []
+    let target = target_branch(repo, repo_cr(mut store, repo, rows[0].cr_id)?)
+    let same_target = batch_id.ends_with(target_suffix(target))
+    let same_revision = true
+    for row in rows {
+        let cr = repo_cr(mut store, repo, row.cr_id)?
+        if target_branch(repo, cr) != target { same_target = false }
+        if cr.state != "open" || cr.current_rev != row.rev_num { same_revision = false }
+    }
+    if rows[0].state == "testing" && (!same_target || (result_kind == "failure" && !same_revision)) {
+        requeue(mut store, rows, "")?
+        store.commit()?
+        out.action = "retry_stale"
+        out.message = if same_target { "Revision changed during testing" } else { "Target branch changed during testing" }
+    } else if result_kind == "failure" && rows.len() > 1 {
+        let ids = rows.map { row => row.cr_id }
+        let base = branch_sha(repo, target)?
+        let step = if base == rows[0].base_sha { ci_exec.plan_failed_test_bisect(ids, failed_targets, false) }
+            else { ci_exec.plan_failed_test_bisect(ids, [], false) }
+        out = split_batch(mut store, repo, target, base, rows, step)?
+        if step.action == "split" && !out.split_batches.is_empty() { targets = step.failed_targets_only.clone() }
+    } else {
+        if passed {
+            let eligible = can_land(mut store, repo, rows)?
+            if rows[0].state == "merged" || (eligible && land(mut store, repo, target, rows)?) {
+                store.commit()?
+                return (finish_merge(mut store, repo, rows)?, [])
+            }
+            let group = if eligible { random_id()? } else { "" }
+            requeue(mut store, rows, group)?
+            out.action = "retry_stale"
+            out.message = "Branch, stack or revision changed during testing"
+        } else if result_kind == "spot_preempted" {
+            requeue(mut store, rows, random_id()?)?
+            out.action = "retry_spot"
+        } else if result_kind == "failure" {
+            let row = rows[0].clone()
+            eject(mut store, mut row, error_tail)?
+            out.action = "ejected"
+            out.ejected_cr_ids.push(row.cr_id)
+            out.message = error_tail.clone()
+        } else {
+            fail forge.Error.Invalid { detail: "unknown batch result" }
+        }
+        store.commit()?
+    }
+    drop_ref(repo, batch_ref(batch_id))?
+    (out, targets)
+}
+
+pub fn assemble_parallel_batches(mut store: forge.ForgeStore, repo: forge.Repo, cfg: QueueConfig, cr_signatures: [(i64, Vec<u64>)])
+    -> Vec<BatchPlan> needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { forge.Error } {
+    if cfg.max_batch_size < 1 || cfg.stack_overflow_pct < 0 || cfg.stack_overflow_pct > 100 {
+        fail forge.Error.Invalid { detail: "invalid queue configuration" }
+    }
+    store.begin()?
+    errdefer { let _ = try store.rollback() }
+    let queue = store.list_queue(repo.id)?
+    let sigs: Map<i64, Vec<u64>> = Map.new()
+    for (id, values) in cr_signatures { sigs.insert(id, values.clone()) }
+    let candidates: Vec<ci_exec.BatchCandidate> = []
+    let entries: Map<i64, forge.QueueEntry> = Map.new()
+    let parents: Map<i64, i64> = Map.new()
+    let retry = ""
+    for row in queue {
+        if row.state != "queued" && row.state != "testing" { continue }
+        let cr = repo_cr(mut store, repo, row.cr_id)?
+        if row.state == "queued" && cr.state != "open" {
+            let closed = row.clone()
+            eject(mut store, mut closed, "change request is not open")?
+            continue
+        }
+        if row.state == "queued" && retry.is_empty() { retry = row.batch_id.clone() }
+        let signatures = sigs.lookup(cr.id) ?? []
+        if cr.stack_parent_id != 0 && repo_cr(mut store, repo, cr.stack_parent_id)?.state != "merged" {
+            parents.insert(cr.id, cr.stack_parent_id)
+            signatures.append_cloned(sigs.lookup(cr.stack_parent_id) ?? [])
+        }
+        entries.insert(cr.id, row.clone())
+        candidates.push(ci_exec.BatchCandidate {
+            cr_id: cr.id, repo_id: repo.id.clone(), target_branch: target_branch(repo, cr), signatures, enqueued_at: row.position,
+            priority: if row.state == "queued" && !row.batch_id.is_empty() { 1 } else { 0 },
+        })
+    }
+    let plans: Vec<BatchPlan> = []
+    errdefer { for plan in plans.clone() { let _ = try drop_ref(repo, plan.batch_ref) } }
+    let seen: Set<i64> = Set.new()
+    let busy: Set<i64> = Set.new()
+    let lanes = ci_exec.plan_parallel_batches(candidates, cfg.max_batch_size)
+    let round = "p${random_id()?}-"
+    for lane in lanes {
+        for id in lane.cr_ids {
+            if entries.lookup(id) is .Some(row) && row.state == "testing" { let _ = busy.insert(lane.lane_id) }
+        }
+    }
+    for lane in lanes {
+        if busy.contains(lane.lane_id) || !seen.insert(lane.lane_id) { continue }
+        let rows: Vec<forge.QueueEntry> = []
+        let included: Set<i64> = Set.new()
+        for id in lane.cr_ids {
+            let .Some(row) = entries.lookup(id) else { continue }
+            if row.batch_id != retry { continue }
+            if parents.lookup(id) is .Some(parent) && !included.contains(parent) { continue }
+            rows.push(row.clone())
+            let _ = included.insert(id)
+        }
+        if rows.is_empty() { continue }
+        let base = branch_sha(repo, lane.target_branch)?
+        let plan = build_batch(mut store, repo, lane.target_branch, base, rows, round)?
+        if !plan.cr_ids.is_empty() { plans.push(plan) }
+    }
+    store.commit()?
+    plans
+}

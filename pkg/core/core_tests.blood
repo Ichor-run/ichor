@@ -1,0 +1,286 @@
+namespace core
+
+test "store seeds defaults and tracks runner lifecycle and calendar cost" {
+    provide { std.sys.MemFs } {
+        let store = Store.open_memory()?
+        defer store.close()
+        let base_s = epoch_from_utc_date(2026, 12, 29) + 3600
+        store.seed_defaults(base_s)?
+
+        let pools = store.list_pools()?
+        assert pools.len() == 8
+
+        // Seeded local nodes start offline until a real agent heartbeats
+        let nodes = store.list_local_nodes()?
+        assert nodes.len() == 2
+        assert !nodes[0].online && !nodes[1].online
+
+        // No fabricated ready images are seeded
+        let imgs = store.list_images()?
+        assert imgs.len() == 0
+
+        let r = RunnerInstance {
+            id: "run-az-1",
+            pool_id: "azure-eus2-4vcpu-spot",
+            provider: .Azure,
+            cloud_region: "eastus2",
+            external_id: "vm-001",
+            name: "br-az-1",
+            instance_type: "Standard_D4alds_v6",
+            state: .Running,
+            github_job_id: 9001,
+            repo: "acme-app",
+            workflow: "CI",
+            created_at_s: base_s,
+            started_at_s: base_s + 45,
+            finished_at_s: 0,
+            last_heartbeat_s: base_s + 100,
+            hourly_usd_micros: 35_100,
+            billed_usd_micros: 0,
+            spot_evicted: false,
+            simulated: false,
+        }
+        store.upsert_runner(r)?
+
+        let summary_running = store.cost_summary(base_s + 600)?
+        assert summary_running.active_azure_runners == 1
+        assert summary_running.current_burn_usd_micros_per_hr == 35_100
+
+        store.mark_runner_state("run-az-1", .Terminated, base_s + 3600)?
+        let summary_done = store.cost_summary(base_s + 3600)?
+        assert summary_done.active_azure_runners == 0
+        assert summary_done.today_spend_usd_micros == 35_100
+        assert summary_done.mtd_spend_usd_micros == 35_100
+    }
+}
+
+test "router blocks github-hosted jobs and routes local then azure then aws and never falls back forced cloud to local" {
+    provide { std.sys.MemFs } {
+        let store = Store.open_memory()?
+        defer store.close()
+        let base_s = epoch_from_utc_date(2026, 12, 29) + 3600
+        store.seed_defaults(base_s)?
+
+        let policy = store.load_policy()?
+        let costs = store.cost_summary(base_s)?
+        let pools = store.list_pools()?
+
+        // 0. GitHub-hosted ubuntu-latest is rejected cleanly
+        let req_gh = parse_job_requirements(["ubuntu-latest"], "ci")
+        assert !req_gh.eligible
+        assert choose_pool(req_gh, policy, costs, pools) is .Rejected { .. }
+
+        // 1. Small self-hosted Linux job goes to the local Linux pool
+        let req_light = parse_job_requirements(["self-hosted", "linux", "coolify"], "lint")
+        assert choose_pool(req_light, policy, costs, pools) is .Selected { pool_id: "local-linux-std", provider: .Local, .. }
+
+        // 2. macOS job always goes to the local macOS runner
+        for label in ["local-mac", "macos-arm64"] {
+            let req_mac = parse_job_requirements([label.clone()], "sign-ios")
+            assert choose_pool(req_mac, policy, costs, pools) is .Selected { pool_id: "local-macos-arm64", provider: .Local, .. }
+        }
+        assert parse_job_requirements(["self-hosted", "local-windows"], "build").os == "windows"
+
+        // 3. Saturate the local Linux pool (6 real runners) -> next heavy job spills to Azure East US 2 Spot
+        for i in 0..6u64 {
+            store.upsert_runner(RunnerInstance {
+                id: "local-$i",
+                pool_id: "local-linux-std",
+                provider: .Local,
+                cloud_region: "local",
+                external_id: "docker-$i",
+                name: "br-local-$i",
+                instance_type: "local-linux-docker",
+                state: .Running,
+                github_job_id: (100 + i).to_i64(),
+                repo: "acme-app",
+                workflow: "CI",
+                created_at_s: base_s,
+                started_at_s: base_s + 5,
+                finished_at_s: 0,
+                last_heartbeat_s: base_s + 10,
+                hourly_usd_micros: 0,
+                billed_usd_micros: 0,
+                spot_evicted: false,
+                simulated: false,
+            })?
+        }
+
+        let pools_busy = store.list_pools()?
+        let req_heavy = parse_job_requirements(["self-hosted", "linux", "ci-heavy"], "backend-shard-1")
+        assert choose_pool(req_heavy, policy, costs, pools_busy) is .Selected { pool_id: "azure-eus2-4vcpu-spot", provider: .Azure, .. }
+
+        // 4. Disable Azure heavy pools -> fails over to AWS c7i.xlarge Spot
+        store.set_pool_enabled("azure-eus2-4vcpu-spot", false)?
+        store.set_pool_enabled("azure-eus2-4vcpu-16g-spot", false)?
+        let pools_no_az = store.list_pools()?
+        assert choose_pool(req_heavy, policy, costs, pools_no_az) is .Selected { pool_id: "aws-use1-4vcpu-spot", provider: .Aws, .. }
+
+        // 5. Forced Azure when Azure is disabled must NOT fall back to local
+        let req_force_az = parse_job_requirements(["self-hosted", "linux", "ci-heavy", "azure"], "az-only")
+        assert choose_pool(req_force_az, policy, costs, pools_no_az) is .Rejected { .. }
+
+        // 6. Exceed daily budget -> blocks cloud dispatch
+        let over_costs = CostSummary { budget_exceeded: true, ..costs }
+        assert choose_pool(req_heavy, policy, over_costs, pools_busy) is .QueueLocal { .. }
+    }
+}
+
+test "utc epoch formatter and exact-first cache lookup" {
+    let ts = epoch_from_utc_date(2026, 12, 29) + 16 * 3600 + 5 * 60 + 9
+    assert utc_date_stamp(ts) == "20261229"
+    assert utc_amz_date(ts) == "20261229T160509Z"
+    assert utc_iso8601(ts) == "2026-12-29T16:05:09Z"
+    assert utc_month_start_s(ts) == epoch_from_utc_date(2026, 12, 1)
+
+    provide { std.sys.MemFs } {
+        let store = Store.open_memory()?
+        defer store.close()
+        let _ = store.upsert_cache(CacheEntry {
+            id: 0,
+            repo: "acme-app",
+            cache_key: "cargo-linux",
+            version: "v1",
+            scope: "refs/heads/main",
+            backend: "local",
+            object_path: "v2/a.tzst",
+            size_bytes: 100,
+            hit_count: 0,
+            created_at_s: 1000,
+            last_hit_at_s: 1000,
+        })?
+        let _ = store.upsert_cache(CacheEntry {
+            id: 0,
+            repo: "acme-app",
+            cache_key: "cargo-linux-newer",
+            version: "v1",
+            scope: "refs/heads/main",
+            backend: "local",
+            object_path: "v2/b.tzst",
+            size_bytes: 200,
+            hit_count: 0,
+            created_at_s: 2000,
+            last_hit_at_s: 2000,
+        })?
+        let exact = store.find_cache_exact("acme-app", "refs/heads/main", "cargo-linux", "v1")?
+        assert exact is .Some(CacheEntry { cache_key: "cargo-linux", .. })
+    }
+}
+
+test "github included allowance allocates niche windows and rare flows then spills at reserve cap" {
+    provide { std.sys.MemFs } {
+        let store = Store.open_memory()?
+        defer store.close()
+        let now_s = epoch_from_utc_date(2026, 12, 15) + 3600
+        store.seed_defaults(now_s)?
+
+        let rules = store.list_allocation_rules()?
+        assert rules.len() == 4
+        let pol = store.load_policy()?
+        let costs = store.cost_summary(now_s)?
+        let pools = store.list_pools()?
+
+        // 1. Niche Windows build -> allocated to GitHub included credit (`windows-latest`)
+        let allow_fresh = store.github_allowance_summary(now_s)?
+        assert allow_fresh.included_usd_micros == 18_000_000
+        assert !allow_fresh.reserve_reached
+
+        let d_win = evaluate_flow_allocation(
+            FlowRouteRequest { repo: "acme-app", workflow: "Desktop", job_name: "win-build", os: "windows", estimated_min: 10 },
+            allow_fresh,
+            rules,
+            12,
+            pol,
+            costs,
+            pools,
+        )
+        assert d_win.target is .GithubHosted
+        assert d_win.runs_on_label == "windows-latest"
+
+        // 2. Rare Linux release flow (<=25 runs/mo) -> allocated to GitHub included credit (`ubuntu-latest`)
+        let d_rel = evaluate_flow_allocation(
+            FlowRouteRequest { repo: "acme-app", workflow: "Release", job_name: "pack", os: "linux", estimated_min: 8 },
+            allow_fresh,
+            rules,
+            4,
+            pol,
+            costs,
+            pools,
+        )
+        assert d_rel.target is .GithubHosted
+        assert d_rel.runs_on_label == "ubuntu-latest"
+
+        // 3. Frequent Linux PR CI -> reserved for Ichor (Local -> Azure Spot -> AWS Spot)
+        let d_ci = evaluate_flow_allocation(
+            FlowRouteRequest { repo: "acme-app", workflow: "CI", job_name: "backend-shard-1", os: "linux", estimated_min: 6 },
+            allow_fresh,
+            rules,
+            420,
+            pol,
+            costs,
+            pools,
+        )
+        assert d_ci.target is .Ichor
+
+        // 4. Consume 86% of included GitHub credit ($15.50 / $18.00) -> rare Linux release auto-spills to Ichor!
+        store.record_github_usage(GithubUsageRecord {
+            github_job_id: 88001,
+            repo: "acme-app",
+            workflow: "Desktop",
+            job_name: "win-build",
+            runner_os: "windows",
+            runner_label: "windows-latest",
+            billed_minutes: 1550,
+            cost_usd_micros: 15_500_000,
+            completed_at_s: now_s,
+        })?
+        let allow_hot = store.github_allowance_summary(now_s)?
+        assert allow_hot.reserve_reached
+        assert allow_hot.used_pct == 86
+
+        let d_rel_spill = evaluate_flow_allocation(
+            FlowRouteRequest { repo: "acme-app", workflow: "Release", job_name: "pack", os: "linux", estimated_min: 8 },
+            allow_hot,
+            rules,
+            5,
+            pol,
+            costs,
+            pools,
+        )
+        assert d_rel_spill.target is .Ichor
+        assert d_rel_spill.reason.contains("reserve")
+    }
+}
+
+test "offline local pools spill to Azure and recover only with a matching online node" {
+    provide { std.sys.MemFs } {
+        let store = Store.open_memory()?
+        defer store.close()
+        store.seed_defaults(1_700_000_000)?
+        let pools = store.list_pools()?
+        let nodes = store.list_local_nodes()?
+        let policy = store.load_policy()?
+        let costs = store.cost_summary(1_700_000_000)?
+        let req = parse_job_requirements(["ichor", "linux"], "lint")
+        let offline = effective_pools_for_nodes(pools, nodes)
+        assert choose_pool(req, policy, costs, offline) is .Selected { pool_id: "azure-eus2-2vcpu-spot", .. }
+        for p in mut offline {
+            if p.provider is .Local { assert !p.enabled && p.max_concurrency == 0 }
+            p.enabled = false
+        }
+        assert choose_pool(req, policy, costs, offline) is .QueueLocal { .. }
+        for node in mut nodes {
+            node.online = true
+            if node.os == "linux" { node.arch = "arm64" }
+        }
+        assert choose_pool(req, policy, costs, effective_pools_for_nodes(pools, nodes)) is .Selected { provider: .Azure, .. }
+        for node in mut nodes {
+            if node.id == "node-local-linux" { node.arch = "x64" }
+        }
+        let online = effective_pools_for_nodes(pools, nodes)
+        assert choose_pool(req, policy, costs, online) is .Selected { pool_id: "local-linux-std", .. }
+        for p in mut online { p.max_concurrency = 0 }
+        assert choose_pool(req, policy, costs, online) is .QueueLocal { .. }
+        assert choose_pool(parse_job_requirements(["ichor", "macos"], "build"), policy, costs, online) is .Rejected { .. }
+    }
+}

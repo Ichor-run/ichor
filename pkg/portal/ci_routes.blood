@@ -1,0 +1,184 @@
+namespace portal
+
+const ROUTE_CI: u32 = 86
+const ROUTE_CI_REVIEWER: u32 = 87
+const ROUTE_CI_FLAKES: u32 = 88
+const ROUTE_CI_GRAPH: u32 = 89
+const ROUTE_CI_ADD: u32 = 90
+const ROUTE_CI_PROPOSE: u32 = 91
+const ROUTE_CI_APPROVE: u32 = 92
+const ROUTE_CI_REJECT: u32 = 93
+const ROUTE_CI_SETTINGS: u32 = 94
+const ROUTE_CI_DECIDE: u32 = 95
+const ROUTE_CI_STATE: u32 = 96
+const ROUTE_CI_EPOCH: u32 = 97
+const ROUTE_CI_REUSE: u32 = 98
+const ROUTE_CI_FLAG: u32 = 99
+const ROUTE_API_CI_CHECKS: u32 = 100
+const ROUTE_API_CI_OBSERVE: u32 = 101
+const ROUTE_API_CI_CANARY: u32 = 102
+const ROUTE_API_CI_STATS: u32 = 103
+
+priv fn register_ci_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/ci", ROUTE_CI)?
+    b.add(.Get, "/ci/reviewer", ROUTE_CI_REVIEWER)?
+    b.add(.Get, "/ci/flakes", ROUTE_CI_FLAKES)?
+    b.add(.Get, "/ci/graph", ROUTE_CI_GRAPH)?
+    b.add(.Post, "/ci/checks", ROUTE_CI_ADD)?
+    b.add(.Post, "/ci/proposals", ROUTE_CI_PROPOSE)?
+    b.add(.Post, "/ci/proposals/{id}/approve", ROUTE_CI_APPROVE)?
+    b.add(.Post, "/ci/proposals/{id}/reject", ROUTE_CI_REJECT)?
+    b.add(.Post, "/ci/reviewer/settings", ROUTE_CI_SETTINGS)?
+    b.add(.Post, "/ci/reviews/{id}/decide", ROUTE_CI_DECIDE)?
+    b.add(.Post, "/ci/flakes/{id}/state", ROUTE_CI_STATE)?
+    b.add(.Post, "/ci/graph/bump-epoch", ROUTE_CI_EPOCH)?
+    b.add(.Post, "/ci/graph/toggle-reuse", ROUTE_CI_REUSE)?
+    b.add(.Post, "/repos/{owner}/{repo}/crs/{num}/needs-spec-fix", ROUTE_CI_FLAG)?
+    b.add(.Get, "/api/ci/checks", ROUTE_API_CI_CHECKS)?
+    b.add(.Post, "/api/ci/observations", ROUTE_API_CI_OBSERVE)?
+    b.add(.Post, "/api/ci/canary", ROUTE_API_CI_CANARY)?
+    b.add(.Get, "/api/ci/graph/stats", ROUTE_API_CI_STATS)?
+}
+
+priv fn ci_file(cfg: PortalConfig, name: str) -> str {
+    std.path.join(std.path.parent(cfg.db_path) ?? ".", name)
+}
+
+pub fn init_ci(config: PortalConfig) -> bool needs { std.sys.Fs } {
+    let ci = ci_control.CiStore.open_and_migrate(ci_file(config, "ci_control.db")) ?? return false
+    defer ci.close()
+    let graph = ci_graph.GraphStore.open_and_migrate(ci_file(config, "ci_graph.db")) ?? return false
+    defer graph.close()
+    load_reviewer(config).is_some()
+}
+
+priv fn ci_repo(repos: Vec<forge.Repo>, slug: str) -> Option<forge.Repo> {
+    for repo in repos {
+        if slug == "${repo.owner}/${repo.name}" { return .Some(repo.clone()) }
+    }
+    .None
+}
+
+priv fn pending_review(review: ci_control.CiReviewRecord) -> bool {
+    review.status == "open" || review.status == "proposed"
+}
+
+priv fn ci_pending(mut ci: ci_control.CiStore, repos: Vec<forge.Repo>) -> i64 needs { std.sys.Fs } fails { ci_control.Error } {
+    let count: i64 = 0
+    for repo in repos {
+        for proposal in ci.list_check_changes(repo.id)? {
+            if proposal.state == "pending" { count += 1 }
+        }
+        for review in ci.list_reviews(repo.id)? {
+            if pending_review(review) { count += 1 }
+        }
+    }
+    count
+}
+
+priv fn ci_page(mut fs: forge.ForgeStore, mut ci: ci_control.CiStore, cfg: PortalConfig, req: http.Request, user: SessionUser,
+    badges: RailBadges, repos: Vec<forge.Repo>, form: Map<str, str>, now: i64, kind: str, flash: str)
+    -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet, netffi.Transport } {
+    let rid = req.route_id()
+    match rid {
+        ROUTE_CI => return checks_page(mut ci, badges, repos, now, kind, flash) ?? http.Response.status(500)
+        ROUTE_CI_REVIEWER => return reviewer_page(mut fs, mut ci, cfg, badges, repos, now, kind, flash) ?? http.Response.status(500)
+        ROUTE_CI_FLAKES => return flakes_page(mut fs, mut ci, badges, repos, now, kind, flash) ?? http.Response.status(500)
+        ROUTE_CI_GRAPH => return graph_page(mut fs, mut ci, cfg, badges, repos, kind, flash) ?? http.Response.status(500)
+        _ => ()
+    }
+    if !user.is_admin { return page_error(badges, 403) }
+    let id = std.num.parse_i64(req.param(0) ?? "") ?? 0
+    let actor = user.username
+    if rid == ROUTE_CI_SETTINGS { return save_reviewer(cfg, form) }
+    if rid == ROUTE_CI_FLAG {
+        let found = fs.get_repo(req.param(0) ?? "", req.param(1) ?? "") ?? return http.Response.status(500)
+        let .Some(repo) = found else { return http.Response.status(404) }
+        let num = std.num.parse_i64(req.param(2) ?? "") ?? 0
+        let change = fs.get_cr_by_number(repo.id, num) ?? return http.Response.status(500)
+        let .Some(cr) = change else { return http.Response.status(404) }
+        let reason = form_get(form, "reason", "").trim()
+        let root = "/repos/${repo.owner}/${repo.name}/crs/${cr.number}"
+        if reason.is_empty() || form_i64(form, "rev_num", 0) != cr.current_rev || cr.state != "open" {
+            return banner(cfg, root, "err", "Enter a reason and flag the current open revision.")
+        }
+        let held = forge_cr.flag_cr_needs_spec_fix(mut fs, cr.id, "human", actor, reason) ?? return banner(cfg, root, "err", "Could not hold this revision.")
+        if !open_spec_review(mut fs, mut ci, cfg, repo, held, reason, now) {
+            return banner(cfg, root, "err", "Change held, but the review could not be saved.")
+        }
+        return banner(cfg, root, "ok", "Spec conflict sent for review.")
+    }
+    if rid == ROUTE_CI_DECIDE { return decide_review(mut fs, mut ci, cfg, id, form_get(form, "decision", ""), actor, now) }
+    if rid == ROUTE_CI_STATE {
+        let state = form_get(form, "state", "")
+        let found = ci.get_flake_case(id) ?? return http.Response.status(500)
+        let .Some(item) = found else { return http.Response.status(404) }
+        if (state != "quarantined" && state != "fixed" && state != "deleted") {
+            return banner(cfg, "/ci/flakes", "err", "Invalid case state.")
+        }
+        item.state = state.clone()
+        if state == "fixed" { item.fixed_at = now }
+        ci.update_flake_case(item) ?? return http.Response.status(500)
+        return banner(cfg, "/ci/flakes", "ok", "Case updated.")
+    }
+    if rid == ROUTE_CI_EPOCH || rid == ROUTE_CI_REUSE {
+        let repo = ci_repo(repos, form_get(form, "repo_slug", "")) ?? return banner(cfg, "/ci/graph", "err", "Unknown repository.")
+        let graph = ci_graph.GraphStore.open_and_migrate(ci_file(cfg, "ci_graph.db")) ?? return http.Response.status(500)
+        defer graph.close()
+        if rid == ROUTE_CI_EPOCH {
+            let _ = graph.bump_epoch(repo.id, now) ?? return http.Response.status(500)
+        } else {
+            let enabled = form_get(form, "enabled", "")
+            if enabled != "0" && enabled != "1" { return banner(cfg, "/ci/graph", "err", "Invalid reuse setting.") }
+            graph.set_reuse_disabled(repo.id, enabled == "0", "Changed by $actor", now) ?? return http.Response.status(500)
+        }
+        return banner(cfg, "/ci/graph", "ok", "Code map updated.")
+    }
+    update_policy(mut ci, cfg, rid, id, repos, form, actor, now) catch {
+        ci_control.Error.Invalid { detail } | ci_control.Error.Denied { detail } => banner(cfg, "/ci", "err", detail)
+        ci_control.Error.Db { .. } => banner(cfg, "/ci", "err", "Could not save the check. Check for a duplicate name.")
+    }
+}
+
+priv fn update_policy(mut ci: ci_control.CiStore, cfg: PortalConfig, rid: u32, id: i64, repos: Vec<forge.Repo>,
+    form: Map<str, str>, actor: str, now: i64) -> http.Response needs { std.sys.Fs } fails { ci_control.Error } {
+    if rid == ROUTE_CI_ADD {
+        let repo = ci_repo(repos, form_get(form, "repo_slug", "").trim()) ?? return banner(cfg, "/ci", "err", "Choose an existing repository.")
+        let name = form_get(form, "name", "").trim()
+        let command = form_get(form, "command", "").trim()
+        let tier = form_get(form, "tier", "")
+        let adapter = form_get(form, "adapter", "").trim()
+        let budget = form_i64(form, "budget_ms", 0)
+        if name.is_empty() || command.is_empty() || adapter.is_empty() || budget <= 0 || (tier != "push" && tier != "fast" && tier != "queue" && tier != "nightly") {
+            return banner(cfg, "/ci", "err", "Enter a name, command, language, valid tier and positive time budget.")
+        }
+        let _ = ci.create_check(ci_control.CiCheck {
+            repo_id: repo.id.clone(), name, command, tier, budget_ms: budget, owner: form_get(form, "owner", actor).trim(),
+            lang_tier: ci_lang.adapter_tier(adapter), adapter, critical_invariant: form_get(form, "critical_invariant", "") == "1",
+            created_at: now, updated_at: now,
+        })?
+        return banner(cfg, "/ci", "ok", "Check added.")
+    }
+    if rid == ROUTE_CI_PROPOSE {
+        let check = ci.get_check(form_i64(form, "check_id", 0))? ?? return banner(cfg, "/ci", "err", "Unknown check.")
+        let direction = form_get(form, "direction", "")
+        let rationale = form_get(form, "rationale", "").trim()
+        if rationale.is_empty() || (direction != "prune" && direction != "stronger" && direction != "weaker" && direction != "neutral") {
+            return banner(cfg, "/ci", "err", "Choose a direction and explain the proposal.")
+        }
+        if direction == "prune" && check.critical_invariant {
+            return banner(cfg, "/ci", "err", "Critical invariants cannot be pruned.")
+        }
+        let _ = ci.create_check_change(ci_control.CiCheckChange {
+            check_id: check.id, repo_id: check.repo_id.clone(), proposer: actor.clone(), direction, rationale,
+            proposed_json: std.json.encode(check), created_at: now,
+        })?
+        return banner(cfg, "/ci", "ok", "Proposal submitted.")
+    }
+    if rid == ROUTE_CI_APPROVE {
+        let _ = ci.approve_check_change(id, actor, false, now)?
+    } else if rid == ROUTE_CI_REJECT {
+        ci.reject_check_change(id, actor, false, now)?
+    } else { return http.Response.status(404) }
+    banner(cfg, "/ci", "ok", "Proposal decided.")
+}

@@ -1,0 +1,52 @@
+namespace forge_cr
+
+priv fn now_seconds() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+priv fn random_id() -> str needs { netffi.RawNet } fails { forge.Error } {
+    netffi.random_hex(8) catch { _ => fail forge.Error.Io { detail: "cannot generate id" } }
+}
+
+priv fn git_exec(repo: forge.Repo, args: [str], input: str) -> netffi.ExecResult needs { netffi.RawNet } fails { forge.Error } {
+    let argv: Vec<str> = ["git", "--literal-pathspecs"]
+    for arg in args { argv.push(arg.clone()) }
+    let env: Vec<str> = [
+        "GIT_CONFIG_NOSYSTEM=1", "HOME=/nonexistent", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C",
+        "GIT_AUTHOR_NAME=Ichor", "GIT_AUTHOR_EMAIL=queue@ichor.local",
+        "GIT_COMMITTER_NAME=Ichor", "GIT_COMMITTER_EMAIL=queue@ichor.local",
+    ]
+    let data = std.bytes.of_str(input)
+    netffi.exec_pipe(argv, env, repo.disk_path, data) catch { _ => fail forge.Error.Git { detail: "cannot run git" } }
+}
+
+priv fn git_output(result: netffi.ExecResult) -> str fails { forge.Error } {
+    if result.exit_code != 0 {
+        fail forge.Error.Git { detail: std.text.from_utf8(result.stderr) ?? "git command failed" }
+    }
+    std.text.from_utf8(result.stdout) catch { _ => fail forge.Error.Git { detail: "non-UTF8 git output" } }
+}
+
+priv fn git_text(repo: forge.Repo, args: [str], input: str) -> str needs { netffi.RawNet } fails { forge.Error } {
+    git_output(git_exec(repo, args, input)?)?
+}
+
+priv fn branch_sha(repo: forge.Repo, branch: str) -> str needs { netffi.RawNet } fails { forge.Error } {
+    let refname = "refs/heads/$branch"
+    let _ = git_text(repo, ["check-ref-format", refname.clone()], "")?
+    git_text(repo, ["rev-parse", "--verify", "--end-of-options", refname], "")?.trim()
+}
+
+priv fn repo_cr(mut store: forge.ForgeStore, repo: forge.Repo, id: i64) -> forge.ChangeRequest needs { std.sys.Fs } fails { forge.Error } {
+    if store.get_cr(id)? is .Some(cr) {
+        if cr.repo_id == repo.id { return cr }
+    }
+    fail forge.Error.Invalid { detail: "unknown change request in repository" }
+}
+
+priv fn revision(mut store: forge.ForgeStore, cr_id: i64, rev_num: i64) -> forge.CrRevision needs { std.sys.Fs } fails { forge.Error } {
+    let .Some(rev) = store.get_revision(cr_id, rev_num)? else {
+        fail forge.Error.Invalid { detail: "unknown revision" }
+    }
+    rev
+}

@@ -1,0 +1,928 @@
+namespace forge
+
+pub struct ForgeStore {
+    priv db: bsqlite.Database
+}
+
+pub fn ForgeStore.open(db_path: str) -> ForgeStore needs { std.sys.Fs } fails { Error } {
+    let db = bsqlite.Database.open_rw(db_path) catch { e => fail Error.Db { detail: "open: $e" } }
+    let s = ForgeStore { db }
+    errdefer s.close()
+    s.script("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;")?
+    s
+}
+
+pub fn ForgeStore.close(move s: ForgeStore) needs { std.sys.Fs } {
+    bsqlite.Database.close(move s.db)
+}
+
+priv fn ForgeStore.script(mut s: ForgeStore, sql: str) needs { std.sys.Fs } fails { Error } {
+    let _ = s.db.exec(sql) catch { e => fail Error.Db { detail: "exec: $e" } }
+}
+
+pub fn ForgeStore.begin(mut s: ForgeStore) needs { std.sys.Fs } fails { Error } {
+    s.script("BEGIN IMMEDIATE")?
+}
+
+pub fn ForgeStore.commit(mut s: ForgeStore) needs { std.sys.Fs } fails { Error } {
+    s.script("COMMIT")?
+}
+
+pub fn ForgeStore.rollback(mut s: ForgeStore) needs { std.sys.Fs } fails { Error } {
+    s.script("ROLLBACK")?
+}
+
+priv fn query_rows(mut s: ForgeStore, sql: str, params: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { Error } {
+    s.db.query_params(sql, params) catch { e => fail Error.Db { detail: "query: $e" } }
+}
+
+priv fn execute_sql(mut s: ForgeStore, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { Error } {
+    let _ = s.db.exec_params(sql, params) catch { e => fail Error.Db { detail: "write: $e" } }
+}
+
+priv fn text_val(value: str) -> bsqlite.OwnedVal {
+    .Text(std.bytes.of_str(value))
+}
+
+priv fn int_val(value: i64) -> bsqlite.OwnedVal {
+    .Int(value)
+}
+
+priv fn nullable_id(value: i64) -> bsqlite.OwnedVal {
+    if value == 0 { .Null } else { .Int(value) }
+}
+
+priv fn bool_val(value: bool) -> bsqlite.OwnedVal {
+    .Int(if value { 1 } else { 0 })
+}
+
+priv fn text_cell(rows: bsqlite.RowSet, row: u64, column: u64) -> str {
+    let .Some(.Text(bytes)) = rows.cell(row, column) else { return "" }
+    std.text.from_utf8(bytes) ?? ""
+}
+
+priv fn int_cell(rows: bsqlite.RowSet, row: u64, column: u64) -> i64 {
+    let .Some(.Int(value)) = rows.cell(row, column) else { return 0 }
+    value
+}
+
+pub fn ForgeStore.open_and_migrate(db_path: str) -> ForgeStore needs { std.sys.Fs } fails { Error } {
+    let s = ForgeStore.open(db_path)?
+    errdefer s.close()
+    s.script("""
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=NORMAL;
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS forge_repos (
+    id TEXT NOT NULL PRIMARY KEY,
+    owner TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL,
+    visibility TEXT NOT NULL CHECK (visibility IN ('public','private')),
+    default_branch TEXT NOT NULL,
+    mirror_url TEXT NOT NULL,
+    mirror_mode TEXT NOT NULL CHECK (mirror_mode IN ('none','pull','push','both')),
+    mirror_branch_filter TEXT NOT NULL,
+    disable_github_actions INTEGER NOT NULL CHECK (disable_github_actions IN (0,1)),
+    merge_strategy TEXT NOT NULL CHECK (merge_strategy IN ('ff','squash','merge')),
+    disk_path TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(owner, name)
+);
+CREATE TABLE IF NOT EXISTS forge_tokens (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    parent_token_id INTEGER REFERENCES forge_tokens(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL,
+    token_prefix TEXT NOT NULL,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('pat','agent')),
+    scopes_json TEXT NOT NULL,
+    repos_json TEXT NOT NULL,
+    branch_prefix TEXT NOT NULL,
+    read_only INTEGER NOT NULL CHECK (read_only IN (0,1)),
+    expires_at INTEGER NOT NULL,
+    revoked_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER NOT NULL,
+    UNIQUE(token_hash)
+);
+CREATE TABLE IF NOT EXISTS forge_crs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id TEXT NOT NULL REFERENCES forge_repos(id) ON DELETE CASCADE,
+    number INTEGER NOT NULL,
+    change_id TEXT NOT NULL,
+    stack_parent_id INTEGER REFERENCES forge_crs(id) ON DELETE SET NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    base_branch TEXT NOT NULL,
+    head_branch TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('open','merged','closed','needs_spec_fix')),
+    current_rev INTEGER NOT NULL,
+    author_kind TEXT NOT NULL CHECK (author_kind IN ('human','agent')),
+    author_label TEXT NOT NULL,
+    author_token_id INTEGER REFERENCES forge_tokens(id) ON DELETE SET NULL,
+    agent_run_id TEXT NOT NULL,
+    merged_sha TEXT NOT NULL,
+    merged_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(repo_id, number),
+    UNIQUE(repo_id, change_id),
+    UNIQUE(repo_id, id)
+);
+CREATE TABLE IF NOT EXISTS forge_cr_revisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cr_id INTEGER NOT NULL REFERENCES forge_crs(id) ON DELETE CASCADE,
+    rev_num INTEGER NOT NULL,
+    commit_sha TEXT NOT NULL,
+    base_sha TEXT NOT NULL,
+    files_changed INTEGER NOT NULL,
+    insertions INTEGER NOT NULL,
+    deletions INTEGER NOT NULL,
+    message TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE(cr_id, rev_num)
+);
+CREATE TABLE IF NOT EXISTS forge_cr_verdicts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cr_id INTEGER NOT NULL,
+    rev_num INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    score_bps INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('approve','changes_requested','comment')),
+    actor_kind TEXT NOT NULL CHECK (actor_kind IN ('human','agent')),
+    actor_label TEXT NOT NULL,
+    author_token_id INTEGER REFERENCES forge_tokens(id) ON DELETE SET NULL,
+    summary TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY(cr_id, rev_num) REFERENCES forge_cr_revisions(cr_id, rev_num) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS forge_cr_comments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cr_id INTEGER NOT NULL,
+    rev_num INTEGER NOT NULL,
+    parent_id INTEGER REFERENCES forge_cr_comments(id) ON DELETE SET NULL,
+    path TEXT NOT NULL,
+    side TEXT NOT NULL,
+    line_num INTEGER NOT NULL,
+    hunk_id TEXT NOT NULL,
+    body TEXT NOT NULL,
+    actor_kind TEXT NOT NULL CHECK (actor_kind IN ('human','agent')),
+    actor_label TEXT NOT NULL,
+    resolved INTEGER NOT NULL CHECK (resolved IN (0,1)),
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY(cr_id, rev_num) REFERENCES forge_cr_revisions(cr_id, rev_num) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS forge_check_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id TEXT NOT NULL REFERENCES forge_repos(id) ON DELETE CASCADE,
+    cr_id INTEGER,
+    commit_sha TEXT NOT NULL,
+    context TEXT NOT NULL,
+    state TEXT NOT NULL,
+    exit_code INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    summary TEXT NOT NULL,
+    log_path TEXT NOT NULL,
+    log_tail TEXT NOT NULL,
+    target_url TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(repo_id, commit_sha, context),
+    FOREIGN KEY(repo_id, cr_id) REFERENCES forge_crs(repo_id, id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS forge_merge_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id TEXT NOT NULL REFERENCES forge_repos(id) ON DELETE CASCADE,
+    cr_id INTEGER NOT NULL,
+    rev_num INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('queued','testing','merged','failed','ejected')),
+    batch_id TEXT NOT NULL,
+    base_sha TEXT NOT NULL,
+    test_sha TEXT NOT NULL,
+    error_tail TEXT NOT NULL,
+    enqueued_by TEXT NOT NULL,
+    enqueued_at INTEGER NOT NULL,
+    started_at INTEGER NOT NULL,
+    finished_at INTEGER NOT NULL,
+    UNIQUE(cr_id),
+    FOREIGN KEY(repo_id, cr_id) REFERENCES forge_crs(repo_id, id) ON DELETE CASCADE,
+    FOREIGN KEY(cr_id, rev_num) REFERENCES forge_cr_revisions(cr_id, rev_num) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS forge_lfs_objects (
+    oid TEXT NOT NULL PRIMARY KEY,
+    size_bytes INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    CHECK(size_bytes >= 0)
+);
+CREATE TABLE IF NOT EXISTS forge_audit_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id TEXT NOT NULL,
+    token_id INTEGER,
+    actor_label TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target TEXT NOT NULL,
+    meta_json TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS forge_repo_lfs_objects (
+    repo_id TEXT NOT NULL REFERENCES forge_repos(id) ON DELETE CASCADE,
+    oid TEXT NOT NULL REFERENCES forge_lfs_objects(oid) ON DELETE CASCADE,
+    PRIMARY KEY(repo_id, oid)
+);
+CREATE INDEX IF NOT EXISTS forge_token_children ON forge_tokens(parent_token_id);
+CREATE INDEX IF NOT EXISTS forge_queue_order ON forge_merge_queue(repo_id, position);
+CREATE INDEX IF NOT EXISTS forge_audit_repo ON forge_audit_events(repo_id, id);
+CREATE INDEX IF NOT EXISTS forge_verdict_rev ON forge_cr_verdicts(cr_id, rev_num);
+CREATE INDEX IF NOT EXISTS forge_comment_rev ON forge_cr_comments(cr_id, rev_num);
+COMMIT;
+""")?
+    let schema_rows = query_rows(mut s, "SELECT sql FROM sqlite_master WHERE type='table' AND name='forge_crs'", [])?
+    if schema_rows.len() > 0 {
+        let ddl = text_cell(schema_rows, 0, 0)
+        if !ddl.contains("needs_spec_fix") {
+            let seq_rows = query_rows(mut s, "SELECT seq FROM sqlite_sequence WHERE name='forge_crs'", [])?
+            let prev_seq: i64 = if seq_rows.len() > 0 { int_cell(seq_rows, 0, 0) } else { 0 }
+            s.script("""
+PRAGMA foreign_keys=OFF;
+BEGIN IMMEDIATE;
+CREATE TABLE forge_crs_v2 (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id TEXT NOT NULL REFERENCES forge_repos(id) ON DELETE CASCADE,
+    number INTEGER NOT NULL,
+    change_id TEXT NOT NULL,
+    stack_parent_id INTEGER REFERENCES forge_crs(id) ON DELETE SET NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    base_branch TEXT NOT NULL,
+    head_branch TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('open','merged','closed','needs_spec_fix')),
+    current_rev INTEGER NOT NULL,
+    author_kind TEXT NOT NULL CHECK (author_kind IN ('human','agent')),
+    author_label TEXT NOT NULL,
+    author_token_id INTEGER REFERENCES forge_tokens(id) ON DELETE SET NULL,
+    agent_run_id TEXT NOT NULL,
+    merged_sha TEXT NOT NULL,
+    merged_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(repo_id, number),
+    UNIQUE(repo_id, change_id),
+    UNIQUE(repo_id, id)
+);
+INSERT INTO forge_crs_v2 SELECT * FROM forge_crs;
+DROP TABLE forge_crs;
+ALTER TABLE forge_crs_v2 RENAME TO forge_crs;
+COMMIT;
+PRAGMA foreign_keys=ON;
+""")?
+            if prev_seq > 0 {
+                execute_sql(mut s, "DELETE FROM sqlite_sequence WHERE name='forge_crs'", [])?
+                execute_sql(mut s, "INSERT INTO sqlite_sequence(name, seq) VALUES('forge_crs', ?)", [int_val(prev_seq)])?
+            }
+        }
+    }
+    s
+}
+
+pub fn ForgeStore.update_visibility(mut s: ForgeStore, id: str, visibility: str, updated_at: i64) needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s, "UPDATE forge_repos SET visibility=?, updated_at=? WHERE id=?", [text_val(visibility), int_val(updated_at), text_val(id)])?
+}
+
+pub fn ForgeStore.update_mirror(mut s: ForgeStore, id: str, url: str, mode: str, filter: str, disable_actions: bool, updated_at: i64) needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s, "UPDATE forge_repos SET mirror_url=?, mirror_mode=?, mirror_branch_filter=?, disable_github_actions=?, updated_at=? WHERE id=?",
+        [text_val(url), text_val(mode), text_val(filter), bool_val(disable_actions), int_val(updated_at), text_val(id)])?
+}
+
+priv fn read_repo(rows: bsqlite.RowSet, i: u64) -> Repo {
+    Repo {
+        id: text_cell(rows, i, 0),
+        owner: text_cell(rows, i, 1),
+        name: text_cell(rows, i, 2),
+        description: text_cell(rows, i, 3),
+        visibility: text_cell(rows, i, 4),
+        default_branch: text_cell(rows, i, 5),
+        mirror_url: text_cell(rows, i, 6),
+        mirror_mode: text_cell(rows, i, 7),
+        mirror_branch_filter: text_cell(rows, i, 8),
+        disable_github_actions: int_cell(rows, i, 9) != 0,
+        merge_strategy: text_cell(rows, i, 10),
+        disk_path: text_cell(rows, i, 11),
+        created_at: int_cell(rows, i, 12),
+        updated_at: int_cell(rows, i, 13),
+    }
+}
+
+pub fn ForgeStore.create_repo(mut s: ForgeStore, v: Repo) needs { std.sys.Fs } fails { Error } {
+    if !valid_slug(v.owner) || !valid_slug(v.name) || !valid_slug(v.id) { fail Error.Invalid { detail: "invalid repo identity" } }
+    execute_sql(mut s,
+        "INSERT INTO forge_repos (id, owner, name, description, visibility, default_branch, mirror_url, mirror_mode, mirror_branch_filter, disable_github_actions, merge_strategy, disk_path, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            text_val(v.id), text_val(v.owner), text_val(v.name),
+            text_val(v.description), text_val(v.visibility), text_val(v.default_branch),
+            text_val(v.mirror_url), text_val(v.mirror_mode), text_val(v.mirror_branch_filter),
+            bool_val(v.disable_github_actions), text_val(v.merge_strategy), text_val(v.disk_path),
+            int_val(v.created_at), int_val(v.updated_at),
+        ],
+    )?
+}
+
+pub fn ForgeStore.update_repo(mut s: ForgeStore, v: Repo) needs { std.sys.Fs } fails { Error } {
+    if !valid_slug(v.owner) || !valid_slug(v.name) || !valid_slug(v.id) { fail Error.Invalid { detail: "invalid repo identity" } }
+    execute_sql(mut s,
+        "UPDATE forge_repos SET owner=?, name=?, description=?, visibility=?, default_branch=?, mirror_url=?, mirror_mode=?, mirror_branch_filter=?, disable_github_actions=?, merge_strategy=?, updated_at=? WHERE id=?",
+        [
+            text_val(v.owner), text_val(v.name), text_val(v.description),
+            text_val(v.visibility), text_val(v.default_branch), text_val(v.mirror_url),
+            text_val(v.mirror_mode), text_val(v.mirror_branch_filter), bool_val(v.disable_github_actions),
+            text_val(v.merge_strategy), int_val(v.updated_at), text_val(v.id),
+        ],
+    )?
+}
+
+pub fn ForgeStore.delete_repo(mut s: ForgeStore, id: str) needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s, "DELETE FROM forge_repos WHERE id=?", [text_val(id)])?
+}
+
+pub fn ForgeStore.get_repo(mut s: ForgeStore, owner: str, name: str) -> Option<Repo> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT id, owner, name, description, visibility, default_branch, mirror_url, mirror_mode, mirror_branch_filter, disable_github_actions, merge_strategy, disk_path, created_at, updated_at FROM forge_repos WHERE owner=? AND name=?", [text_val(owner), text_val(name)])?
+    if rows.len() == 0 { .None } else { .Some(read_repo(rows, 0)) }
+}
+
+pub fn ForgeStore.get_repo_by_id(mut s: ForgeStore, id: str) -> Option<Repo> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT id, owner, name, description, visibility, default_branch, mirror_url, mirror_mode, mirror_branch_filter, disable_github_actions, merge_strategy, disk_path, created_at, updated_at FROM forge_repos WHERE id=?", [text_val(id)])?
+    if rows.len() == 0 { .None } else { .Some(read_repo(rows, 0)) }
+}
+
+pub fn ForgeStore.list_repos(mut s: ForgeStore) -> Vec<Repo> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT id, owner, name, description, visibility, default_branch, mirror_url, mirror_mode, mirror_branch_filter, disable_github_actions, merge_strategy, disk_path, created_at, updated_at FROM forge_repos ORDER BY owner, name", [])?
+    let out: Vec<Repo> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() { out.push(read_repo(rows, i)) }
+    out
+}
+
+priv fn read_token(rows: bsqlite.RowSet, i: u64) -> TokenRecord {
+    TokenRecord {
+        id: int_cell(rows, i, 0),
+        parent_token_id: int_cell(rows, i, 1),
+        token_hash: text_cell(rows, i, 2),
+        token_prefix: text_cell(rows, i, 3),
+        name: text_cell(rows, i, 4),
+        kind: text_cell(rows, i, 5),
+        scopes_json: text_cell(rows, i, 6),
+        repos_json: text_cell(rows, i, 7),
+        branch_prefix: text_cell(rows, i, 8),
+        read_only: int_cell(rows, i, 9) != 0,
+        expires_at: int_cell(rows, i, 10),
+        revoked_at: int_cell(rows, i, 11),
+        created_at: int_cell(rows, i, 12),
+        last_used_at: int_cell(rows, i, 13),
+    }
+}
+
+pub fn ForgeStore.create_token(mut s: ForgeStore, v: TokenRecord) -> i64 needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s,
+        "INSERT INTO forge_tokens (parent_token_id, token_hash, token_prefix, name, kind, scopes_json, repos_json, branch_prefix, read_only, expires_at, revoked_at, created_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            nullable_id(v.parent_token_id), text_val(v.token_hash), text_val(v.token_prefix),
+            text_val(v.name), text_val(v.kind), text_val(v.scopes_json),
+            text_val(v.repos_json), text_val(v.branch_prefix), bool_val(v.read_only),
+            int_val(v.expires_at), int_val(v.revoked_at), int_val(v.created_at),
+            int_val(v.last_used_at),
+        ],
+    )?
+    s.db.last_insert_rowid()
+}
+
+pub fn ForgeStore.update_token(mut s: ForgeStore, v: TokenRecord) needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s,
+        "UPDATE forge_tokens SET name=?, scopes_json=?, repos_json=?, branch_prefix=?, read_only=?, expires_at=? WHERE id=?",
+        [
+            text_val(v.name), text_val(v.scopes_json), text_val(v.repos_json),
+            text_val(v.branch_prefix), bool_val(v.read_only), int_val(v.expires_at),
+            int_val(v.id),
+        ],
+    )?
+}
+
+pub fn ForgeStore.delete_token(mut s: ForgeStore, id: i64) needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s, "DELETE FROM forge_tokens WHERE id=?", [int_val(id)])?
+}
+
+pub fn ForgeStore.get_token(mut s: ForgeStore, id: i64) -> Option<TokenRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT id, parent_token_id, token_hash, token_prefix, name, kind, scopes_json, repos_json, branch_prefix, read_only, expires_at, revoked_at, created_at, last_used_at FROM forge_tokens WHERE id=?", [int_val(id)])?
+    if rows.len() == 0 { .None } else { .Some(read_token(rows, 0)) }
+}
+
+pub fn ForgeStore.get_token_by_hash(mut s: ForgeStore, token_hash: str) -> Option<TokenRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT id, parent_token_id, token_hash, token_prefix, name, kind, scopes_json, repos_json, branch_prefix, read_only, expires_at, revoked_at, created_at, last_used_at FROM forge_tokens WHERE token_hash=?", [text_val(token_hash)])?
+    if rows.len() == 0 { .None } else { .Some(read_token(rows, 0)) }
+}
+
+pub fn ForgeStore.list_tokens(mut s: ForgeStore) -> Vec<TokenRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT id, parent_token_id, token_hash, token_prefix, name, kind, scopes_json, repos_json, branch_prefix, read_only, expires_at, revoked_at, created_at, last_used_at FROM forge_tokens ORDER BY id DESC", [])?
+    let out: Vec<TokenRecord> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() { out.push(read_token(rows, i)) }
+    out
+}
+
+priv fn read_cr(rows: bsqlite.RowSet, i: u64) -> ChangeRequest {
+    ChangeRequest {
+        id: int_cell(rows, i, 0),
+        repo_id: text_cell(rows, i, 1),
+        number: int_cell(rows, i, 2),
+        change_id: text_cell(rows, i, 3),
+        stack_parent_id: int_cell(rows, i, 4),
+        title: text_cell(rows, i, 5),
+        body: text_cell(rows, i, 6),
+        base_branch: text_cell(rows, i, 7),
+        head_branch: text_cell(rows, i, 8),
+        state: text_cell(rows, i, 9),
+        current_rev: int_cell(rows, i, 10),
+        author_kind: text_cell(rows, i, 11),
+        author_label: text_cell(rows, i, 12),
+        author_token_id: int_cell(rows, i, 13),
+        agent_run_id: text_cell(rows, i, 14),
+        merged_sha: text_cell(rows, i, 15),
+        merged_at: int_cell(rows, i, 16),
+        created_at: int_cell(rows, i, 17),
+        updated_at: int_cell(rows, i, 18),
+    }
+}
+
+pub fn ForgeStore.create_cr(mut s: ForgeStore, v: ChangeRequest) -> i64 needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s,
+        "INSERT INTO forge_crs (repo_id, number, change_id, stack_parent_id, title, body, base_branch, head_branch, state, current_rev, author_kind, author_label, author_token_id, agent_run_id, merged_sha, merged_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            text_val(v.repo_id), int_val(v.number), text_val(v.change_id),
+            nullable_id(v.stack_parent_id), text_val(v.title), text_val(v.body),
+            text_val(v.base_branch), text_val(v.head_branch), text_val(v.state),
+            int_val(v.current_rev), text_val(v.author_kind), text_val(v.author_label),
+            nullable_id(v.author_token_id), text_val(v.agent_run_id), text_val(v.merged_sha),
+            int_val(v.merged_at), int_val(v.created_at), int_val(v.updated_at),
+        ],
+    )?
+    s.db.last_insert_rowid()
+}
+
+pub fn ForgeStore.update_cr(mut s: ForgeStore, v: ChangeRequest) needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s,
+        "UPDATE forge_crs SET stack_parent_id=?, title=?, body=?, base_branch=?, head_branch=?, state=?, current_rev=?, merged_sha=?, merged_at=?, updated_at=? WHERE id=?",
+        [
+            nullable_id(v.stack_parent_id), text_val(v.title), text_val(v.body),
+            text_val(v.base_branch), text_val(v.head_branch), text_val(v.state),
+            int_val(v.current_rev), text_val(v.merged_sha), int_val(v.merged_at),
+            int_val(v.updated_at), int_val(v.id),
+        ],
+    )?
+}
+
+pub fn ForgeStore.delete_cr(mut s: ForgeStore, id: i64) needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s, "DELETE FROM forge_crs WHERE id=?", [int_val(id)])?
+}
+
+pub fn ForgeStore.get_cr(mut s: ForgeStore, id: i64) -> Option<ChangeRequest> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT id, repo_id, number, change_id, stack_parent_id, title, body, base_branch, head_branch, state, current_rev, author_kind, author_label, author_token_id, agent_run_id, merged_sha, merged_at, created_at, updated_at FROM forge_crs WHERE id=?", [int_val(id)])?
+    if rows.len() == 0 { .None } else { .Some(read_cr(rows, 0)) }
+}
+
+pub fn ForgeStore.get_cr_by_number(mut s: ForgeStore, repo_id: str, number: i64) -> Option<ChangeRequest> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT id, repo_id, number, change_id, stack_parent_id, title, body, base_branch, head_branch, state, current_rev, author_kind, author_label, author_token_id, agent_run_id, merged_sha, merged_at, created_at, updated_at FROM forge_crs WHERE repo_id=? AND number=?", [text_val(repo_id), int_val(number)])?
+    if rows.len() == 0 { .None } else { .Some(read_cr(rows, 0)) }
+}
+
+pub fn ForgeStore.get_cr_by_change_id(mut s: ForgeStore, repo_id: str, change_id: str) -> Option<ChangeRequest> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT id, repo_id, number, change_id, stack_parent_id, title, body, base_branch, head_branch, state, current_rev, author_kind, author_label, author_token_id, agent_run_id, merged_sha, merged_at, created_at, updated_at FROM forge_crs WHERE repo_id=? AND change_id=?", [text_val(repo_id), text_val(change_id)])?
+    if rows.len() == 0 { .None } else { .Some(read_cr(rows, 0)) }
+}
+
+pub fn ForgeStore.list_crs(mut s: ForgeStore, repo_id: str) -> Vec<ChangeRequest> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT id, repo_id, number, change_id, stack_parent_id, title, body, base_branch, head_branch, state, current_rev, author_kind, author_label, author_token_id, agent_run_id, merged_sha, merged_at, created_at, updated_at FROM forge_crs WHERE repo_id=? ORDER BY number DESC", [text_val(repo_id)])?
+    let out: Vec<ChangeRequest> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() { out.push(read_cr(rows, i)) }
+    out
+}
+
+priv fn read_revision(rows: bsqlite.RowSet, i: u64) -> CrRevision {
+    CrRevision {
+        id: int_cell(rows, i, 0),
+        cr_id: int_cell(rows, i, 1),
+        rev_num: int_cell(rows, i, 2),
+        commit_sha: text_cell(rows, i, 3),
+        base_sha: text_cell(rows, i, 4),
+        files_changed: int_cell(rows, i, 5),
+        insertions: int_cell(rows, i, 6),
+        deletions: int_cell(rows, i, 7),
+        message: text_cell(rows, i, 8),
+        created_at: int_cell(rows, i, 9),
+    }
+}
+
+pub fn ForgeStore.create_revision(mut s: ForgeStore, v: CrRevision) -> i64 needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s,
+        "INSERT INTO forge_cr_revisions (cr_id, rev_num, commit_sha, base_sha, files_changed, insertions, deletions, message, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            int_val(v.cr_id), int_val(v.rev_num), text_val(v.commit_sha),
+            text_val(v.base_sha), int_val(v.files_changed), int_val(v.insertions),
+            int_val(v.deletions), text_val(v.message), int_val(v.created_at),
+        ],
+    )?
+    s.db.last_insert_rowid()
+}
+
+pub fn ForgeStore.update_revision(mut s: ForgeStore, v: CrRevision) needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s,
+        "UPDATE forge_cr_revisions SET files_changed=?, insertions=?, deletions=?, message=? WHERE id=?",
+        [
+            int_val(v.files_changed), int_val(v.insertions), int_val(v.deletions),
+            text_val(v.message), int_val(v.id),
+        ],
+    )?
+}
+
+pub fn ForgeStore.delete_revision(mut s: ForgeStore, id: i64) needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s, "DELETE FROM forge_cr_revisions WHERE id=?", [int_val(id)])?
+}
+
+pub fn ForgeStore.get_revision(mut s: ForgeStore, cr_id: i64, rev_num: i64) -> Option<CrRevision> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT id, cr_id, rev_num, commit_sha, base_sha, files_changed, insertions, deletions, message, created_at FROM forge_cr_revisions WHERE cr_id=? AND rev_num=?", [int_val(cr_id), int_val(rev_num)])?
+    if rows.len() == 0 { .None } else { .Some(read_revision(rows, 0)) }
+}
+
+pub fn ForgeStore.list_revisions(mut s: ForgeStore, cr_id: i64) -> Vec<CrRevision> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT id, cr_id, rev_num, commit_sha, base_sha, files_changed, insertions, deletions, message, created_at FROM forge_cr_revisions WHERE cr_id=? ORDER BY rev_num", [int_val(cr_id)])?
+    let out: Vec<CrRevision> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() { out.push(read_revision(rows, i)) }
+    out
+}
+
+priv fn read_verdict(rows: bsqlite.RowSet, i: u64) -> CrVerdict {
+    CrVerdict {
+        id: int_cell(rows, i, 0),
+        cr_id: int_cell(rows, i, 1),
+        rev_num: int_cell(rows, i, 2),
+        label: text_cell(rows, i, 3),
+        score_bps: int_cell(rows, i, 4),
+        state: text_cell(rows, i, 5),
+        actor_kind: text_cell(rows, i, 6),
+        actor_label: text_cell(rows, i, 7),
+        author_token_id: int_cell(rows, i, 8),
+        summary: text_cell(rows, i, 9),
+        created_at: int_cell(rows, i, 10),
+    }
+}
+
+pub fn ForgeStore.create_verdict(mut s: ForgeStore, v: CrVerdict) -> i64 needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s,
+        "INSERT INTO forge_cr_verdicts (cr_id, rev_num, label, score_bps, state, actor_kind, actor_label, author_token_id, summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            int_val(v.cr_id), int_val(v.rev_num), text_val(v.label),
+            int_val(v.score_bps), text_val(v.state), text_val(v.actor_kind),
+            text_val(v.actor_label), nullable_id(v.author_token_id), text_val(v.summary),
+            int_val(v.created_at),
+        ],
+    )?
+    s.db.last_insert_rowid()
+}
+
+pub fn ForgeStore.update_verdict(mut s: ForgeStore, v: CrVerdict) needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s,
+        "UPDATE forge_cr_verdicts SET label=?, score_bps=?, state=?, summary=? WHERE id=?",
+        [
+            text_val(v.label), int_val(v.score_bps), text_val(v.state),
+            text_val(v.summary), int_val(v.id),
+        ],
+    )?
+}
+
+pub fn ForgeStore.delete_verdict(mut s: ForgeStore, id: i64) needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s, "DELETE FROM forge_cr_verdicts WHERE id=?", [int_val(id)])?
+}
+
+pub fn ForgeStore.get_verdict(mut s: ForgeStore, id: i64) -> Option<CrVerdict> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT id, cr_id, rev_num, label, score_bps, state, actor_kind, actor_label, author_token_id, summary, created_at FROM forge_cr_verdicts WHERE id=?", [int_val(id)])?
+    if rows.len() == 0 { .None } else { .Some(read_verdict(rows, 0)) }
+}
+
+pub fn ForgeStore.list_verdicts(mut s: ForgeStore, cr_id: i64) -> Vec<CrVerdict> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT id, cr_id, rev_num, label, score_bps, state, actor_kind, actor_label, author_token_id, summary, created_at FROM forge_cr_verdicts WHERE cr_id=? ORDER BY rev_num, id", [int_val(cr_id)])?
+    let out: Vec<CrVerdict> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() { out.push(read_verdict(rows, i)) }
+    out
+}
+
+priv fn read_comment(rows: bsqlite.RowSet, i: u64) -> CrComment {
+    CrComment {
+        id: int_cell(rows, i, 0),
+        cr_id: int_cell(rows, i, 1),
+        rev_num: int_cell(rows, i, 2),
+        parent_id: int_cell(rows, i, 3),
+        path: text_cell(rows, i, 4),
+        side: text_cell(rows, i, 5),
+        line_num: int_cell(rows, i, 6),
+        hunk_id: text_cell(rows, i, 7),
+        body: text_cell(rows, i, 8),
+        actor_kind: text_cell(rows, i, 9),
+        actor_label: text_cell(rows, i, 10),
+        resolved: int_cell(rows, i, 11) != 0,
+        created_at: int_cell(rows, i, 12),
+    }
+}
+
+pub fn ForgeStore.create_comment(mut s: ForgeStore, v: CrComment) -> i64 needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s,
+        "INSERT INTO forge_cr_comments (cr_id, rev_num, parent_id, path, side, line_num, hunk_id, body, actor_kind, actor_label, resolved, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            int_val(v.cr_id), int_val(v.rev_num), nullable_id(v.parent_id),
+            text_val(v.path), text_val(v.side), int_val(v.line_num),
+            text_val(v.hunk_id), text_val(v.body), text_val(v.actor_kind),
+            text_val(v.actor_label), bool_val(v.resolved), int_val(v.created_at),
+        ],
+    )?
+    s.db.last_insert_rowid()
+}
+
+pub fn ForgeStore.update_comment(mut s: ForgeStore, v: CrComment) needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s,
+        "UPDATE forge_cr_comments SET body=?, resolved=? WHERE id=?",
+        [
+            text_val(v.body), bool_val(v.resolved), int_val(v.id),
+        ],
+    )?
+}
+
+pub fn ForgeStore.delete_comment(mut s: ForgeStore, id: i64) needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s, "DELETE FROM forge_cr_comments WHERE id=?", [int_val(id)])?
+}
+
+pub fn ForgeStore.get_comment(mut s: ForgeStore, id: i64) -> Option<CrComment> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT id, cr_id, rev_num, parent_id, path, side, line_num, hunk_id, body, actor_kind, actor_label, resolved, created_at FROM forge_cr_comments WHERE id=?", [int_val(id)])?
+    if rows.len() == 0 { .None } else { .Some(read_comment(rows, 0)) }
+}
+
+pub fn ForgeStore.list_comments(mut s: ForgeStore, cr_id: i64) -> Vec<CrComment> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT id, cr_id, rev_num, parent_id, path, side, line_num, hunk_id, body, actor_kind, actor_label, resolved, created_at FROM forge_cr_comments WHERE cr_id=? ORDER BY rev_num, id", [int_val(cr_id)])?
+    let out: Vec<CrComment> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() { out.push(read_comment(rows, i)) }
+    out
+}
+
+priv fn read_check_run(rows: bsqlite.RowSet, i: u64) -> CheckRun {
+    CheckRun {
+        id: int_cell(rows, i, 0),
+        repo_id: text_cell(rows, i, 1),
+        cr_id: int_cell(rows, i, 2),
+        commit_sha: text_cell(rows, i, 3),
+        context: text_cell(rows, i, 4),
+        state: text_cell(rows, i, 5),
+        exit_code: int_cell(rows, i, 6),
+        duration_ms: int_cell(rows, i, 7),
+        summary: text_cell(rows, i, 8),
+        log_path: text_cell(rows, i, 9),
+        log_tail: text_cell(rows, i, 10),
+        target_url: text_cell(rows, i, 11),
+        created_at: int_cell(rows, i, 12),
+        updated_at: int_cell(rows, i, 13),
+    }
+}
+
+pub fn ForgeStore.create_check_run(mut s: ForgeStore, v: CheckRun) -> i64 needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s,
+        "INSERT INTO forge_check_runs (repo_id, cr_id, commit_sha, context, state, exit_code, duration_ms, summary, log_path, log_tail, target_url, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            text_val(v.repo_id), nullable_id(v.cr_id), text_val(v.commit_sha),
+            text_val(v.context), text_val(v.state), int_val(v.exit_code),
+            int_val(v.duration_ms), text_val(v.summary), text_val(v.log_path),
+            text_val(v.log_tail), text_val(v.target_url), int_val(v.created_at),
+            int_val(v.updated_at),
+        ],
+    )?
+    s.db.last_insert_rowid()
+}
+
+pub fn ForgeStore.upsert_check_run(mut s: ForgeStore, v: CheckRun) needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s,
+        "INSERT INTO forge_check_runs (repo_id, cr_id, commit_sha, context, state, exit_code, duration_ms, summary, log_path, log_tail, target_url, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(repo_id, commit_sha, context) DO UPDATE SET cr_id=excluded.cr_id, state=excluded.state, exit_code=excluded.exit_code, duration_ms=excluded.duration_ms, summary=excluded.summary, log_path=excluded.log_path, log_tail=excluded.log_tail, target_url=excluded.target_url, updated_at=excluded.updated_at",
+        [
+            text_val(v.repo_id), nullable_id(v.cr_id), text_val(v.commit_sha),
+            text_val(v.context), text_val(v.state), int_val(v.exit_code),
+            int_val(v.duration_ms), text_val(v.summary), text_val(v.log_path),
+            text_val(v.log_tail), text_val(v.target_url), int_val(v.created_at),
+            int_val(v.updated_at),
+        ],
+    )?
+}
+
+pub fn ForgeStore.update_check_run(mut s: ForgeStore, v: CheckRun) needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s,
+        "UPDATE forge_check_runs SET cr_id=?, state=?, exit_code=?, duration_ms=?, summary=?, log_path=?, log_tail=?, target_url=?, updated_at=? WHERE id=?",
+        [
+            nullable_id(v.cr_id), text_val(v.state), int_val(v.exit_code),
+            int_val(v.duration_ms), text_val(v.summary), text_val(v.log_path),
+            text_val(v.log_tail), text_val(v.target_url), int_val(v.updated_at),
+            int_val(v.id),
+        ],
+    )?
+}
+
+pub fn ForgeStore.delete_check_run(mut s: ForgeStore, id: i64) needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s, "DELETE FROM forge_check_runs WHERE id=?", [int_val(id)])?
+}
+
+pub fn ForgeStore.get_check_run(mut s: ForgeStore, repo_id: str, commit_sha: str, context: str) -> Option<CheckRun> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT id, repo_id, cr_id, commit_sha, context, state, exit_code, duration_ms, summary, log_path, log_tail, target_url, created_at, updated_at FROM forge_check_runs WHERE repo_id=? AND commit_sha=? AND context=?", [text_val(repo_id), text_val(commit_sha), text_val(context)])?
+    if rows.len() == 0 { .None } else { .Some(read_check_run(rows, 0)) }
+}
+
+pub fn ForgeStore.get_check_run_by_id(mut s: ForgeStore, repo_id: str, id: i64) -> Option<CheckRun> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT id, repo_id, cr_id, commit_sha, context, state, exit_code, duration_ms, summary, log_path, log_tail, target_url, created_at, updated_at FROM forge_check_runs WHERE repo_id=? AND id=?", [text_val(repo_id), int_val(id)])?
+    if rows.len() == 0 { .None } else { .Some(read_check_run(rows, 0)) }
+}
+
+pub fn ForgeStore.list_check_runs(mut s: ForgeStore, repo_id: str, commit_sha: str) -> Vec<CheckRun> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT id, repo_id, cr_id, commit_sha, context, state, exit_code, duration_ms, summary, log_path, log_tail, target_url, created_at, updated_at FROM forge_check_runs WHERE repo_id=? AND commit_sha=? ORDER BY context", [text_val(repo_id), text_val(commit_sha)])?
+    let out: Vec<CheckRun> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() { out.push(read_check_run(rows, i)) }
+    out
+}
+
+priv fn read_queue_entry(rows: bsqlite.RowSet, i: u64) -> QueueEntry {
+    QueueEntry {
+        id: int_cell(rows, i, 0),
+        repo_id: text_cell(rows, i, 1),
+        cr_id: int_cell(rows, i, 2),
+        rev_num: int_cell(rows, i, 3),
+        position: int_cell(rows, i, 4),
+        state: text_cell(rows, i, 5),
+        batch_id: text_cell(rows, i, 6),
+        base_sha: text_cell(rows, i, 7),
+        test_sha: text_cell(rows, i, 8),
+        error_tail: text_cell(rows, i, 9),
+        enqueued_by: text_cell(rows, i, 10),
+        enqueued_at: int_cell(rows, i, 11),
+        started_at: int_cell(rows, i, 12),
+        finished_at: int_cell(rows, i, 13),
+    }
+}
+
+pub fn ForgeStore.create_queue_entry(mut s: ForgeStore, v: QueueEntry) -> i64 needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s,
+        "INSERT INTO forge_merge_queue (repo_id, cr_id, rev_num, position, state, batch_id, base_sha, test_sha, error_tail, enqueued_by, enqueued_at, started_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            text_val(v.repo_id), int_val(v.cr_id), int_val(v.rev_num),
+            int_val(v.position), text_val(v.state), text_val(v.batch_id),
+            text_val(v.base_sha), text_val(v.test_sha), text_val(v.error_tail),
+            text_val(v.enqueued_by), int_val(v.enqueued_at), int_val(v.started_at),
+            int_val(v.finished_at),
+        ],
+    )?
+    s.db.last_insert_rowid()
+}
+
+pub fn ForgeStore.update_queue_entry(mut s: ForgeStore, v: QueueEntry) needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s,
+        "UPDATE forge_merge_queue SET rev_num=?, position=?, state=?, batch_id=?, base_sha=?, test_sha=?, error_tail=?, enqueued_by=?, enqueued_at=?, started_at=?, finished_at=? WHERE id=?",
+        [
+            int_val(v.rev_num), int_val(v.position), text_val(v.state),
+            text_val(v.batch_id), text_val(v.base_sha), text_val(v.test_sha),
+            text_val(v.error_tail), text_val(v.enqueued_by), int_val(v.enqueued_at),
+            int_val(v.started_at), int_val(v.finished_at), int_val(v.id),
+        ],
+    )?
+}
+
+pub fn ForgeStore.delete_queue_entry(mut s: ForgeStore, id: i64) needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s, "DELETE FROM forge_merge_queue WHERE id=?", [int_val(id)])?
+}
+
+pub fn ForgeStore.get_queue_entry(mut s: ForgeStore, cr_id: i64) -> Option<QueueEntry> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT id, repo_id, cr_id, rev_num, position, state, batch_id, base_sha, test_sha, error_tail, enqueued_by, enqueued_at, started_at, finished_at FROM forge_merge_queue WHERE cr_id=?", [int_val(cr_id)])?
+    if rows.len() == 0 { .None } else { .Some(read_queue_entry(rows, 0)) }
+}
+
+pub fn ForgeStore.list_queue(mut s: ForgeStore, repo_id: str) -> Vec<QueueEntry> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT id, repo_id, cr_id, rev_num, position, state, batch_id, base_sha, test_sha, error_tail, enqueued_by, enqueued_at, started_at, finished_at FROM forge_merge_queue WHERE repo_id=? ORDER BY position, id", [text_val(repo_id)])?
+    let out: Vec<QueueEntry> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() { out.push(read_queue_entry(rows, i)) }
+    out
+}
+
+priv fn read_lfs_object(rows: bsqlite.RowSet, i: u64) -> LfsObject {
+    LfsObject {
+        oid: text_cell(rows, i, 0),
+        size_bytes: int_cell(rows, i, 1),
+        created_at: int_cell(rows, i, 2),
+    }
+}
+
+pub fn ForgeStore.create_lfs_object(mut s: ForgeStore, v: LfsObject) needs { std.sys.Fs } fails { Error } {
+    if !valid_oid(v.oid) { fail Error.Invalid { detail: "invalid oid" } }
+    execute_sql(mut s,
+        "INSERT INTO forge_lfs_objects (oid, size_bytes, created_at) VALUES (?, ?, ?)",
+        [
+            text_val(v.oid), int_val(v.size_bytes), int_val(v.created_at),
+        ],
+    )?
+}
+
+pub fn ForgeStore.update_lfs_object(mut s: ForgeStore, v: LfsObject) needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s,
+        "UPDATE forge_lfs_objects SET created_at=? WHERE oid=?",
+        [
+            int_val(v.created_at), text_val(v.oid),
+        ],
+    )?
+}
+
+pub fn ForgeStore.delete_lfs_object(mut s: ForgeStore, oid: str) needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s, "DELETE FROM forge_lfs_objects WHERE oid=?", [text_val(oid)])?
+}
+
+pub fn ForgeStore.get_lfs_object(mut s: ForgeStore, oid: str) -> Option<LfsObject> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT oid, size_bytes, created_at FROM forge_lfs_objects WHERE oid=?", [text_val(oid)])?
+    if rows.len() == 0 { .None } else { .Some(read_lfs_object(rows, 0)) }
+}
+
+pub fn ForgeStore.list_lfs_objects(mut s: ForgeStore) -> Vec<LfsObject> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT oid, size_bytes, created_at FROM forge_lfs_objects ORDER BY oid", [])?
+    let out: Vec<LfsObject> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() { out.push(read_lfs_object(rows, i)) }
+    out
+}
+
+priv fn read_audit_event(rows: bsqlite.RowSet, i: u64) -> AuditEvent {
+    AuditEvent {
+        id: int_cell(rows, i, 0),
+        repo_id: text_cell(rows, i, 1),
+        token_id: int_cell(rows, i, 2),
+        actor_label: text_cell(rows, i, 3),
+        action: text_cell(rows, i, 4),
+        target: text_cell(rows, i, 5),
+        meta_json: text_cell(rows, i, 6),
+        created_at: int_cell(rows, i, 7),
+    }
+}
+
+pub fn ForgeStore.create_audit_event(mut s: ForgeStore, v: AuditEvent) -> i64 needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s,
+        "INSERT INTO forge_audit_events (repo_id, token_id, actor_label, action, target, meta_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            text_val(v.repo_id), nullable_id(v.token_id), text_val(v.actor_label),
+            text_val(v.action), text_val(v.target), text_val(v.meta_json),
+            int_val(v.created_at),
+        ],
+    )?
+    s.db.last_insert_rowid()
+}
+
+pub fn ForgeStore.update_audit_event(mut s: ForgeStore, v: AuditEvent) needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s,
+        "UPDATE forge_audit_events SET meta_json=? WHERE id=?",
+        [
+            text_val(v.meta_json), int_val(v.id),
+        ],
+    )?
+}
+
+pub fn ForgeStore.delete_audit_event(mut s: ForgeStore, id: i64) needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s, "DELETE FROM forge_audit_events WHERE id=?", [int_val(id)])?
+}
+
+pub fn ForgeStore.get_audit_event(mut s: ForgeStore, id: i64) -> Option<AuditEvent> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT id, repo_id, token_id, actor_label, action, target, meta_json, created_at FROM forge_audit_events WHERE id=?", [int_val(id)])?
+    if rows.len() == 0 { .None } else { .Some(read_audit_event(rows, 0)) }
+}
+
+pub fn ForgeStore.list_audit_events(mut s: ForgeStore, repo_id: str) -> Vec<AuditEvent> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT id, repo_id, token_id, actor_label, action, target, meta_json, created_at FROM forge_audit_events WHERE repo_id=? ORDER BY id DESC", [text_val(repo_id)])?
+    let out: Vec<AuditEvent> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() { out.push(read_audit_event(rows, i)) }
+    out
+}
+
+pub fn ForgeStore.link_lfs_object(mut s: ForgeStore, repo_id: str, oid: str) needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s, "INSERT INTO forge_repo_lfs_objects (repo_id, oid) VALUES (?, ?) ON CONFLICT(repo_id, oid) DO NOTHING",
+        [text_val(repo_id), text_val(oid)])?
+}
+
+pub fn ForgeStore.unlink_lfs_object(mut s: ForgeStore, repo_id: str, oid: str) needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s, "DELETE FROM forge_repo_lfs_objects WHERE repo_id=? AND oid=?", [text_val(repo_id), text_val(oid)])?
+}
+
+pub fn ForgeStore.get_repo_lfs_object(mut s: ForgeStore, repo_id: str, oid: str) -> Option<LfsObject> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s,
+        "SELECT o.oid, o.size_bytes, o.created_at FROM forge_repo_lfs_objects r JOIN forge_lfs_objects o ON r.oid=o.oid WHERE r.repo_id=? AND r.oid=?",
+        [text_val(repo_id), text_val(oid)])?
+    if rows.len() == 0 { .None } else { .Some(read_lfs_object(rows, 0)) }
+}
+
+pub fn ForgeStore.list_repo_lfs_objects(mut s: ForgeStore, repo_id: str) -> Vec<LfsObject> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s,
+        "SELECT o.oid, o.size_bytes, o.created_at FROM forge_repo_lfs_objects r JOIN forge_lfs_objects o ON r.oid=o.oid WHERE r.repo_id=? ORDER BY o.oid",
+        [text_val(repo_id)])?
+    let out: Vec<LfsObject> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() { out.push(read_lfs_object(rows, i)) }
+    out
+}

@@ -1,0 +1,1184 @@
+namespace portal
+
+pub struct PortalConfig {
+    pub db_path: str
+    pub reviewer: ci_reviewer.ReviewerConfig = ci_reviewer.ReviewerConfig {}
+    pub loopback: bool = false
+    pub forge_storage: forge.ForgeStorageConfig = forge.ForgeStorageConfig {
+        repos_dir: "./ichor-data/repos", lfs_dir: "./ichor-data/lfs", hooks_dir: "./ichor-data/hooks", logs_dir: "./ichor-data/logs",
+    }
+    pub session_id: str = ""
+    pub admin_token: str = ""
+    pub oidc_issuer: str = ""
+    pub oidc_client_id: str = ""
+    pub oidc_client_secret: str = ""
+    pub oidc_display_name: str = "SSO"
+    pub admins: str = ""
+    pub session_secret: str = ""
+    pub internal_hook_url: str = ""
+    pub hook_secret: str = ""
+    pub github_token: str = ""
+    pub default_owner: str = "ichor"
+    pub cache_dir: str
+    pub images_work_dir: str = "./ichor-images"
+    pub public_url: str
+    pub cache_token: str
+    pub agent_token: str = ""
+    pub settings_unavailable: bool = false
+    pub cache_storage: cache.BlobStorageConfig
+    pub github_cfg: github.AppConfig
+    pub cloud_creds: providers.CloudCredentials
+    pub enable_image_runner: bool = false
+}
+
+const ROUTE_HEALTH: u32 = 1
+const ROUTE_OVERVIEW: u32 = 2
+const ROUTE_POLICY_GET: u32 = 3
+const ROUTE_POLICY_POST: u32 = 4
+const ROUTE_MODE_POST: u32 = 5
+const ROUTE_POOLS_GET: u32 = 6
+const ROUTE_POOLS_TOGGLE: u32 = 7
+const ROUTE_POOLS_SYNC: u32 = 8
+const ROUTE_RUNNERS_STOP: u32 = 9
+const ROUTE_RUNNERS_REAP: u32 = 10
+const ROUTE_RUNNERS_SIM: u32 = 11
+const ROUTE_CACHES_GET: u32 = 12
+const ROUTE_CACHES_PRUNE: u32 = 13
+const ROUTE_IMAGES_GET: u32 = 14
+const ROUTE_IMAGES_BUILD: u32 = 15
+const ROUTE_API_SNAPSHOT: u32 = 16
+const ROUTE_WEBHOOK_GH: u32 = 17
+const ROUTE_RUNNER_DONE: u32 = 18
+const ROUTE_RUNNER_HB: u32 = 19
+const ROUTE_AGENT_HB: u32 = 20
+const ROUTE_CACHE_CREATE: u32 = 21
+const ROUTE_CACHE_FINALIZE: u32 = 22
+const ROUTE_CACHE_GET: u32 = 23
+const ROUTE_CACHE_BLOB_PUT: u32 = 24
+const ROUTE_CACHE_BLOB_GET: u32 = 25
+const ROUTE_GITHUB_GET: u32 = 26
+const ROUTE_GITHUB_PLAN_POST: u32 = 27
+const ROUTE_GITHUB_RULE_ADD: u32 = 28
+const ROUTE_GITHUB_RULE_TOGGLE: u32 = 29
+const ROUTE_GITHUB_RULE_DELETE: u32 = 30
+const ROUTE_GITHUB_QUICK_ALLOC: u32 = 31
+const ROUTE_GITHUB_TEST_ROUTE: u32 = 32
+const ROUTE_API_ROUTE: u32 = 33
+
+pub fn register_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    register_forge_routes(mut b)?
+    register_ci_routes(mut b)?
+    register_settings_routes(mut b)?
+    b.add(.Get, "/healthz", ROUTE_HEALTH)?
+    b.add(.Get, "/", ROUTE_OVERVIEW)?
+    b.add(.Get, "/policy", ROUTE_POLICY_GET)?
+    b.add(.Post, "/policy", ROUTE_POLICY_POST)?
+    b.add(.Post, "/mode", ROUTE_MODE_POST)?
+    b.add(.Get, "/pools", ROUTE_POOLS_GET)?
+    b.add(.Post, "/pools/toggle", ROUTE_POOLS_TOGGLE)?
+    b.add(.Post, "/pools/sync-prices", ROUTE_POOLS_SYNC)?
+    b.add(.Post, "/runners/stop", ROUTE_RUNNERS_STOP)?
+    b.add(.Post, "/runners/reap", ROUTE_RUNNERS_REAP)?
+    b.add(.Post, "/runners/simulate", ROUTE_RUNNERS_SIM)?
+    b.add(.Get, "/caches", ROUTE_CACHES_GET)?
+    b.add(.Post, "/caches/prune", ROUTE_CACHES_PRUNE)?
+    b.add(.Get, "/images", ROUTE_IMAGES_GET)?
+    b.add(.Post, "/images/build", ROUTE_IMAGES_BUILD)?
+    b.add(.Get, "/github", ROUTE_GITHUB_GET)?
+    b.add(.Post, "/github/plan", ROUTE_GITHUB_PLAN_POST)?
+    b.add(.Post, "/github/rules", ROUTE_GITHUB_RULE_ADD)?
+    b.add(.Post, "/github/rules/toggle", ROUTE_GITHUB_RULE_TOGGLE)?
+    b.add(.Post, "/github/rules/delete", ROUTE_GITHUB_RULE_DELETE)?
+    b.add(.Post, "/github/quick-allocate", ROUTE_GITHUB_QUICK_ALLOC)?
+    b.add(.Post, "/github/test-route", ROUTE_GITHUB_TEST_ROUTE)?
+    b.add(.Get, "/api/snapshot", ROUTE_API_SNAPSHOT)?
+    b.add(.Post, "/api/route", ROUTE_API_ROUTE)?
+    b.add(.Post, "/webhooks/github", ROUTE_WEBHOOK_GH)?
+    b.add(.Post, "/api/runners/{id}/finished", ROUTE_RUNNER_DONE)?
+    b.add(.Post, "/api/runners/{id}/heartbeat", ROUTE_RUNNER_HB)?
+    b.add(.Post, "/api/agent/heartbeat", ROUTE_AGENT_HB)?
+    b.add(.Post, "/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry", ROUTE_CACHE_CREATE)?
+    b.add(.Post, "/twirp/github.actions.results.api.v1.CacheService/FinalizeCacheEntryUpload", ROUTE_CACHE_FINALIZE)?
+    b.add(.Post, "/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL", ROUTE_CACHE_GET)?
+    b.add(.Put, "/api/cache/blob/v2/{file}", ROUTE_CACHE_BLOB_PUT)?
+    b.add(.Get, "/api/cache/blob/v2/{file}", ROUTE_CACHE_BLOB_GET)?
+}
+
+pub layer PortalApp(defaults: PortalConfig): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Process, netffi.RawNet, netffi.Transport, netffi.Rs256 } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let rid = req.route_id()
+        if rid == ROUTE_HEALTH {
+            return http.Response.text(200, "{\"status\":\"ok\",\"service\":\"ichor\"}")
+                .with_content_type("application/json")
+        }
+
+        let cfg = effective_portal_config(defaults)
+        if cfg.settings_unavailable { return http.Response.text(503, "Cannot read portal settings.") }
+        if (rid >= ROUTE_GIT_REFS && rid <= ROUTE_MCP) || rid == ROUTE_API_REPO_DELETE { return forge_protocol(cfg, req) }
+        let now_ns = std.sys.Clock.wall().ns
+        let now_s = now_ns / 1_000_000_000
+        if rid == ROUTE_LOGIN || (rid >= ROUTE_LOGIN_GET && rid <= ROUTE_AUTH_LOGOUT_POST) {
+            return auth_route(cfg, req, now_s)
+        }
+        let user = resolve_session(cfg, req, now_s)
+        if rid >= ROUTE_API_CI_CHECKS && rid <= ROUTE_API_CI_STATS { return ci_api(cfg, req, user, now_s) }
+        let missing = rid == http.NO_ROUTE
+        if missing && http.unmatched_response(req) is .Some(response) && response.status == 405 { return response }
+        let protected = !missing && (rid < ROUTE_WEBHOOK_GH || rid > ROUTE_CACHE_BLOB_GET) && rid != ROUTE_API_ROUTE
+        if protected && !user.authenticated && rid != ROUTE_REPO { return login_required(cfg, req) }
+        let denied = protected && !user.is_admin && !(req.method() is .Get) && !(req.method() is .Head) &&
+            rid != ROUTE_REPO_CREATE && rid != ROUTE_REVIEW && rid != ROUTE_COMMENT && rid != ROUTE_RESOLVE &&
+            rid != ROUTE_RUNNERS_SIM && rid != ROUTE_GITHUB_TEST_ROUTE && rid != ROUTE_THEME_POST
+        if rid == ROUTE_THEME_POST {
+            let form = parse_form(std.text.from_utf8_slice(req.body_bytes()) ?? "")
+            let theme = form_get(form, "theme", "")
+            if theme != "auto" && theme != "light" && theme != "dark" { return http.Response.status(400) }
+            let secure = if cfg.public_url.starts_with("https://") { "; Secure" } else { "" }
+            return redirect_see_other(safe_next(form_get(form, "next", "/")))
+                .with_header("Set-Cookie", "ichor_theme=$theme; Max-Age=31536000; SameSite=Lax; Path=/$secure")
+        }
+        let store = core.Store.open(cfg.db_path) catch {
+            _ => return http.Response.text(500, "database open error")
+        }
+        defer store.close()
+
+        let query_str = std.text.from_utf8_slice(req.query()) catch { _ => "" }
+        let body_bytes = req.body_bytes()
+        let query = parse_form(query_str)
+        if rid == ROUTE_CACHE_BLOB_PUT { return cache_put(cfg, req.param(0) ?? "", query, body_bytes) }
+        let body_str = std.text.from_utf8_slice(body_bytes) catch { _ => "" }
+
+        if missing || denied || rid >= ROUTE_REPOS || rid == ROUTE_OVERVIEW || rid == ROUTE_RUNNERS_SIM ||
+            rid == ROUTE_POLICY_GET || rid == ROUTE_POOLS_GET ||
+            rid == ROUTE_IMAGES_GET || rid == ROUTE_CACHES_GET || rid == ROUTE_GITHUB_GET || rid == ROUTE_GITHUB_TEST_ROUTE {
+            let snap = store.snapshot(now_s) ?? return http.Response.text(500, "snapshot failed")
+            let fs = forge.ForgeStore.open(cfg.db_path) ?? return http.Response.status(500)
+            defer fs.close()
+            let repos = fs.list_repos() ?? return http.Response.status(500)
+            let open = forge_cr.list_triage_crs(mut fs, "open", "") ?? return http.Response.status(500)
+            let tokens = fs.list_tokens() ?? return http.Response.status(500)
+            let badges = with_viewer(rail_badges(snap, repos.len().to_i64(), open.len().to_i64(), month_day_pct(now_s)),
+                viewer_for(cfg, user, req, !tokens.is_empty()))
+            let ci = ci_control.CiStore.open_and_migrate(ci_file(cfg, "ci_control.db")) ?? return http.Response.status(500)
+            defer ci.close()
+            badges.ci_pending_count = ci_pending(mut ci, repos) ?? return http.Response.status(500)
+            if denied || (rid == ROUTE_CONNECTIONS && !user.is_admin) { return page_error(badges, 403) }
+            if missing { return page_error(badges, 404) }
+            let notice = read_flash(cfg, req)
+            let (kind, flash) = notice ?? ("ok", flash_from_query(form_get(query, "ok", "")))
+            let page = match rid {
+                ROUTE_OVERVIEW | ROUTE_RUNNERS_SIM => {
+                    if rid == ROUTE_RUNNERS_SIM {
+                        kind = "info"
+                        flash = simulate_job(snap, parse_form(body_str))
+                    }
+                    repos.sort_by(|a: forge.Repo, b: forge.Repo| -> Ordering { b.updated_at.cmp(a.updated_at) })
+                    let preview = repos.slice(0, std.num.min(repos.len(), 4))
+                    html_response(render_overview_v2(badges, snap, repo_cards(mut fs, preview, cfg.public_url, now_s), kind, flash))
+                }
+                ROUTE_POLICY_GET => html_response(render_policy_v2(badges, snap, kind, flash))
+                ROUTE_POOLS_GET => html_response(render_pools_v2(badges, snap, kind, flash))
+                ROUTE_CACHES_GET => html_response(render_caches_v2(badges, snap, kind, flash))
+                ROUTE_IMAGES_GET => html_response(render_images_v2(badges, snap, kind, flash))
+                ROUTE_GITHUB_GET => {
+                    let result = if form_get(query, "test_repo", "").is_empty() { no_route_test() }
+                        else { test_route(mut store, snap, query, now_s) }
+                    html_response(render_github_v2(badges, snap, result, kind, flash))
+                }
+                ROUTE_GITHUB_TEST_ROUTE => html_response(render_github_v2(badges, snap,
+                    test_route(mut store, snap, parse_form(body_str), now_s), kind, flash))
+                route if route >= ROUTE_CONNECTIONS && route <= ROUTE_CONNECTIONS_ROTATE =>
+                    settings_route(cfg, defaults, user, badges, req, kind, flash)
+                route if route >= ROUTE_CI && route <= ROUTE_CI_FLAG =>
+                    ci_page(mut fs, mut ci, cfg, req, user, badges, repos, parse_form(body_str), now_s, kind, flash)
+                _ => forge_page(mut fs, cfg, req, user, badges, repos, query, parse_form(body_str), now_s, kind, flash) catch {
+                    forge.Error.Invalid { detail } => http.Response.text(400, detail)
+                    forge.Error.Db { .. } | forge.Error.Git { .. } | forge.Error.Io { .. } => http.Response.text(500, "Forge operation failed.")
+                }
+            }
+            if page.status == 403 || page.status == 404 { return page_error(badges, page.status) }
+            if notice.is_some() && page.status == 200 {
+                return page.with_added_header("Set-Cookie", cookie_header(cfg, "ichor_flash", "", 0))
+            }
+            return page
+        }
+        match rid {
+            ROUTE_POLICY_POST => {
+                let form = parse_form(body_str)
+                let cur = store.load_policy() catch { _ => core.default_policy() }
+                let idle_reap_raw = form_u64(form, "idle_reap_secs", cur.idle_reap_secs)
+                let boot_timeout_raw = form_u64(form, "boot_timeout_secs", cur.boot_timeout_secs)
+                let cache_ttl_raw = form_u64(form, "cache_ttl_days", cur.cache_ttl_days)
+                let next_az = form_get(form, "azure_region", cur.azure_region)
+                let next_aws = form_get(form, "aws_region", cur.aws_region)
+                let updated = core.PolicyConfig {
+                    mode: core.parse_routing_mode(form_get(form, "mode", cur.mode.as_str())),
+                    local_max_concurrent: form_u64(form, "local_max_concurrent", cur.local_max_concurrent),
+                    mac_max_concurrent: form_u64(form, "mac_max_concurrent", cur.mac_max_concurrent),
+                    daily_budget_cents: money(form, "daily_budget_usd", "daily_budget_cents", 2, cur.daily_budget_cents) ?? return banner(cfg, "/policy", "err", INVALID_MONEY),
+                    monthly_budget_cents: money(form, "monthly_budget_usd", "monthly_budget_cents", 2, cur.monthly_budget_cents) ?? return banner(cfg, "/policy", "err", INVALID_MONEY),
+                    idle_reap_secs: if idle_reap_raw < 1 { 1 } else { idle_reap_raw },
+                    boot_timeout_secs: if boot_timeout_raw < 1 { 1 } else { boot_timeout_raw },
+                    max_job_secs: std.num.max(1, form_u64(form, "max_job_secs", cur.max_job_secs)),
+                    azure_region: next_az.clone(),
+                    aws_region: next_aws.clone(),
+                    allow_ondemand_fallback: form_get(form, "allow_ondemand_fallback", if cur.allow_ondemand_fallback { "1" } else { "0" }) == "1",
+                    cache_max_gb: form_u64(form, "cache_max_gb", cur.cache_max_gb),
+                    cache_ttl_days: if cache_ttl_raw < 1 { 1 } else { cache_ttl_raw },
+                }
+                store.save_policy(updated) ?? return banner(cfg, "/policy", "err", "Could not save routing policy.")
+                let _ = try store.update_provider_region(.Azure, next_az)
+                let _ = try store.update_provider_region(.Aws, next_aws)
+                redirect_see_other("/policy?ok=policy_saved")
+            }
+            ROUTE_MODE_POST => {
+                let form = parse_form(body_str)
+                let cur = store.load_policy() catch { _ => core.default_policy() }
+                let next_mode = core.parse_routing_mode(form_get(form, "mode", cur.mode.as_str()))
+                let next = safe_next(form_get(form, "next", "/"))
+                store.save_policy(core.PolicyConfig { mode: next_mode, ..cur }) ?? return banner(cfg, next, "err", "Could not save routing mode.")
+                banner(cfg, next, "ok", "Routing mode is now ${mode_name(next_mode)}.")
+            }
+            ROUTE_POOLS_TOGGLE => {
+                let form = parse_form(body_str)
+                let pid = form_get(form, "pool_id", "")
+                let en = form_get(form, "enabled", "1") == "1"
+                if !pid.is_empty() {
+                    let _ = try store.set_pool_enabled(pid, en)
+                }
+                redirect_see_other("/pools?ok=pool_toggled")
+            }
+            ROUTE_POOLS_SYNC => {
+                let pol = store.load_policy() catch { _ => core.default_policy() }
+                let updated: u64 = 0
+                for pool in store.list_pools() ?? [] {
+                    if !(pool.provider is .Azure) || !pool.spot || pool.cloud_region != pol.azure_region { continue }
+                    let price = providers.fetch_azure_live_spot_micros(pol.azure_region, pool.instance_type) ?? continue
+                    let .Some(micros) = price else { continue }
+                    store.update_pool_price(pool.instance_type, pol.azure_region, micros) ?? continue
+                    updated += 1
+                }
+                if updated == 0 {
+                    return banner(cfg, "/pools", "err", "No Azure Spot prices found for region '${pol.azure_region}'.")
+                }
+                redirect_see_other("/pools?ok=prices_synced")
+            }
+            ROUTE_RUNNERS_STOP => {
+                let form = parse_form(body_str)
+                let runner_id = form_get(form, "runner_id", "")
+                if !runner_id.is_empty() {
+                    drain_and_terminate_runner(mut store, cfg, runner_id, false, now_s)
+                }
+                redirect_see_other("/?ok=runner_stopped")
+            }
+            ROUTE_RUNNERS_REAP => {
+                execute_reaper_pass(mut store, cfg, now_s)
+                redirect_see_other("/?ok=reaper_done")
+            }
+            ROUTE_CACHES_PRUNE => {
+                let pol = store.load_policy() catch { _ => core.default_policy() }
+                let _ = try cache.prune_caches(mut store, cfg.cache_storage, pol, now_s)
+                redirect_see_other("/caches?ok=caches_pruned")
+            }
+            ROUTE_IMAGES_BUILD => {
+                let form = parse_form(body_str)
+                let pol = store.load_policy() catch { _ => core.default_policy() }
+                let target = core.parse_image_target(form_get(form, "target", "azure_gallery"))
+                let tag = form_get(form, "tag", "2026.12.29")
+                let reg = match target {
+                    .AwsAmi => pol.aws_region
+                    _ => pol.azure_region
+                }
+                let _ = try images.queue_image_build(mut store, target, tag, reg, cfg.images_work_dir, now_s)
+                redirect_see_other("/images?ok=image_queued")
+            }
+            ROUTE_GITHUB_PLAN_POST => {
+                let form = parse_form(body_str)
+                let cur = store.load_github_plan() catch { _ => core.default_github_plan() }
+                let res_raw = form_u64(form, "reserve_pct", cur.reserve_pct)
+                let res_clamped = if res_raw < 10 { 10 } else if res_raw > 100 { 100 } else { res_raw }
+                let updated = core.GithubPlanConfig {
+                    plan_name: form_get(form, "plan_name", cur.plan_name),
+                    included_linux_min: form_u64(form, "included_linux_min", cur.included_linux_min),
+                    included_credit_cents: money(form, "included_credit_usd", "included_credit_cents", 2, cur.included_credit_cents) ?? return banner(cfg, "/github", "err", INVALID_MONEY),
+                    reserve_pct: res_clamped,
+                    linux_rate_micros_per_min: money(form, "linux_rate_usd_per_min", "linux_rate_micros_per_min", 6, cur.linux_rate_micros_per_min) ?? return banner(cfg, "/github", "err", INVALID_MONEY),
+                    windows_rate_micros_per_min: money(form, "windows_rate_usd_per_min", "windows_rate_micros_per_min", 6, cur.windows_rate_micros_per_min) ?? return banner(cfg, "/github", "err", INVALID_MONEY),
+                    macos_rate_micros_per_min: money(form, "macos_rate_usd_per_min", "macos_rate_micros_per_min", 6, cur.macos_rate_micros_per_min) ?? return banner(cfg, "/github", "err", INVALID_MONEY),
+                    auto_spill_to_ichor: form_get(form, "auto_spill_to_ichor", if cur.auto_spill_to_ichor { "1" } else { "0" }) == "1",
+                }
+                store.save_github_plan(updated) ?? return banner(cfg, "/github", "err", "Could not save GitHub plan.")
+                redirect_see_other("/github?ok=gh_plan_saved")
+            }
+            ROUTE_GITHUB_RULE_ADD => {
+                let form = parse_form(body_str)
+                let name = form_get(form, "name", "Custom Rule")
+                let rule_id = "rule-$now_ns"
+                let target = core.parse_allocation_target(form_get(form, "target", "github_hosted"))
+                let os_f = form_get(form, "os_filter", "any")
+                let default_lbl = default_runs_on_label(target, os_f)
+                let raw_lbl = form_get(form, "runs_on_label", "")
+                let rule = core.AllocationRule {
+                    id: rule_id,
+                    name,
+                    repo_pattern: form_get(form, "repo_pattern", "*"),
+                    workflow_pattern: form_get(form, "workflow_pattern", "*"),
+                    job_pattern: form_get(form, "job_pattern", "*"),
+                    os_filter: os_f,
+                    max_monthly_runs: form_u64(form, "max_monthly_runs", 0),
+                    target,
+                    runs_on_label: if raw_lbl.is_empty() { default_lbl } else { raw_lbl },
+                    priority: form_u64(form, "priority", 25),
+                    enabled: true,
+                    notes: form_get(form, "notes", ""),
+                }
+                let _ = try store.upsert_allocation_rule(rule)
+                redirect_see_other("/github?ok=gh_rule_saved")
+            }
+            ROUTE_GITHUB_RULE_TOGGLE => {
+                let form = parse_form(body_str)
+                let rid_s = form_get(form, "rule_id", "")
+                let en = form_get(form, "enabled", "1") == "1"
+                if !rid_s.is_empty() {
+                    let _ = try store.set_allocation_rule_enabled(rid_s, en)
+                }
+                redirect_see_other("/github?ok=gh_rule_toggled")
+            }
+            ROUTE_GITHUB_RULE_DELETE => {
+                let form = parse_form(body_str)
+                let rid_s = form_get(form, "rule_id", "")
+                if !rid_s.is_empty() {
+                    let _ = try store.delete_allocation_rule(rid_s)
+                }
+                redirect_see_other("/github?ok=gh_rule_deleted")
+            }
+            ROUTE_GITHUB_QUICK_ALLOC => {
+                let form = parse_form(body_str)
+                let repo = form_get(form, "repo", "*")
+                let wf = form_get(form, "workflow", "*")
+                let os_f = form_get(form, "os", "linux")
+                let target = core.parse_allocation_target(form_get(form, "target", "github_hosted"))
+                let lbl = default_runs_on_label(target, os_f)
+                let target_label = if target is .GithubHosted { "GitHub-Hosted" } else { "Ichor" }
+                // Deterministic ID per (repo, workflow, os) so toggling/reversing replaces the existing quick rule
+                let slug = netffi.hex_encode(std.crypto.sha256(std.bytes.of_str("$repo|$wf|$os_f").view_of()))
+                let short_slug: view str = slug[0..12]
+                let rule = core.AllocationRule {
+                    id: "rule-quick-${short_slug.to_owned()}",
+                    name: "$wf ($os_f) -> $target_label",
+                    repo_pattern: repo,
+                    workflow_pattern: wf,
+                    job_pattern: "*",
+                    os_filter: os_f,
+                    max_monthly_runs: 0,
+                    target,
+                    runs_on_label: lbl,
+                    priority: 5,
+                    enabled: true,
+                    notes: "Managed from Workflow Mix advisor.",
+                }
+                let _ = try store.upsert_allocation_rule(rule)
+                redirect_see_other("/github?ok=gh_allocated")
+            }
+            ROUTE_API_ROUTE => {
+                let freq = std.json.decode<core.FlowRouteRequest>(body_str) catch {
+                    _ => return http.Response.error_json(400, "bad_json", "invalid FlowRouteRequest payload")
+                }
+                let dec = resolve_flow_route(mut store, freq, now_s)
+                http.Response.json(200, dec)
+            }
+            ROUTE_API_SNAPSHOT => {
+                let snap = store.snapshot(now_s) catch {
+                    _ => return http.Response.error_json(500, "db_error", "snapshot failed")
+                }
+                http.Response.json(200, snap)
+            }
+            ROUTE_WEBHOOK_GH => {
+                handle_github_webhook(mut store, cfg, req, body_bytes, body_str, now_s)
+            }
+            ROUTE_RUNNER_DONE => {
+                let runner_id = req.param(0) ?? ""
+                if !runner_id.is_empty() {
+                    drain_and_terminate_runner(mut store, cfg, runner_id, false, now_s)
+                }
+                http.Response.text(200, "{\"ok\":true}").with_content_type("application/json")
+            }
+            ROUTE_RUNNER_HB => {
+                let runner_id = req.param(0) ?? ""
+                if !runner_id.is_empty() {
+                    let _ = try store.touch_runner_heartbeat(runner_id, now_s)
+                }
+                http.Response.text(200, "{\"ok\":true}").with_content_type("application/json")
+            }
+            ROUTE_AGENT_HB => {
+                handle_agent_heartbeat(mut store, body_str, now_s)
+            }
+            ROUTE_CACHE_CREATE => {
+                let creq = std.json.decode<cache.ReserveRequest>(body_str) catch {
+                    _ => return http.Response.error_json(400, "bad_json", "invalid CreateCacheEntry payload")
+                }
+                let resp = cache.reserve_upload(cfg.cache_storage, creq, now_s)
+                http.Response.json(200, resp)
+            }
+            ROUTE_CACHE_FINALIZE => {
+                let resp = cache.finalize_upload_json(
+                    mut store,
+                    cfg.cache_storage,
+                    body_str,
+                    "default",
+                    "refs/heads/main",
+                    now_s,
+                ) catch {
+                    _ => return http.Response.error_json(500, "db_error", "cache finalize failed")
+                }
+                http.Response.json(200, resp)
+            }
+            ROUTE_CACHE_GET => {
+                let b = std.bytes.of_str(body_str)
+                let root = std.json.Cursor.new(b.view_of())
+                let repo = root.str_or("repo", "default") catch { _ => "default" }
+                let scope = root.str_or("scope", "") catch { _ => "" }
+                let key = root.str_or("key", "") catch { _ => "" }
+                let ver = root.str_or("version", "") catch { _ => "" }
+                let rkeys: Vec<str> = []
+                if (try root.field("restore_keys")) is .Ok(arr) {
+                    for i in 0..16u64 {
+                        let el = arr.index(i) catch { _ => break }
+                        if (try el.as_str()) is .Ok(s) {
+                            rkeys.push(s)
+                        }
+                    }
+                }
+                let resp = cache.lookup_cache(
+                    mut store,
+                    cfg.cache_storage,
+                    repo,
+                    scope,
+                    key,
+                    rkeys,
+                    ver,
+                    now_s,
+                ) catch {
+                    _ => return http.Response.error_json(500, "db_error", "cache lookup failed")
+                }
+                http.Response.json(200, resp)
+            }
+            ROUTE_CACHE_BLOB_GET => {
+                let fname = sanitize_filename(req.param(0) ?? "")
+                if fname.is_empty() {
+                    return http.Response.error_json(400, "bad_name", "invalid blob filename")
+                }
+                let full_path = std.path.join(cfg.cache_dir, fname)
+                let raw = std.sys.Fs.read(full_path) catch {
+                    _ => return http.Response.status(404)
+                }
+                http.Response.bytes(200, move raw).with_content_type("application/octet-stream")
+            }
+            _ => http.Response.status(404)
+        }
+    }
+}
+
+/// 5-second background tick loop:
+/// 1. Expires stale local node heartbeats.
+/// 2. Drains queued GitHub jobs asynchronously (with provider failover).
+/// 3. Runs zombie reaper + deletion retries every 6th tick (~30s).
+/// 4. Optionally executes queued Packer/Docker image builds.
+pub fn run_control_tick(cfg: PortalConfig, tick_num: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, netffi.RawNet, netffi.Transport, netffi.Rs256 } {
+    let now_ns = std.sys.Clock.wall().ns
+    let now_s = now_ns / 1_000_000_000
+    let store = core.Store.open(cfg.db_path) catch { _ => return }
+    defer store.close()
+
+    tick_merge_queues(cfg.db_path, mut store)
+    // 1. Mark local nodes offline if no heartbeat for 60s
+    let _ = try store.expire_stale_nodes(now_s, 60)
+
+    // 2. Drain queued jobs asynchronously (outside webhook handler so GitHub gets instant 202)
+    let _ = drain_queued_jobs(mut store, cfg, now_ns, now_s, 10)
+
+    // 3. Every 6th tick (~30s), sweep stale/draining runners
+    if tick_num % 6 == 0 {
+        execute_reaper_pass(mut store, cfg, now_s)
+    }
+
+    // 4. Execute one queued image build if enabled
+    if cfg.enable_image_runner && tick_num % 6 == 3 {
+        let imgs = store.list_images() catch { _ => [] }
+        for img in imgs {
+            if img.status == "queued" {
+                let _ = try images.run_queued_image_build(mut store, img, cfg.images_work_dir, now_s)
+                break
+            }
+        }
+    }
+}
+
+/// Drains up to `max_jobs` queued jobs from SQLite, provisioning runners with fail-closed error handling.
+pub fn drain_queued_jobs(
+    mut store: core.Store,
+    cfg: PortalConfig,
+    now_ns: i64,
+    now_s: i64,
+    max_jobs: u64,
+) -> u64 needs { std.sys.Fs, netffi.Transport, netffi.Rs256 } {
+    let queued = store.list_queued_jobs(max_jobs) catch { _ => return 0 }
+    let dispatched: u64 = 0
+    for idx in 0..queued.len() {
+        let job = queued[idx]
+        let labels = split_csv(job.labels_csv)
+        let ok = dispatch_queued_job(mut store, cfg, job, labels, now_ns + idx.to_i64(), now_s)
+        if ok {
+            dispatched += 1
+        }
+    }
+    dispatched
+}
+
+/// Non-blocking webhook receiver: verifies HMAC, filters out GitHub-hosted jobs,
+/// persists queued jobs for async dispatch, and updates in_progress / completed job ledger.
+priv fn handle_github_webhook(
+    mut store: core.Store,
+    cfg: PortalConfig,
+    req: http.Request,
+    body_bytes: [u8],
+    body_str: str,
+    now_s: i64,
+) -> http.Response needs { std.sys.Fs, netffi.Transport } {
+    if !cfg.github_cfg.webhook_secret.is_empty() {
+        let sig = req.header("x-hub-signature-256") ?? ""
+        if !github.verify_webhook_signature(cfg.github_cfg.webhook_secret, body_bytes, sig) {
+            return http.Response.error_json(401, "bad_signature", "invalid GitHub webhook signature")
+        }
+    }
+    let event_type = req.header("x-github-event") ?? "workflow_job"
+    if event_type == "ping" {
+        return http.Response.text(200, "{\"pong\":true}").with_content_type("application/json")
+    }
+    if event_type != "workflow_job" {
+        return http.Response.text(202, "{\"ignored\":true}").with_content_type("application/json")
+    }
+    let ev = github.parse_workflow_job_event(body_str) catch {
+        _ => return http.Response.error_json(400, "bad_payload", "failed to parse workflow_job")
+    }
+
+    // Non-self-hosted jobs (`ubuntu-latest`, `windows-latest`, `macos-latest`):
+    // NEVER launch a cloud VM, and meter completed runs against the included GitHub CI allowance ledger!
+    if !core.is_self_hosted_eligible(ev.labels) {
+        if ev.action == "completed" {
+            let (runner_os, runner_label) = core.infer_github_hosted_os(ev.labels)
+            let dur_s = if ev.completed_at_s > ev.started_at_s && ev.started_at_s > 0 {
+                (ev.completed_at_s - ev.started_at_s).to_u64()
+            } else {
+                60u64
+            }
+            let billed_min = if dur_s == 0 { 1u64 } else { (dur_s + 59) / 60 }
+            let plan = store.load_github_plan() catch { _ => core.default_github_plan() }
+            let rate = core.github_rate_for_os(plan, runner_os)
+            let comp_ts = if ev.completed_at_s > 0 { ev.completed_at_s } else { now_s }
+            let _ = try store.record_github_usage(core.GithubUsageRecord {
+                github_job_id: ev.github_job_id,
+                repo: ev.repo,
+                workflow: ev.workflow,
+                job_name: ev.job_name,
+                runner_os,
+                runner_label,
+                billed_minutes: billed_min,
+                cost_usd_micros: billed_min * rate,
+                completed_at_s: comp_ts,
+            })
+            return http.Response.text(200, "{\"metered_github_hosted\":true}").with_content_type("application/json")
+        }
+        return http.Response.text(202, "{\"ignored\":\"not_self_hosted\"}").with_content_type("application/json")
+    }
+
+    if ev.action == "queued" {
+        let inserted = store.enqueue_job_if_new(core.JobRecord {
+            github_job_id: ev.github_job_id,
+            run_id: ev.run_id,
+            repo: ev.repo,
+            workflow: ev.workflow,
+            job_name: ev.job_name,
+            labels_csv: std.text.join(ev.labels, ","),
+            status: "queued",
+            pool_id: "",
+            runner_id: "",
+            queued_at_s: now_s,
+            started_at_s: 0,
+            completed_at_s: 0,
+            cost_usd_micros: 0,
+        }) catch {
+            _ => return http.Response.error_json(500, "db_error", "failed to enqueue job")
+        }
+        let body = if inserted { "{\"queued\":true}" } else { "{\"duplicate\":true}" }
+        return http.Response.text(202, body).with_content_type("application/json")
+    }
+
+    if ev.action == "in_progress" {
+        let _ = try store.mark_job_started(ev.github_job_id, now_s)
+        let r_opt = store.find_runner_for_job(ev.github_job_id, ev.runner_name) catch { _ => .None }
+        if r_opt is .Some(r) {
+            let _ = try store.touch_runner_heartbeat(r.id, now_s)
+        }
+        return http.Response.text(200, "{\"ok\":true}").with_content_type("application/json")
+    }
+
+    if ev.action == "completed" {
+        let final_status = if ev.conclusion == "failure" || ev.conclusion == "cancelled" || ev.conclusion == "timed_out" {
+            "failed"
+        } else {
+            "completed"
+        }
+        let cost_micros: u64 = 0
+        let r_opt = store.find_runner_for_job(ev.github_job_id, ev.runner_name) catch { _ => .None }
+        if r_opt is .Some(r) {
+            if r.state.is_active() {
+                drain_and_terminate_runner(mut store, cfg, r.id, false, now_s)
+            }
+            let updated_r = store.get_runner(r.id) catch { _ => r }
+            cost_micros = updated_r.billed_usd_micros
+        }
+        let _ = try store.mark_job_completed(ev.github_job_id, final_status, now_s, cost_micros)
+        return http.Response.text(200, "{\"ok\":true}").with_content_type("application/json")
+    }
+
+    http.Response.text(200, "{\"ok\":true}").with_content_type("application/json")
+}
+
+/// Attempts to dispatch a single queued job, trying eligible providers and failing closed on JIT or launch errors.
+priv fn dispatch_queued_job(
+    mut store: core.Store,
+    cfg: PortalConfig,
+    job: core.JobRecord,
+    labels: Vec<str>,
+    unique_seq: i64,
+    now_s: i64,
+) -> bool needs { std.sys.Fs, netffi.Transport, netffi.Rs256 } {
+    let pol = store.load_policy() catch { _ => core.default_policy() }
+    let costs = store.cost_summary(now_s) catch { _ => return false }
+    let nodes = store.list_local_nodes() ?? return false
+    let pools = core.effective_pools_for_nodes(store.list_pools() ?? return false, nodes)
+    let jreq = core.parse_job_requirements(labels, job.job_name)
+    let decision = core.choose_pool(jreq, pol, costs, pools)
+
+    match decision {
+        .Selected { pool_id, provider, .. } => {
+            let .Some(pool) = find_pool_by_id(pools, pool_id) else { return false }
+            let runner_id = "br-${provider.as_str()}-${job.github_job_id}-${unique_seq}"
+            let runner_name = "br-${provider.as_str()}-${job.github_job_id}"
+
+            // Fail closed if GitHub App is configured and JIT minting fails
+            let jit_enc: str = if !cfg.github_cfg.app_id.is_empty() {
+                match mint_jit_config(cfg, runner_name, labels, now_s) {
+                    .Ok(enc) => enc
+                    .Err(_) => return false
+                }
+            } else {
+                ""
+            }
+
+            // Persist Provisioning row BEFORE calling provider so crashes never lose VM tracking
+            let active_region = match provider {
+                .Azure => pol.azure_region.clone()
+                .Aws => pol.aws_region.clone()
+                .Local => pool.cloud_region.clone()
+            }
+            let effective_pool = core.RunnerPool { cloud_region: active_region.clone(), ..pool }
+            let initial_runner = core.RunnerInstance {
+                id: runner_id.clone(),
+                pool_id: pool_id.clone(),
+                provider,
+                cloud_region: active_region.clone(),
+                external_id: "",
+                name: runner_name.clone(),
+                instance_type: effective_pool.instance_type.clone(),
+                state: .Provisioning,
+                github_job_id: job.github_job_id,
+                repo: job.repo.clone(),
+                workflow: job.workflow.clone(),
+                created_at_s: now_s,
+                started_at_s: 0,
+                finished_at_s: 0,
+                last_heartbeat_s: now_s,
+                hourly_usd_micros: effective_pool.hourly_usd_micros,
+                billed_usd_micros: 0,
+                spot_evicted: false,
+                simulated: false,
+            }
+            if (try store.upsert_runner(initial_runner)) is .Err(_) {
+                return false
+            }
+
+            let spec = providers.LaunchSpec {
+                runner_id: runner_id.clone(),
+                runner_name: runner_name.clone(),
+                pool: effective_pool,
+                jit_config: jit_enc,
+                cache_url: cfg.public_url.clone(),
+                cache_token: cfg.cache_token.clone(),
+                job_id: job.github_job_id,
+                repo: job.repo.clone(),
+                workflow: job.workflow.clone(),
+            }
+
+            let launched: Option<providers.LaunchResult> = match provider {
+                .Azure => {
+                    match providers.fetch_azure_token(cfg.cloud_creds) catch { _ => "" } {
+                        tok if !tok.is_empty() => {
+                            let az_res = try providers.launch_azure_vm(cfg.cloud_creds, tok, spec)
+                            match az_res {
+                                .Ok(res) => .Some(res)
+                                .Err(_) => .None
+                            }
+                        }
+                        _ => .None
+                    }
+                }
+                .Aws => {
+                    let aws_res = try providers.launch_aws_instance(cfg.cloud_creds, spec, now_s)
+                    match aws_res {
+                        .Ok(res) => .Some(res)
+                        .Err(_) => .None
+                    }
+                }
+                .Local => {
+                    let hit: Option<providers.LaunchResult> = .None
+                    for n in nodes {
+                        if hit is .None && n.online && n.os == spec.pool.os && n.arch == spec.pool.arch && n.active_slots < n.max_slots {
+                            if (try providers.dispatch_local(n, spec)) is .Ok(res) {
+                                hit = .Some(res)
+                            }
+                        }
+                    }
+                    hit
+                }
+            }
+
+            match launched {
+                .Some(res) => {
+                    let _ = try store.upsert_runner(core.RunnerInstance {
+                        external_id: res.external_id,
+                        state: .Booting,
+                        ..initial_runner
+                    })
+                    let _ = try store.upsert_job(core.JobRecord {
+                        status: "provisioning",
+                        pool_id: pool_id.clone(),
+                        runner_id: runner_id.clone(),
+                        ..job.clone()
+                    })
+                    true
+                }
+                .None => {
+                    // Fail closed: mark runner Failed, keep job queued for retry on next tick
+                    let _ = try store.mark_runner_state(runner_id, .Failed, now_s)
+                    false
+                }
+            }
+        }
+        .QueueLocal { .. } => false
+        .Rejected { .. } => {
+            let _ = try store.mark_job_completed(job.github_job_id, "failed", now_s, 0)
+            false
+        }
+    }
+}
+
+priv fn mint_jit_config(
+    cfg: PortalConfig,
+    runner_name: str,
+    labels: Vec<str>,
+    now_s: i64,
+) -> Result<str, github.Error> needs { netffi.Transport, netffi.Rs256 } {
+    let tok_res = try github.fetch_installation_token(cfg.github_cfg, now_s)
+    let tok = match tok_res {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let jit_res = try github.generate_jit_config(cfg.github_cfg, tok, runner_name, 1, labels)
+    match jit_res {
+        .Ok(jit) => .Ok(jit.encoded_jit_config)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Runs one zombie reaper pass: moves stale runners to Draining and retries provider deletes until confirmed.
+priv fn execute_reaper_pass(
+    mut store: core.Store,
+    cfg: PortalConfig,
+    now_s: i64,
+) needs { std.sys.Fs, netffi.Transport } {
+    let pol = store.load_policy() catch { _ => core.default_policy() }
+    let rep = providers.find_reap_candidates(mut store, pol, now_s) catch { _ => return }
+    for cand in rep.candidates {
+        drain_and_terminate_runner(mut store, cfg, cand.runner_id, cand.mark_failed, now_s)
+    }
+}
+
+/// Marks runner `.Draining` first, calls provider delete, and ONLY transitions to `.Terminated`/`.Failed`
+/// once provider deletion confirms gone (prevents leaked cloud VMs on error or Azure 202 Accepted).
+priv fn drain_and_terminate_runner(
+    mut store: core.Store,
+    cfg: PortalConfig,
+    runner_id: str,
+    mark_failed: bool,
+    now_s: i64,
+) needs { std.sys.Fs, netffi.Transport } {
+    let .Ok(r) = try store.get_runner(runner_id) else { return }
+    if !r.state.is_active() { return }
+    let _ = try store.mark_runner_state(runner_id, .Draining, now_s)
+
+    let confirmed_deleted = if r.simulated || r.external_id.is_empty() {
+        true
+    } else {
+        match r.provider {
+            .Azure => {
+                let tok_res = try providers.fetch_azure_token(cfg.cloud_creds)
+                match tok_res {
+                    .Ok(tok) => {
+                        let del_res = try providers.delete_azure_vm(cfg.cloud_creds, tok, r.external_id)
+                        match del_res {
+                            .Ok(done) => done
+                            .Err(_) => false
+                        }
+                    }
+                    .Err(_) => false
+                }
+            }
+            .Aws => {
+                let res = try providers.terminate_aws_instance(cfg.cloud_creds, r.cloud_region, r.external_id, now_s)
+                res is .Ok(_)
+            }
+            .Local => {
+                let nodes = store.list_local_nodes() catch { _ => [] }
+                let stopped = true
+                for n in nodes {
+                    if r.external_id.contains(n.id) {
+                        if (try providers.stop_local(n, r.id)) is .Err(_) {
+                            stopped = false
+                        }
+                    }
+                }
+                stopped
+            }
+        }
+    }
+
+    if confirmed_deleted {
+        let final_state: core.RunnerState = if mark_failed { .Failed } else { .Terminated }
+        let _ = try store.mark_runner_state(runner_id, final_state, now_s)
+    }
+}
+
+priv fn handle_agent_heartbeat(
+    mut store: core.Store,
+    body_str: str,
+    now_s: i64,
+) -> http.Response needs { std.sys.Fs } {
+    let node = std.json.decode<core.LocalNode>(body_str) catch {
+        _ => return http.Response.error_json(400, "bad_json", "invalid LocalNode heartbeat")
+    }
+    let updated = core.LocalNode { last_heartbeat_s: now_s, online: true, ..node }
+    store.upsert_local_node(updated) catch {
+        _ => return http.Response.error_json(500, "db_error", "failed to save node heartbeat")
+    }
+    http.Response.text(200, "{\"ok\":true}").with_content_type("application/json")
+}
+
+priv fn resolve_flow_route(
+    mut store: core.Store,
+    freq: core.FlowRouteRequest,
+    now_s: i64,
+) -> core.FlowRouteDecision needs { std.sys.Fs } {
+    let allowance = store.github_allowance_summary(now_s) catch {
+        _ => core.GithubAllowanceSummary {
+            plan: core.default_github_plan(),
+            mtd_linux_min: 0,
+            mtd_windows_min: 0,
+            mtd_macos_min: 0,
+            mtd_total_min: 0,
+            mtd_used_usd_micros: 0,
+            included_usd_micros: 18_000_000,
+            remaining_usd_micros: 18_000_000,
+            used_pct: 0,
+            reserve_reached: false,
+            overage_usd_micros: 0,
+        }
+    }
+    let rules = store.list_allocation_rules() catch { _ => [] }
+    let mtd_runs = store.count_mtd_flow_runs(freq.repo, freq.workflow, now_s) catch { _ => 0 }
+    let pol = store.load_policy() catch { _ => core.default_policy() }
+    let costs = store.cost_summary(now_s) catch {
+        _ => core.CostSummary {
+            active_local_runners: 0,
+            active_azure_runners: 0,
+            active_aws_runners: 0,
+            current_burn_usd_micros_per_hr: 0,
+            today_spend_usd_micros: 0,
+            mtd_spend_usd_micros: 0,
+            daily_budget_cents: pol.daily_budget_cents,
+            monthly_budget_cents: pol.monthly_budget_cents,
+            budget_exceeded: false,
+            total_cache_bytes: 0,
+            total_cache_hits: 0,
+            total_cache_entries: 0,
+        }
+    }
+    let pools = core.effective_pools_for_nodes(store.list_pools() ?? [], store.list_local_nodes() ?? [])
+    let decision = core.evaluate_flow_allocation(freq, allowance, rules, mtd_runs, pol, costs, pools)
+    if decision.target is .Ichor {
+        let job = core.parse_job_requirements(split_csv(decision.runs_on_label), freq.job_name)
+        if !has_online_pool(pools, job) { decision.reason = NO_ONLINE_POOL }
+    }
+    decision
+}
+
+priv fn default_runs_on_label(target: core.AllocationTarget, os_f: str) -> str {
+    match target {
+        .GithubHosted => {
+            if os_f == "windows" {
+                "windows-latest"
+            } else if os_f == "macos" {
+                "macos-latest"
+            } else {
+                "ubuntu-latest"
+            }
+        }
+        .Ichor => {
+            if os_f == "macos" {
+                "self-hosted,macos,local-mac"
+            } else if os_f == "windows" {
+                "self-hosted,windows,local-windows"
+            } else {
+                "self-hosted,linux,ci-heavy"
+            }
+        }
+    }
+}
+
+priv fn find_pool_by_id(pools: Vec<core.RunnerPool>, id: str) -> Option<core.RunnerPool> {
+    for p in pools {
+        if p.id == id {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+priv fn page_error(badges: RailBadges, code: u16) -> http.Response {
+    http.Response.text(code, render_error_page(badges, code, "", "")).with_content_type("text/html; charset=utf-8")
+}
+
+const NO_ONLINE_POOL: str = "Ichor has no eligible online pool for this job."
+
+priv fn has_online_pool(pools: [core.RunnerPool], job: core.JobRequirements) -> bool {
+    for pool in pools {
+        if !pool.enabled || pool.max_concurrency == 0 || pool.os != job.os || pool.arch != job.arch { continue }
+        if job.force_provider is .Some(provider) && pool.provider != provider { continue }
+        if pool.vcpu >= job.min_vcpu && pool.ram_gb >= job.min_ram_gb { return true }
+    }
+    false
+}
+
+priv fn simulate_job(snap: core.DashboardSnapshot, form: Map<str, str>) -> str {
+    let job_name = form_get(form, "job_name", "backend-shard-1")
+    let labels = form_get(form, "labels", "self-hosted,linux,ci-heavy")
+    let job = core.parse_job_requirements(split_csv(labels), job_name)
+    let pools = core.effective_pools_for_nodes(snap.pools, snap.nodes)
+    let decision = match core.choose_pool(job, snap.policy, snap.costs, pools) {
+        .Selected { pool_id, reason, .. } => "would use $pool_id ($reason)"
+        .QueueLocal { reason } => if has_online_pool(pools, job) { "would wait for a local slot ($reason)" } else { "has no eligible online pool" }
+        .Rejected { reason } => "would be rejected ($reason)"
+    }
+    let repo = form_get(form, "repo", "local")
+    "Dry run for $repo, $job_name ($labels) $decision. No runner started."
+}
+
+priv fn html_response(move html: str) -> http.Response {
+    http.Response.text(200, move html).with_content_type("text/html; charset=utf-8")
+}
+
+priv fn redirect_see_other(location: str) -> http.Response {
+    http.Response.empty(303).with_header("Location", location)
+}
+
+priv fn flash_from_query(q: str) -> str {
+    if q == "policy_saved" { return "Routing and budget policy saved." }
+    if q == "mode_updated" { return "Speed-vs-cost mode updated." }
+    if q == "pool_toggled" { return "Runner pool status updated." }
+    if q == "prices_synced" { return "Synced live Azure Retail Spot prices." }
+    if q == "runner_stopped" { return "Runner drain/stop triggered." }
+    if q == "reaper_done" { return "Zombie reaper sweep completed." }
+    if q == "caches_pruned" { return "Cache entries and backing files pruned." }
+    if q == "image_queued" { return "Golden image template written and build queued." }
+    if q == "gh_plan_saved" { return "GitHub included CI plan and reserve cap saved." }
+    if q == "gh_rule_saved" { return "Allocation rule added." }
+    if q == "gh_rule_toggled" { return "Allocation rule status updated." }
+    if q == "gh_rule_deleted" { return "Allocation rule removed." }
+    if q == "gh_allocated" { return "Workflow allocation rule created." }
+    ""
+}
+
+priv fn parse_form(body: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if body.is_empty() { return out }
+    let pairs = body.split("&")
+    for pair in pairs {
+        if (try pair.find("=")) is .Ok(eq) {
+            let k_raw: view str = pair[0..eq]
+            let v_raw: view str = pair[(eq + 1)..pair.len()]
+            out.insert(url_decode(k_raw.to_owned()), url_decode(v_raw.to_owned()))
+        }
+    }
+    out
+}
+
+priv fn form_get(m: Map<str, str>, key: str, fallback: str) -> str {
+    match m.get_view(key) {
+        .Some(v) => v.to_owned()
+        .None => fallback
+    }
+}
+
+priv fn form_u64(m: Map<str, str>, key: str, fallback: u64) -> u64 {
+    match m.get_view(key) {
+        .Some(v) => std.num.parse_u64(v.trim()) ?? fallback
+        .None => fallback
+    }
+}
+
+priv fn split_csv(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in s.split(",") {
+        let t = part.trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn url_decode(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let b = bytes[i]
+        if b == '+' {
+            out.push_byte(' ')
+            continue(i + 1)
+        } else if b == '%' && i + 2 < n {
+            let hi = hex_val(bytes[i + 1])
+            let lo = hex_val(bytes[i + 2])
+            if hi < 16 && lo < 16 {
+                out.push_byte(((hi << 4) | lo).to_u8())
+                continue(i + 3)
+            }
+            out.push_byte(b)
+            continue(i + 1)
+        } else {
+            out.push_byte(b)
+            continue(i + 1)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn hex_val(b: u8) -> u64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_u64() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_u64() + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_u64() + 10 }
+    99
+}
+
+priv fn sanitize_filename(s: str) -> str {
+    if s.is_empty() || s.len() > 240 || s.starts_with(".") || s.contains("..") || s.ends_with(".tmp") { return "" }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { return "" }
+    }
+    s.clone()
+}
+
+priv fn block_name(id: str) -> Option<str> {
+    if id.is_empty() || id.len() > 120 { return .None }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '+' && b != '/' && b != '=' && b != '-' && b != '_' { return .None }
+    }
+    .Some("${netffi.hex_encode(std.bytes.of_str(id))}.blk")
+}
+
+priv fn block_names(xml: str) -> Option<Vec<str>> {
+    let names: Vec<str> = []
+    let parts = xml.trim().split("<")
+    let i: u64 = 1
+    if parts.len() < 5 || !parts[0].is_empty() { return .None }
+    if parts[i].starts_with("?xml ") && parts[i].trim().ends_with("?>") { i += 1 }
+    if parts[i].trim() != "BlockList>" || parts[parts.len() - 1] != "/BlockList>" { return .None }
+    i += 1
+    while i < parts.len() - 1 {
+        let item = parts[i].split_once(">") ?? return .None
+        let tag = item.before
+        if tag != "Latest" && tag != "Uncommitted" && tag != "Committed" { return .None }
+        if parts[i + 1].trim() != "/$tag>" { return .None }
+        let name = block_name(item.after.trim()) ?? return .None
+        names.push(name)
+        i += 2
+    }
+    if names.is_empty() { .None } else { .Some(names) }
+}
+
+priv fn assemble_blocks(dir: str, full: str, names: Vec<str>) -> http.Response needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tmp = "$full.tmp"
+    let output = std.sys.Fs.open(tmp, .CreateNew)?
+    let published = false
+    defer { if !published { let _ = try std.sys.Fs.remove(tmp) } }
+    {
+        defer { let _ = try std.sys.Fs.close(move output) }
+        for name in names {
+            let block = std.sys.Fs.read("$dir/$name") ?? return http.Response.error_json(400, "missing_block", "cache block missing")
+            std.sys.Fs.write_all(output, block)?
+        }
+    }
+    std.sys.Fs.rename(tmp, full)?
+    published = true
+    for name in names { let _ = try std.sys.Fs.remove("$dir/$name") }
+    http.Response.empty(201)
+}
+
+priv fn cache_put(cfg: PortalConfig, file: str, query: Map<str, str>, body: [u8]) -> http.Response needs { std.sys.Fs } {
+    let name = sanitize_filename(file)
+    if name.is_empty() { return http.Response.error_json(400, "bad_name", "invalid blob filename") }
+    let full = std.path.join(cfg.cache_dir, name)
+    let dir = "${cfg.cache_dir}/.blocks/$name"
+    try {
+        match form_get(query, "comp", "") {
+            "block" => {
+                let block = block_name(form_get(query, "blockid", "")) ?? return http.Response.status(400)
+                std.sys.Fs.make_dir_all(dir)?
+                std.sys.Fs.write_atomic("$dir/$block", body)?
+                http.Response.empty(201)
+            }
+            "blocklist" => {
+                let xml = std.text.from_utf8_slice(body) ?? return http.Response.status(400)
+                let names = block_names(xml) ?? return http.Response.status(400)
+                if !std.sys.Fs.exists(dir)? { return http.Response.error_json(400, "missing_block", "cache block missing") }
+                assemble_blocks(dir, full, names)?
+            }
+            "" => {
+                std.sys.Fs.make_dir_all(cfg.cache_dir)?
+                std.sys.Fs.write_atomic(full, body)?
+                http.Response.text(200, "{\"ok\":true}").with_content_type("application/json")
+            }
+            _ => http.Response.status(400)
+        }
+    } catch {
+        _ => http.Response.error_json(500, "io_error", "cache write failed")
+    }
+}

@@ -1,0 +1,132 @@
+namespace providers
+
+/// Acquires an Azure Resource Manager OAuth2 bearer token via service principal credentials.
+pub fn fetch_azure_token(creds: CloudCredentials) -> str needs { netffi.Transport } fails { Error } {
+    if creds.azure_tenant_id.is_empty() || creds.azure_client_id.is_empty() || creds.azure_client_secret.is_empty() {
+        fail Error.Config { detail: "missing Azure service principal credentials" }
+    }
+    let url = "https://login.microsoftonline.com/${creds.azure_tenant_id}/oauth2/v2.0/token"
+    let body = "grant_type=client_credentials&client_id=${url_encode(creds.azure_client_id)}&client_secret=${url_encode(creds.azure_client_secret)}&scope=https%3A%2F%2Fmanagement.azure.com%2F.default"
+    let reply = netffi.Transport.request("POST", url, "Content-Type: application/x-www-form-urlencoded", body, 15_000) catch {
+        _ => fail Error.Http { status: 0, detail: "failed to reach Azure AD token endpoint" }
+    }
+    if reply.status < 200 || reply.status >= 300 {
+        fail Error.Http { status: reply.status, detail: reply.body }
+    }
+    let b = std.bytes.of_str(reply.body)
+    let c = std.json.Cursor.new(b.view_of())
+    let f = c.field("access_token") catch {
+        _ => fail Error.Parse { detail: "missing access_token in Azure OAuth response" }
+    }
+    f.as_str() catch {
+        _ => fail Error.Parse { detail: "invalid access_token string" }
+    }
+}
+
+/// Builds the Azure ARM VM JSON payload using Spot + free local NVMe Ephemeral OS Disk + valid SSH key + 2020-11-01 network API version.
+pub fn build_azure_vm_payload(creds: CloudCredentials, spec: LaunchSpec) -> str fails { Error } {
+    if creds.azure_ssh_public_key.is_empty() {
+        fail Error.Config { detail: "missing AZURE_SSH_PUBLIC_KEY required when disablePasswordAuthentication is true" }
+    }
+    let script = build_cloud_init_script(spec)
+    let script_b = std.bytes.of_str(script)
+    let custom_data_b64 = netffi.base64_encode(script_b.view_of())
+    let ssh_key_json = std.json.encode(creds.azure_ssh_public_key)
+    let repo_json = std.json.encode(spec.repo)
+    let runner_id_json = std.json.encode(spec.runner_id)
+    let priority_line = if spec.pool.spot {
+        "\"priority\":\"Spot\",\"evictionPolicy\":\"Delete\",\"billingProfile\":{\"maxPrice\":-1},"
+    } else {
+        ""
+    }
+    let vmss_block = if creds.azure_vmss_id.is_empty() {
+        ""
+    } else {
+        "\"virtualMachineScaleSet\":{\"id\":${std.json.encode(creds.azure_vmss_id)}},"
+    }
+    let img_ref = if creds.azure_gallery_image_id.is_empty() {
+        "\"publisher\":\"Canonical\",\"offer\":\"ubuntu-24_04-lts\",\"sku\":\"server\",\"version\":\"latest\""
+    } else {
+        "\"id\":${std.json.encode(creds.azure_gallery_image_id)}"
+    }
+    """
+{"location":${std.json.encode(spec.pool.cloud_region)},"tags":{"ichor":"true","ichor_runner_id":$runner_id_json,"ichor_repo":$repo_json},"properties":{$priority_line$vmss_block"hardwareProfile":{"vmSize":${std.json.encode(spec.pool.instance_type)}},"storageProfile":{"imageReference":{$img_ref},"osDisk":{"createOption":"FromImage","caching":"ReadOnly","diffDiskSettings":{"option":"Local","placement":"NvmeDisk"},"deleteOption":"Delete"}},"osProfile":{"computerName":${std.json.encode(spec.runner_name)},"adminUsername":"ichor","customData":"$custom_data_b64","linuxConfiguration":{"disablePasswordAuthentication":true,"ssh":{"publicKeys":[{"path":"/home/ichor/.ssh/authorized_keys","keyData":$ssh_key_json}]}}},"networkProfile":{"networkApiVersion":"2020-11-01","networkInterfaceConfigurations":[{"name":${std.json.encode("nic-${spec.runner_name}")},"properties":{"primary":true,"deleteOption":"Delete","ipConfigurations":[{"name":"ipcfg","properties":{"primary":true,"subnet":{"id":${std.json.encode(creds.azure_subnet_id)}},"publicIPAddressConfiguration":{"name":${std.json.encode("pip-${spec.runner_name}")},"properties":{"deleteOption":"Delete","publicIPAllocationMethod":"Static"},"sku":{"name":"Standard"}}}}]}}]}}}
+"""
+}
+
+/// Launches an ephemeral Azure Spot VM (with free local NVMe Ephemeral OS disk) via ARM REST API.
+pub fn launch_azure_vm(creds: CloudCredentials, bearer_token: str, spec: LaunchSpec) -> LaunchResult needs { netffi.Transport } fails { Error } {
+    if creds.azure_subscription_id.is_empty() {
+        fail Error.Config { detail: "missing AZURE_SUBSCRIPTION_ID" }
+    }
+    let vm_name = spec.runner_name.clone()
+    let url = "https://management.azure.com/subscriptions/${creds.azure_subscription_id}/resourceGroups/${creds.azure_resource_group}/providers/Microsoft.Compute/virtualMachines/$vm_name?api-version=2024-07-01"
+    let payload = build_azure_vm_payload(creds, spec)?
+    let hdrs = "Authorization: Bearer $bearer_token\nContent-Type: application/json"
+    let reply = netffi.Transport.request("PUT", url, hdrs, payload, 25_000) catch {
+        _ => fail Error.Http { status: 0, detail: "Azure ARM VM PUT request failed" }
+    }
+    if reply.status < 200 || reply.status >= 300 {
+        fail Error.Http { status: reply.status, detail: reply.body }
+    }
+    LaunchResult {
+        external_id: vm_name,
+        target_note: "azure:${spec.pool.cloud_region}:${spec.pool.instance_type}",
+    }
+}
+
+/// Deletes an ephemeral Azure VM. Returns true if confirmed gone (200/204/404), false if async 202 (caller retries/re-checks).
+pub fn delete_azure_vm(creds: CloudCredentials, bearer_token: str, vm_name: str) -> bool needs { netffi.Transport } fails { Error } {
+    if creds.azure_subscription_id.is_empty() || vm_name.is_empty() { return true }
+    let url = "https://management.azure.com/subscriptions/${creds.azure_subscription_id}/resourceGroups/${creds.azure_resource_group}/providers/Microsoft.Compute/virtualMachines/$vm_name?forceDeletion=true&api-version=2024-07-01"
+    let hdrs = "Authorization: Bearer $bearer_token"
+    let reply = netffi.Transport.request("DELETE", url, hdrs, "", 20_000) catch {
+        _ => fail Error.Http { status: 0, detail: "Azure ARM VM DELETE failed" }
+    }
+    if reply.status == 200 || reply.status == 204 || reply.status == 404 {
+        return true
+    }
+    if reply.status == 202 {
+        return false
+    }
+    fail Error.Http { status: reply.status, detail: reply.body }
+}
+
+/// Fetches live Azure Linux Spot price (in USD micros/hr) from Microsoft's public Retail Prices API.
+pub fn fetch_azure_live_spot_micros(cloud_region: str, sku_name: str) -> Option<u64> needs { netffi.Transport } fails { Error } {
+    let filter = "armRegionName eq '$cloud_region' and serviceName eq 'Virtual Machines' and priceType eq 'Consumption' and armSkuName eq '$sku_name'"
+    let url = "https://prices.azure.com/api/retail/prices?$$filter=${url_encode(filter)}"
+    let reply = netffi.Transport.request("GET", url, "Accept: application/json", "", 15_000) catch {
+        _ => fail Error.Http { status: 0, detail: "failed to reach Azure Retail Prices API" }
+    }
+    if reply.status != 200 {
+        return .None
+    }
+    let b = std.bytes.of_str(reply.body)
+    let root = std.json.Cursor.new(b.view_of())
+    let items_res = try root.field("Items")
+    let .Ok(arr) = items_res else { return .None }
+    let best: Option<u64> = .None
+    for i in 0..200u64 {
+        let item = arr.index(i) catch { _ => break }
+        let prod = read_cursor_str(item, "productName") ?? ""
+        let meter = read_cursor_str(item, "meterName") ?? ""
+        if !prod.contains("Windows") && meter.contains("Spot") {
+            if (try item.field("retailPrice")) is .Ok(pf) {
+                if (try pf.as_f64()) is .Ok(price_usd) && price_usd > 0.0 {
+                    let micros = (price_usd * 1_000_000.0).to_u64()
+                    match best {
+                        .None => best = .Some(micros)
+                        .Some(prev) if micros < prev => best = .Some(micros)
+                        _ => ()
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn read_cursor_str(c: std.json.Cursor, name: str) -> Option<str> {
+    c.opt_str(name) catch { _ => .None }
+}

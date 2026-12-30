@@ -1,0 +1,28 @@
+Workspace {
+    members: [
+        "pkg/netffi",
+        "pkg/core",
+        "pkg/github",
+        "pkg/providers",
+        "pkg/cache",
+        "pkg/images",
+        "pkg/forge_ci",
+        "pkg/forge",
+        "pkg/forge_http",
+        "pkg/forge_cr",
+        "pkg/forge_api",
+        "pkg/ci_control",
+        "pkg/ci_lang",
+        "pkg/ci_exec",
+        "pkg/ci_reviewer",
+        "pkg/ci_graph",
+        "pkg/portal",
+        "app/ichor",
+        "app/ichor-agent"
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

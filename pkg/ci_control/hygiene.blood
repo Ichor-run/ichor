@@ -1,0 +1,224 @@
+namespace ci_control
+
+priv fn test_start(code: str) -> bool {
+    code.starts_with("def test") || code.starts_with("async def test") ||
+        code.starts_with("test(") || code.starts_with("it(") || code.starts_with("test \"") ||
+        code.starts_with("func Test") || code.starts_with("func test") || code.starts_with("@Test func ") ||
+        code.starts_with("fn test") || code.starts_with("async fn test") || code.starts_with("function test") ||
+        code.starts_with("test.each(") || code.starts_with("it.each(")
+}
+
+priv fn expression_end(code: str, start: u64, separator: u8) -> u64 {
+    let depth: i64 = 0
+    for i in start..code.len() {
+        let b = code.byte(i)
+        if depth == 0 && b == separator { return i }
+        if b == '(' || b == '[' || b == '{' { depth += 1 }
+        if b == ')' || b == ']' || b == '}' { depth -= 1 }
+    }
+    code.len()
+}
+
+priv fn literal(value: str) -> bool {
+    match value {
+        "true" | "false" | "True" | "False" | "nil" | "null" | "None" | "undefined" => return true
+        _ => {}
+    }
+    if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+        return !value[1..value.len() - 1].contains("\"")
+    }
+    let _ = std.num.parse_f64(value) ?? return false
+    true
+}
+
+priv fn trivial_expression(expression: str) -> bool {
+    let value = expression.trim()
+    if value.starts_with("not ") { value = value[4..value.len()].trim() }
+    value = value.replace(" ", "").replace("\t", "")
+    while value.starts_with("(") && expression_end(value, 1, ')') == value.len() - 1 {
+        value = value[1..value.len() - 1].clone()
+    }
+    for op in ["===", "!==", "==", "!="] {
+        if !value.contains(op) { continue }
+        let parts = value.split(op)
+        return parts.len() == 2 && !parts[0].is_empty() &&
+            (parts[0] == parts[1] || (literal(parts[0]) && literal(parts[1])))
+    }
+    literal(value)
+}
+
+priv fn same_value(left: str, right: str) -> bool {
+    !left.is_empty() && left.replace(" ", "").replace("\t", "") == right.replace(" ", "").replace("\t", "")
+}
+
+priv fn trivial_equality(args: str, go_helper: bool) -> bool {
+    let start: u64 = 0
+    let comma = expression_end(args, start, ',')
+    if comma == args.len() { return trivial_expression(args) }
+    let end = expression_end(args, comma + 1, ',')
+    if go_helper && end + 1 < args.len() {
+        start = comma + 1
+        comma = end
+        end = expression_end(args, comma + 1, ',')
+    }
+    let left = args[start..comma]
+    let right = args[comma + 1..end]
+    same_value(left, right) || (trivial_expression(left) && trivial_expression(right))
+}
+
+priv fn trivial_arguments(args: str) -> bool {
+    let start: u64 = 0
+    while start < args.len() {
+        let end = expression_end(args, start, ',')
+        if !trivial_expression(args[start..end]) { return false }
+        start = end + 1
+    }
+    !args.is_empty()
+}
+
+priv fn failure_call(name: str) -> bool {
+    if name.starts_with("t.Fatal") || name.starts_with("t.Error") || name == "XCTFail" { return true }
+    match last_segment(name) {
+        "fail" | "Fail" | "assertions" => true
+        _ => false
+    }
+}
+
+priv fn trivial_call(code: str, call: Call) -> bool {
+    let end = expression_end(code, call.open + 1, ')')
+    if end == code.len() { return false }
+    let args = code[call.open + 1..end].trim()
+    if call.name == "expect.assertions" { return args == "0" }
+    if failure_call(call.name) { return false }
+    match last_segment(call.name) {
+        "assertEqual" | "assertEquals" | "XCTAssertEqual" | "assert_eq!" | "Equal" | "equal" | "strictEqual" => {
+            return trivial_equality(args, call.name == "assert.Equal" || call.name == "require.Equal")
+        }
+        _ => {}
+    }
+    if call.name.starts_with("require.") ||
+        (call.name.starts_with("assert.") && call.name.len() > 7 && std.text.is_ascii_upper(call.name.byte(7))) {
+        if args.starts_with("t,") || args.starts_with("b,") { args = args[2..args.len()].trim() }
+    }
+    if call.name == "expect" {
+        let rest = code[end + 1..code.len()].trim()
+        if rest.starts_with(".") {
+            let open = rest.find("(") ?? return false
+            let close = expression_end(rest, open + 1, ')')
+            if close == rest.len() { return false }
+            let expected = rest[open + 1..close].trim()
+            match last_segment(rest[0..open].trim()) {
+                "toBe" | "toEqual" | "toStrictEqual" | "equal" | "eql" => if same_value(args, expected) { return true }
+                _ => {}
+            }
+            if !expected.is_empty() && !trivial_arguments(expected) { return false }
+        }
+    }
+    trivial_arguments(args)
+}
+
+priv fn assertion_call(name: str) -> bool {
+    name == "assert" || name == "assert!" || name == "assert_eq!" || name == "assert_ne!" ||
+        name.starts_with("assert.") || name.contains(".assert") ||
+        (name.starts_with("assert") && name.len() > 6 && std.text.is_ascii_upper(name.byte(6))) ||
+        name == "expect" || name == "#expect" || name == "#require" || name.starts_with("expect.") ||
+        name.starts_with("XCTAssert") || name.starts_with("require.") || name == "pytest.raises" || failure_call(name)
+}
+
+@derive(Copy)
+priv struct AssertionCounts {
+    real: i64 = 0
+    trivial: i64 = 0
+}
+
+priv fn assertion_counts(line: str) -> AssertionCounts {
+    let counts = AssertionCounts {}
+    for part in line.split(";") {
+        let code = part.trim()
+        if code.starts_with("assert ") || code.starts_with("assert\t") {
+            let end = expression_end(code, 7, ',')
+            if trivial_expression(code[7..end]) {
+                counts.trivial += 1
+            } else {
+                counts.real += 1
+            }
+            continue
+        }
+        for call in calls(code) {
+            if !assertion_call(call.name) { continue }
+            if trivial_call(code, call) { counts.trivial += 1 } else { counts.real += 1 }
+        }
+    }
+    counts
+}
+
+priv fn mock_factory(name: str) -> bool {
+    if name == "jest.fn" || name == "vi.fn" || name == "monkeypatch.setattr" { return true }
+    let parts = name.split(".")
+    match parts[parts.len() - 1] {
+        "patch" | "mock" | "spyOn" | "stub" | "create_autospec" | "MagicMock" | "AsyncMock" | "Mock" => true
+        "object" | "dict" | "multiple" => parts.len() > 1 && parts[parts.len() - 2] == "patch"
+        _ => false
+    }
+}
+
+priv fn mock_count(code: str) -> i64 {
+    let total: i64 = 0
+    for call in calls(code) {
+        if mock_factory(call.name) { total += 1 }
+    }
+    total
+}
+
+priv fn inspect_tests(mut r: TestHygieneResult, file: DiffFile) {
+    let needs_assertion = false
+    let annotation = false
+    let indent: u64 = 0
+    let delimiter = ""
+    for line in file.lines {
+        if line.kind == '-' { continue }
+        if line.kind == '@' { delimiter = "" }
+        let source = source_line(line.text, file, mut delimiter)
+        let code = source.code.trim()
+        let starts = test_start(code) || (annotation && (code.starts_with("fn ") || code.starts_with("async fn ")))
+        let offset = source.code.find(code) ?? 0
+        let ends = !code.is_empty() && offset <= indent && (code.starts_with("}") || code.starts_with("def ") || code.starts_with("fn "))
+        if starts || line.kind == '@' || ends {
+            if needs_assertion { r.assertion_free += 1 }
+            needs_assertion = starts && line.kind == '+'
+            indent = offset
+        }
+        annotation = code == "#[test]" || code == "#[tokio::test]"
+        let counts = assertion_counts(code)
+        if counts.real > 0 { needs_assertion = false }
+        if line.kind != '+' { continue }
+        r.test_lines += 1
+        r.mock_additions += mock_count(code)
+        r.tautologies += counts.trivial
+    }
+    if needs_assertion { r.assertion_free += 1 }
+}
+
+pub fn audit_diff_test_hygiene(unified_diff: str, max_test_to_prod_ratio_x10: i64, max_mock_additions: i64) -> TestHygieneResult {
+    let r = TestHygieneResult {}
+    for file in diff_files(unified_diff) {
+        if file.is_test {
+            inspect_tests(mut r, file)
+        } else {
+            for line in file.lines {
+                if line.kind == '+' { r.prod_lines += 1 }
+            }
+        }
+    }
+    if r.prod_lines == 0 && r.test_lines > 500 {
+        r.reasons.push("${r.test_lines} standalone test lines exceed 500")
+    }
+    if r.prod_lines > 0 && r.test_lines * 10 > max_test_to_prod_ratio_x10 * r.prod_lines {
+        r.reasons.push("${r.test_lines} test lines for ${r.prod_lines} production lines")
+    }
+    if r.mock_additions > max_mock_additions { r.reasons.push("${r.mock_additions} mock or stub additions exceed $max_mock_additions") }
+    if r.assertion_free > 0 { r.reasons.push("${r.assertion_free} tests without assertions") }
+    if r.tautologies > 0 { r.reasons.push("${r.tautologies} trivial assertions") }
+    r.flagged = !r.reasons.is_empty()
+    r
+}

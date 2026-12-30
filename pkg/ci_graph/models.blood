@@ -1,0 +1,83 @@
+namespace ci_graph
+
+@derive(std.Show)
+pub enum Error {
+    Db { detail: str }
+    Invalid { detail: str }
+}
+
+@derive(std.Json)
+pub struct GraphNode {
+    pub id: i64 = 0
+    pub repo_id: str = ""
+    pub lang_tier: i64 = 1
+    pub adapter: str = ""
+    pub kind: str = "symbol"
+    pub name: str = ""
+    pub file_path: str = ""
+    pub content_digest: str = ""
+    pub is_pure: bool = false
+    pub sig64: u64 = 0
+    pub updated_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct GraphEdge {
+    pub id: i64 = 0
+    pub repo_id: str = ""
+    pub from_node_id: i64 = 0
+    pub to_node_id: i64 = 0
+    pub kind: str = "calls"
+}
+
+@derive(std.Json)
+pub struct VerdictCert {
+    pub id: i64 = 0
+    pub repo_id: str = ""
+    pub check_id: i64 = 0
+    pub target_id: str = ""
+    pub env_hash: str = ""
+    pub input_digest: str = ""
+    pub policy_version: i64 = 1
+    pub epsilon: i64 = 0
+    pub outcome: str = ""
+    pub duration_ms: i64 = 0
+    pub tree_sha: str = ""
+    pub created_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct CanaryReport {
+    pub id: i64 = 0
+    pub repo_id: str = ""
+    pub tree_sha: str = ""
+    pub total_checked: i64 = 0
+    pub mismatches: i64 = 0
+    pub disabled_adapters_json: str = "[]"
+    pub details_json: str = "[]"
+    pub created_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct ImpactQueryResult {
+    pub repo_id: str = ""
+    pub tier: i64 = 2
+    pub affected_nodes: Vec<str> = []
+    pub affected_tests: Vec<str> = []
+    pub reusable_certs: Vec<VerdictCert> = []
+    pub must_run_tests: Vec<str> = []
+    pub collision_sigs_u64: Vec<u64> = []
+    pub widened_full_suite: bool = false
+    pub reason: str = ""
+}
+
+@derive(std.Json)
+pub struct GraphStats {
+    pub repo_id: str = ""
+    pub node_count: i64 = 0
+    pub edge_count: i64 = 0
+    pub cert_count: i64 = 0
+    pub active_epsilon: i64 = 0
+    pub reuse_disabled: bool = false
+    pub last_canary_mismatches: i64 = 0
+}

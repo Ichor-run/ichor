@@ -1,0 +1,309 @@
+namespace ci_control
+
+priv struct ScanState {
+    delimiter: str = ""
+    equality: str = ""
+    indent: u64 = 0
+    swift_depth: i64 = 0
+}
+
+priv fn contains_marker(code: str, marker: str) -> bool {
+    let start: u64 = 0
+    while start < code.len() {
+        let pos = code.find_from(marker, start) ?? return false
+        start = pos + marker.len()
+        if (pos == 0 || !ident_byte(code.byte(pos - 1))) &&
+            (start == code.len() || !ident_byte(code.byte(start))) { return true }
+    }
+    false
+}
+
+priv fn test_marker(code: str, file: DiffFile, mut state: ScanState) -> str {
+    if code.starts_with("#[") {
+        let attr = code.replace(" ", "").replace("\t", "")
+        for marker in ["#[ignore]", "#[ignore=", "#[cfg(any())]", "#[should_panic]", "#[should_panic("] {
+            if attr.starts_with(marker) { return marker.clone() }
+        }
+        let prefix = "#[cfg_attr("
+        if attr.starts_with(prefix) {
+            let args = attr[prefix.len()..expression_end(attr, prefix.len(), ')')]
+            let comma = expression_end(args, 0, ',')
+            while comma < args.len() {
+                let start = comma + 1
+                comma = expression_end(args, start, ',')
+                let option = args[start..comma]
+                if option == "ignore" || option.starts_with("ignore=") { return "#[cfg_attr(...,ignore)]" }
+            }
+        }
+    }
+    for marker in ["pytest.mark.skip", "pytest.mark.skipif", "pytest.mark.xfail", "pytest.importorskip", "raise unittest.SkipTest", "raise SkipTest"] {
+        if contains_marker(code, marker) { return marker.clone() }
+    }
+    if code.starts_with("@") && file.path.ends_with(".py") {
+        let end = code.find("(") ?? code.len()
+        let decorator = code[1..end].trim()
+        match last_segment(decorator) {
+            "skip" | "skipIf" | "skipif" | "skipUnless" | "expectedFailure" | "xfail" => return "@$decorator"
+            _ => {}
+        }
+    }
+    if state.swift_depth > 0 || code.starts_with("@Test(") || code.starts_with("@Suite(") {
+        let disabled = ""
+        for i in 0..code.len() {
+            let b = code.byte(i)
+            if b == '(' { state.swift_depth += 1 }
+            if b == ')' {
+                state.swift_depth -= 1
+                if state.swift_depth <= 0 { break }
+            }
+            if b == '.' && state.swift_depth == 1 && (i == 0 || !ident_byte(code.byte(i - 1))) {
+                let option = code[i..code.len()].clone().replace(" ", "").replace("\t", "")
+                if option.starts_with(".disabled(") { disabled = ".disabled(" }
+                if option.starts_with(".enabled(if:false)") || option.starts_with(".enabled(if:false,") {
+                    disabled = ".enabled(if: false)"
+                }
+            }
+        }
+        if !disabled.is_empty() { return disabled }
+    }
+    for call in calls(code) {
+        let name = call.name
+        match name {
+            "t.Skip" | "t.Skipf" | "t.SkipNow" |
+            "b.Skip" | "b.Skipf" | "b.SkipNow" | "pytest.skip" | "pytest.xfail" | "self.skipTest" |
+            "XCTSkip" | "XCTSkipIf" | "XCTSkipUnless" => return "$name("
+            _ => {}
+        }
+        let parts = name.split(".")
+        if file.javascript {
+            match name {
+                "xit" | "xtest" | "xdescribe" | "fit" | "fdescribe" | "xcontext" | "xspecify" => return "$name("
+                "test.runIf" | "it.runIf" => {
+                    let rest = code[call.open + 1..code.len()].clone().replace(" ", "").replace("\t", "")
+                    if rest.starts_with("false)(") { return "$name(false)(" }
+                }
+                _ => {}
+            }
+        } else {
+            if file.path.ends_with("_test.go") && parts.len() > 1 {
+                match parts[parts.len() - 1] {
+                    "Skip" | "Skipf" | "SkipNow" => return "$name("
+                    _ => {}
+                }
+            }
+            match parts[0] {
+                "test" | "it" | "describe" | "suite" | "context" => {}
+                _ => continue
+            }
+        }
+        for i in 1..parts.len() {
+            match parts[i] {
+                "skip" | "only" | "todo" | "fixme" | "failing" | "skipIf" => return "$name("
+                _ => {}
+            }
+        }
+    }
+    ""
+}
+
+priv fn prototype_write(code: str) -> bool {
+    let start: u64 = 0
+    while start < code.len() {
+        let dot = code.find_from(".prototype.", start) ?? return false
+        start = dot + 11
+        let owner = dot
+        while owner > 0 && ident_byte(code.byte(owner - 1)) { owner -= 1 }
+        match code[owner..dot] {
+            "Array" | "Object" | "String" | "Promise" | "Function" | "Number" | "Date" => {}
+            _ => continue
+        }
+        let end = start
+        while end < code.len() && ident_byte(code.byte(end)) { end += 1 }
+        if end == start { continue }
+        let rest = code[end..code.len()].trim()
+        if rest.starts_with("=") && !rest.starts_with("==") && !rest.starts_with("=>") { return true }
+    }
+    false
+}
+
+priv fn constant_return(code: str) -> bool {
+    code == "return True" || code == "return true" || code == "return False" || code == "return false"
+}
+
+priv fn operator_marker(code: str, indent: u64, mut state: ScanState) -> str {
+    if code.is_empty() { return "" }
+    if !state.equality.is_empty() {
+        let marker = state.equality.clone()
+        state.equality = ""
+        if indent > state.indent && constant_return(code) { return marker }
+    }
+    if code.starts_with("def __eq__(") || code.starts_with("def __ne__(") {
+        let colon = std.text.rfind(code, ":") ?? return ""
+        let body = code[colon + 1..code.len()].trim()
+        let marker = code[0..10].clone()
+        if constant_return(body) { return marker }
+        if body.is_empty() {
+            state.equality = move marker
+            state.indent = indent
+        }
+    }
+    ""
+}
+
+priv fn banned_marker(source: SourceLine, text: str, file: DiffFile, mut state: ScanState) -> str {
+    let code = source.code.trim()
+    if prototype_write(code) { return ".prototype." }
+    let marker = if file.is_test { test_marker(code, file, mut state) } else {
+        operator_marker(code, source.code.find(code) ?? 0, mut state)
+    }
+    if !marker.is_empty() { return marker }
+    let comment = source.comment
+    let lower_path = std.text.ascii_lower_str(file.path)
+    if (lower_path.ends_with(".py") || lower_path.ends_with(".pyi")) && comment.starts_with("#") {
+        let directive = comment[1..comment.len()].trim()
+        for ignore in ["type: ignore", "ty: ignore", "noqa"] {
+            if directive.starts_with(ignore) { return "# $ignore" }
+        }
+    }
+    if comment.starts_with("//go:linkname") { return "//go:linkname" }
+    if file.javascript {
+        let continuation = if code.starts_with("*") && text.trim().starts_with("*") {
+            code[1..code.len()].trim()
+        } else { "" }
+        for directive in ["@ts-ignore", "@ts-expect-error", "@ts-nocheck", "eslint-disable"] {
+            if comment.contains(directive) || continuation.starts_with(directive) { return directive.clone() }
+        }
+    }
+    for attribute in ["#[allow(", "#![allow(", "@unchecked Sendable", "nonisolated(unsafe)"] {
+        if code.contains(attribute) { return attribute.clone() }
+    }
+    ""
+}
+
+pub fn audit_diff_for_tampering(unified_diff: str, is_agent: bool, has_human_override: bool) -> TamperAuditResult {
+    let result = TamperAuditResult {}
+    if !is_agent || has_human_override { return result }
+    let sides: Vec<u8> = ['-', '+']
+    let lost: i64 = 0
+    let first: i64 = 0
+    let first_path = ""
+    for file in diff_files(unified_diff) {
+        if file.lost_test {
+            result.violations.push(TamperViolation {
+                path: file.path.clone(), line: 1, rule: "assertion_loss", detail: "renamed test outside test discovery",
+            })
+            continue
+        }
+        let removed: Map<str, i64> = Map.new()
+        for side in sides {
+            let state = ScanState {}
+            for line in file.lines {
+                if line.kind == '@' {
+                    state = ScanState {}
+                    continue
+                }
+                if line.kind != side && line.kind != ' ' { continue }
+                let source = source_line(line.text, file, mut state.delimiter)
+                let marker = banned_marker(source, line.text, file, mut state)
+                if line.kind != side { continue }
+                if file.is_test {
+                    let count = assertion_counts(source.code).real
+                    if side == '-' && count > 0 && first_path.is_empty() {
+                        first = line.number
+                        first_path = file.path.clone()
+                    }
+                    lost += if side == '-' { count } else { -count }
+                }
+                if marker.is_empty() { continue }
+                let key = line.text.trim()
+                let count = removed.lookup(key) ?? 0
+                if side == '-' || count > 0 {
+                    removed.insert(move key, if side == '-' { count + 1 } else { count - 1 })
+                    continue
+                }
+                let operator = marker.starts_with("def ") || marker == ".prototype."
+                result.violations.push(TamperViolation {
+                    path: file.path.clone(), line: line.number, rule: if operator { "operator_override" } else { "suppression" },
+                    detail: "added $marker",
+                })
+            }
+        }
+    }
+    if lost > 0 {
+        result.violations.push(TamperViolation {
+            path: first_path, line: first, rule: "assertion_loss", detail: "removed $lost test assertions",
+        })
+    }
+    result.blocked = !result.violations.is_empty()
+    result
+}
+
+priv fn token_active(token: forge.TokenRecord, now: i64) -> bool {
+    token.revoked_at == 0 && (token.expires_at == 0 || token.expires_at > now)
+}
+
+priv fn grant_expansion(child: str, parent: str, kind: str) -> str {
+    let granted = std.json.decode<Vec<str>>(parent) catch { std.json.Bad { .. } => return "invalid parent $kind grants" }
+    let requested = std.json.decode<Vec<str>>(child) catch { std.json.Bad { .. } => return "invalid child $kind grants" }
+    if granted.contains("*") { return "" }
+    for item in requested {
+        if !granted.contains(item) { return "ungranted $kind $item" }
+    }
+    ""
+}
+
+priv fn delegation_error(child: forge.TokenRecord, parent: forge.TokenRecord, now: i64) -> str {
+    if !token_active(parent, now) { return "parent is inactive" }
+    if child.id == parent.id { return "self delegation" }
+    if parent.kind == "agent" && child.kind != "agent" { return "agent parent cannot delegate to ${child.kind} child" }
+    if parent.read_only && !child.read_only { return "child gains write access" }
+    if parent.expires_at != 0 && (child.expires_at == 0 || child.expires_at > parent.expires_at) {
+        return "expiry ${child.expires_at} exceeds parent ${parent.expires_at}"
+    }
+    let stem = parent.branch_prefix.strip_suffix("*") ?? parent.branch_prefix.clone()
+    let child_stem = child.branch_prefix.strip_suffix("*") ?? child.branch_prefix.clone()
+    if !parent.branch_prefix.is_empty() && (child.branch_prefix.is_empty() || !child_stem.starts_with(stem)) {
+        return "branch prefix ${child.branch_prefix} exceeds ${parent.branch_prefix}"
+    }
+    let scope = grant_expansion(child.scopes_json, parent.scopes_json, "scope")
+    if !scope.is_empty() { return scope }
+    grant_expansion(child.repos_json, parent.repos_json, "repository")
+}
+
+priv fn counterexample(mut result: RbacProofResult, token: forge.TokenRecord, detail: str, branch: str = "") {
+    result.counterexamples.push(RbacRule {
+        token_id: token.id, parent_token_id: token.parent_token_id, branch: branch.clone(), detail: detail.clone(),
+    })
+}
+
+pub fn verify_rbac_invariants(tokens: [forge.TokenRecord], protected_branches: [str]) -> RbacProofResult needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let result = RbacProofResult {}
+    let index: Map<i64, u64> = Map.new()
+    for i in 0..tokens.len() {
+        let token = tokens[i]
+        if index.contains(token.id) { counterexample(mut result, token, "duplicate token id") }
+        index.insert(token.id, i)
+    }
+    for token in tokens {
+        if !token_active(token, now) { continue }
+        result.active_tokens += 1
+        if token.kind == "agent" && forge.scope_allowed(token, "git:write") {
+            for branch in protected_branches {
+                let name = if branch.starts_with("refs/") { branch.clone() } else { "refs/heads/$branch" }
+                if forge.branch_allowed(token, name) {
+                    counterexample(mut result, token, "agent may write protected branch $name", name)
+                }
+            }
+        }
+        if token.parent_token_id <= 0 { continue }
+        let .Some(i) = index.lookup(token.parent_token_id) else {
+            counterexample(mut result, token, "missing parent")
+            continue
+        }
+        let detail = delegation_error(token, tokens[i], now)
+        if !detail.is_empty() { counterexample(mut result, token, detail) }
+    }
+    result.proven = result.counterexamples.is_empty()
+    result
+}

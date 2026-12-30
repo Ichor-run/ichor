@@ -1,0 +1,133 @@
+namespace forge
+
+@derive(std.Json)
+pub struct TokenSpec {
+    pub name: str
+    pub kind: str = "pat"
+    pub parent_token_id: i64 = 0
+    pub scopes_json: str = "[]"
+    pub repos_json: str = "[]"
+    pub branch_prefix: str = ""
+    pub read_only: bool = false
+    pub expires_at: i64 = 0
+}
+
+priv fn allowed(json: str, key: str) -> bool {
+    if key.is_empty() { return false }
+    let values = std.json.decode<Vec<str>>(json) catch { std.json.Bad { .. } => return false }
+    values.contains("*") || values.contains(key)
+}
+
+pub fn repo_allowed(tok: TokenRecord, repo_id: str) -> bool {
+    allowed(tok.repos_json, repo_id)
+}
+
+pub fn scope_allowed(tok: TokenRecord, scope: str) -> bool {
+    if tok.read_only && scope != "read" && !scope.ends_with(":read") && !scope.starts_with("read:") {
+        return false
+    }
+    allowed(tok.scopes_json, scope)
+}
+
+priv fn branch_stem(prefix: str) -> str {
+    if prefix.ends_with("*") { prefix[0..prefix.len() - 1].clone() } else { prefix.clone() }
+}
+
+pub fn branch_allowed(tok: TokenRecord, refname: str) -> bool {
+    if tok.read_only || !refname.starts_with("refs/") || refname.contains("..") || refname.contains("//") || refname.contains("\x00") { return false }
+    if tok.branch_prefix.is_empty() { return true }
+    let stem = branch_stem(tok.branch_prefix)
+    refname.starts_with("refs/heads/$stem") && refname.len() > 11
+}
+
+priv fn active(tok: TokenRecord, now: i64) -> bool {
+    tok.revoked_at == 0 && (tok.expires_at == 0 || tok.expires_at > now)
+}
+
+priv fn subset(values: Vec<str>, parent: str) -> bool {
+    let permitted = std.json.decode<Vec<str>>(parent) catch { std.json.Bad { .. } => return false }
+    if permitted.contains("*") { return true }
+    for item in values {
+        if !permitted.contains(item) { return false }
+    }
+    true
+}
+
+priv fn token_digest(key: str) -> str needs { netffi.RawNet } fails { Error } {
+    let data = std.bytes.of_str(key)
+    netffi.sha256_hex(data) catch { _ => fail Error.Io { detail: "cannot hash token" } }
+}
+
+pub fn mint_token(mut store: ForgeStore, spec: TokenSpec) -> (TokenRecord, str) needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { Error } {
+    if spec.kind != "pat" && spec.kind != "agent" { fail Error.Invalid { detail: "invalid token kind" } }
+    let stem = branch_stem(spec.branch_prefix)
+    if stem.contains("*") || stem.contains("..") || stem.starts_with("/") || stem.contains("\x00") {
+        fail Error.Invalid { detail: "invalid branch prefix" }
+    }
+    let scopes = std.json.decode<Vec<str>>(spec.scopes_json) catch { _ => fail Error.Invalid { detail: "invalid scopes" } }
+    let repos = std.json.decode<Vec<str>>(spec.repos_json) catch { _ => fail Error.Invalid { detail: "invalid repos" } }
+    let prefix = if spec.kind == "pat" { "ich_pat_" } else { "ich_agt_" }
+    let key = "$prefix${new_id()?}"
+    let hash = token_digest(key)?
+    store.begin()?
+    errdefer { let _ = try store.rollback() }
+    let now = now_seconds()
+    if spec.parent_token_id != 0 {
+        let .Some(parent) = store.get_token(spec.parent_token_id)? else { fail Error.Invalid { detail: "unknown parent" } }
+        if !active(parent, now) || (parent.kind == "agent" && spec.kind != "agent") ||
+            (parent.read_only && !spec.read_only) ||
+            (parent.expires_at != 0 && (spec.expires_at == 0 || spec.expires_at > parent.expires_at)) ||
+            (!parent.branch_prefix.is_empty() && (spec.branch_prefix.is_empty() || !stem.starts_with(branch_stem(parent.branch_prefix)))) ||
+            !subset(scopes, parent.scopes_json) || !subset(repos, parent.repos_json) {
+            fail Error.Invalid { detail: "child exceeds parent grants" }
+        }
+    }
+    let token = TokenRecord {
+        name: spec.name.clone(), kind: spec.kind.clone(), parent_token_id: spec.parent_token_id,
+        token_hash: hash, token_prefix: key[0..12].clone(), scopes_json: spec.scopes_json.clone(),
+        repos_json: spec.repos_json.clone(), branch_prefix: spec.branch_prefix.clone(),
+        read_only: spec.read_only, expires_at: spec.expires_at, created_at: now,
+    }
+    let id = store.create_token(token)?
+    token.id = id
+    store.commit()?
+    (token, key)
+}
+
+pub fn authenticate_token(mut store: ForgeStore, plaintext: str, repo_id: str, scope: str) -> Option<TokenRecord> needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { Error } {
+    if plaintext.len() != 40 || (!plaintext.starts_with("ich_pat_") && !plaintext.starts_with("ich_agt_")) { return .None }
+    let hash = token_digest(plaintext)?
+    store.begin()?
+    errdefer { let _ = try store.rollback() }
+    let now = now_seconds()
+    let .Some(token) = store.get_token_by_hash(hash)? else {
+        store.rollback()?
+        return .None
+    }
+    if !active(token, now) || !repo_allowed(token, repo_id) || !scope_allowed(token, scope) {
+        store.rollback()?
+        return .None
+    }
+    execute_sql(mut store, "UPDATE forge_tokens SET last_used_at=? WHERE id=?", [int_val(now), int_val(token.id)])?
+    store.commit()?
+    token.last_used_at = now
+    .Some(token)
+}
+
+pub fn revoke_token(mut store: ForgeStore, id: i64, cascade_children: bool) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    store.begin()?
+    errdefer { let _ = try store.rollback() }
+    let now = now_seconds()
+    let pending: Vec<i64> = [id]
+    let i: u64 = 0
+    while i < pending.len() {
+        let current = pending[i]
+        execute_sql(mut store, "UPDATE forge_tokens SET revoked_at=? WHERE id=? AND revoked_at=0", [int_val(now), int_val(current)])?
+        if cascade_children {
+            let children = query_rows(mut store, "SELECT id FROM forge_tokens WHERE parent_token_id=?", [int_val(current)])?
+            for row in 0..children.len() { pending.push(int_cell(children, row, 0)) }
+        }
+        i += 1
+    }
+    store.commit()?
+}

@@ -1,0 +1,135 @@
+namespace portal
+
+priv fn load_cr_row(mut s: forge.ForgeStore, repo: forge.Repo, cr: forge.ChangeRequest, rev_num: i64, now: i64)
+    -> CrRowView needs { std.sys.Fs } fails { forge.Error } {
+    let .Some(rev) = s.get_revision(cr.id, rev_num)? else { fail forge.Error.Invalid { detail: "Unknown revision" } }
+    let stack = ""
+    if cr.stack_parent_id > 0 {
+        if s.get_cr(cr.stack_parent_id)? is .Some(parent) { stack = "After #${parent.number}" }
+    }
+    let checks = s.list_check_runs(repo.id, rev.commit_sha)?
+    let passed: i64 = 0
+    let failed = false
+    for run in checks {
+        match run.state {
+            "success" | "passed" | "skipped" => passed += 1
+            "failed" | "failure" | "error" | "cancelled" => failed = true
+            _ => ()
+        }
+    }
+    let verdict = ""
+    for item in s.list_verdicts(cr.id)? {
+        if item.rev_num == rev_num && item.state != "comment" { verdict = item.state.clone() }
+    }
+    let ok = !checks.is_empty() && passed == checks.len().to_i64()
+    let state = if failed { "failed" } else if !checks.is_empty() && !ok { "running" }
+        else if verdict == "changes_requested" { "changes_requested" } else if ok { "ready" } else { "" }
+    if s.get_queue_entry(cr.id)? is .Some(entry) && entry.rev_num == rev_num {
+        if entry.state == "testing" { state = "testing" }
+        if entry.state == "queued" { state = "queued" }
+        if entry.state == "ejected" { state = "failed" }
+    }
+    if cr.state == "needs_spec_fix" { state = "needs_spec_fix" }
+    CrRowView {
+        hygiene_note: if hygiene_flagged(repo, rev.commit_sha) { "Test hygiene flagged. See CI flakes for details." } else { "" },
+        number: cr.number, rev_num, repo_slug: "${repo.owner}/${repo.name}", change_id: cr.change_id.clone(), stack_badge: stack,
+        title: cr.title.clone(), base_branch: cr.base_branch.clone(), head_branch: cr.head_branch.clone(),
+        author_kind: cr.author_kind.clone(), author_label: cr.author_label.clone(), files_changed: rev.files_changed,
+        insertions: rev.insertions, deletions: rev.deletions,
+        check_summary: if checks.is_empty() { "No checks" } else if failed { "Checks failed" } else { "$passed/${checks.len()} passed" },
+        check_ok: ok, verdict_summary: verdict, queue_state: state, state: cr.state.clone(), updated_ago: age_text(now, cr.updated_at),
+    }
+}
+
+priv fn triage_page(mut s: forge.ForgeStore, badges: RailBadges, repos: Vec<forge.Repo>, filter: str, now: i64, kind: str, flash: str)
+    -> http.Response needs { std.sys.Fs } fails { forge.Error } {
+    let rows: Vec<CrRowView> = []
+    let depth: i64 = 0
+    for repo in repos {
+        for entry in s.list_queue(repo.id)? {
+            if entry.state == "testing" || entry.state == "queued" { depth += 1 }
+        }
+        for cr in s.list_crs(repo.id)? {
+            let row = load_cr_row(mut s, repo, cr, cr.current_rev, now)?
+            let state = if row.queue_state.is_empty() || row.queue_state == "changes_requested" { "review" } else { row.queue_state.clone() }
+            if filter == "all" || (filter == "needs_spec_fix" && cr.state == filter) || (cr.state == "open" && (filter == state || (filter == "queued" && state == "testing"))) { rows.push(row) }
+        }
+    }
+    html_response(render_cr_triage_page(badges, filter, rows, depth, kind, flash))
+}
+
+priv fn change_page(mut s: forge.ForgeStore, repo: forge.Repo, cr: forge.ChangeRequest, badges: RailBadges, url: str,
+    q: Map<str, str>, now: i64, kind: str, flash: str) -> http.Response needs { std.sys.Fs, netffi.RawNet } fails { forge.Error } {
+    let num = form_i64(q, "rev", cr.current_rev)
+    let base = form_i64(q, "base_rev", 0)
+    let diff = forge_cr.compute_cr_diff(mut s, repo, cr.id, num, base, "") ?? return http.Response.status(404)
+    let row = load_cr_row(mut s, repo, cr, num, now)?
+    if base != 0 {
+        row.files_changed = diff.files.len().to_i64()
+        row.insertions = 0
+        row.deletions = 0
+        for file in diff.files {
+            row.insertions += file.insertions
+            row.deletions += file.deletions
+        }
+    }
+    let card = repo_card(mut s, repo, forge.list_branches(repo.disk_path)?, url, now)?
+    let checks: Vec<CrCheckView> = []
+    for run in s.list_check_runs(repo.id, diff.to_sha)? {
+        checks.push(CrCheckView { context: run.context.clone(), state: run.state.clone(),
+            duration_text: format_duration(nat(run.duration_ms) / 1000), summary: run.summary.clone(), log_tail: run.log_tail.clone() })
+    }
+    let comments: Vec<CrCommentView> = []
+    for item in s.list_comments(cr.id)? {
+        if item.rev_num != num { continue }
+        comments.push(CrCommentView { id: "${item.id}", actor_kind: item.actor_kind.clone(), actor_label: item.actor_label.clone(),
+            path: item.path.clone(), line_num: item.line_num, body: item.body.clone(), resolved: item.resolved, age: age_text(now, item.created_at) })
+    }
+    html_response(render_cr_detail_page(badges, card, row, num, cr.current_rev, base, diff.raw_unified, checks, comments, kind, flash))
+}
+
+priv fn change_action(mut s: forge.ForgeStore, cfg: PortalConfig, repo: forge.Repo, cr: forge.ChangeRequest, rid: u32, form: Map<str, str>, now: i64, actor_label: str)
+    -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { forge.Error } {
+    let root = "/repos/${repo.owner}/${repo.name}/crs/${cr.number}"
+    let rev = form_i64(form, "rev_num", cr.current_rev)
+    if cr.state != "open" && (rid == ROUTE_REVIEW || rid == ROUTE_COMMENT) {
+        return banner(cfg, root, "err", "Cannot review or comment on a ${cr.state} change request.")
+    }
+    if cr.state != "open" || rev != cr.current_rev { return banner(cfg, root, "err", "Change closed or revision out of date.") }
+    let body = form_get(form, "body", "").trim()
+    match rid {
+        ROUTE_APPROVE | ROUTE_REVIEW => {
+            let verdict = if rid == ROUTE_APPROVE { "approve" } else { form_get(form, "verdict", "comment") }
+            if verdict != "comment" && verdict != "approve" && verdict != "changes_requested" { return http.Response.status(400) }
+            let _ = forge_cr.submit_atomic_review(mut s, cr.id, forge_cr.AtomicReviewInput {
+                rev_num: rev, verdict_state: verdict, actor_label: actor_label.clone(), body,
+            })?
+            if rid == ROUTE_APPROVE {
+                let _ = forge_cr.enqueue_cr(mut s, repo, cr.id, actor_label) ?? return banner(cfg, root, "err", "Approved, but could not enqueue. Check for merge conflicts.")
+                return banner(cfg, "/crs", "ok", "Approved and queued.")
+            }
+        }
+        ROUTE_COMMENT => {
+            if body.is_empty() { return http.Response.status(400) }
+            let _ = s.create_comment(forge.CrComment {
+                cr_id: cr.id, rev_num: rev, path: form_get(form, "path", ""), side: "new", line_num: form_i64(form, "line_num", 0),
+                actor_label: actor_label.clone(), body, created_at: now,
+            })?
+        }
+        ROUTE_RESOLVE => {
+            let .Some(item) = s.get_comment(form_i64(form, "comment_id", 0))? else { return http.Response.status(404) }
+            if item.cr_id != cr.id { return http.Response.status(404) }
+            item.resolved = true
+            s.update_comment(item)?
+        }
+        ROUTE_CLOSE => {
+            if s.get_queue_entry(cr.id)? is .Some(entry) {
+                if entry.state == "testing" { return banner(cfg, root, "err", "Batch checks are still running.") }
+                if entry.state == "queued" { s.delete_queue_entry(entry.id)? }
+            }
+            s.update_cr(forge.ChangeRequest { state: "closed", updated_at: now, ..cr.clone() })?
+        }
+        _ => return http.Response.status(404)
+    }
+    banner(cfg, root, "ok", "Change updated.")
+}

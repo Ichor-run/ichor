@@ -1,0 +1,66 @@
+namespace forge_api
+
+pub fn strip_ansi(input: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    while from < input.len() {
+        let at = input.find_from("\x1b", from) ?? input.len()
+        out.push(input[from..at])
+        if at + 1 >= input.len() { break }
+        let kind = input.byte(at + 1)
+        from = at + 2
+        if kind == '[' {
+            while from < input.len() {
+                let b = input.byte(from)
+                if b < 32 || b > 126 { break }
+                from += 1
+                if b >= 64 { break }
+            }
+        } else if kind == ']' {
+            while from < input.len() {
+                let b = input.byte(from)
+                from += 1
+                if b == 7 { break }
+                if b == 27 && from < input.len() && input.byte(from) == '\\' {
+                    from += 1
+                    break
+                }
+            }
+        } else if kind < 32 || kind > 126 {
+            from -= 1
+        }
+    }
+    out
+}
+
+pub fn tail_lines(text: str, max_lines: u64) -> str {
+    let remaining = if max_lines == 0 { 150u64 } else { max_lines }
+    let i = text.len()
+    if i > 0 && text.byte(i - 1) == '\n' { i -= 1 }
+    while i > 0 {
+        i -= 1
+        if text.byte(i) == '\n' {
+            remaining -= 1
+            if remaining == 0 { return text[i + 1..text.len()].clone() }
+        }
+    }
+    text.clone()
+}
+
+pub fn write_check_log(logs_dir: str, repo_id: str, run_id: i64, raw_log: str) -> (str, str) needs { std.sys.Fs } {
+    let cached = tail_lines(strip_ansi(raw_log), 150)
+    if logs_dir.is_empty() || !forge.valid_slug(repo_id) || run_id <= 0 { return ("", cached) }
+    let dir = "$logs_dir/$repo_id"
+    let file = "$dir/$run_id.log"
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return ("", cached) }
+    std.sys.Fs.write_atomic(file, std.bytes.of_str(raw_log)) catch { std.sys.IoError { .. } => return ("", cached) }
+    (file, cached)
+}
+
+pub fn read_check_log_tail(log_path: str, cached_tail: str, tail_count: u64) -> str needs { std.sys.Fs } {
+    if !log_path.is_empty() {
+        let from_disk: Option<str> = try std.sys.Fs.read_text(log_path)
+        if from_disk is .Some(raw) { return tail_lines(strip_ansi(raw), tail_count) }
+    }
+    tail_lines(cached_tail, tail_count)
+}

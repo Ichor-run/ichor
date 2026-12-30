@@ -1,0 +1,164 @@
+namespace ci_control
+
+@derive(std.Show)
+pub enum Error {
+    Db { detail: str }
+    Invalid { detail: str }
+    Denied { detail: str }
+}
+
+@derive(std.Json)
+pub struct CiCheck {
+    pub id: i64 = 0
+    pub repo_id: str = ""
+    pub name: str = ""
+    pub lang_tier: i64 = 2
+    pub adapter: str = ""
+    pub owner: str = ""
+    pub tier: str = "fast"
+    pub command: str = ""
+    pub env_globs_json: str = "[]"
+    pub budget_ms: i64 = 0
+    pub critical_invariant: bool = false
+    pub enabled: bool = true
+    pub policy_version: i64 = 1
+    pub created_at: i64 = 0
+    pub updated_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct CiCheckChange {
+    pub id: i64 = 0
+    pub check_id: i64 = 0
+    pub repo_id: str = ""
+    pub proposer: str = ""
+    pub direction: str = "neutral"
+    pub rationale: str = ""
+    pub proposed_json: str = "{}"
+    pub approved_by: str = ""
+    pub state: str = "pending"
+    pub created_at: i64 = 0
+    pub decided_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct FaultEntry {
+    pub id: i64 = 0
+    pub check_id: i64 = 0
+    pub repo_id: str = ""
+    pub bad_sha: str = ""
+    pub good_sha: str = ""
+    pub catching_test: str = ""
+    pub severity: str = "sev3"
+    pub source: str = "prod_bug"
+    pub verified_k: i64 = 0
+    pub notes: str = ""
+    pub created_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct FlakeCase {
+    pub id: i64 = 0
+    pub check_id: i64 = 0
+    pub repo_id: str = ""
+    pub test_id: str = ""
+    pub error_sig: str = ""
+    pub first_seen: i64 = 0
+    pub last_seen: i64 = 0
+    pub onset_sha: str = ""
+    pub branch_count: i64 = 0
+    pub branches_json: str = "[]"
+    pub runs_on_tree: i64 = 0
+    pub fails_on_tree: i64 = 0
+    pub failure_rate_bps: i64 = 0
+    pub classification: str = "unknown"
+    pub owner: str = ""
+    pub state: str = "open"
+    pub sla_due_at: i64 = 0
+    pub fixed_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct TestObservation {
+    pub id: i64 = 0
+    pub repo_id: str = ""
+    pub test_id: str = ""
+    pub branch: str = ""
+    pub tree_sha: str = ""
+    pub passed: bool = false
+    pub duration_ms: i64 = 0
+    pub timeout_ms: i64 = 0
+    pub error_sig: str = ""
+    pub stack_frame: str = ""
+    pub host_id: str = ""
+    pub observed_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct CiReviewRecord {
+    pub id: i64 = 0
+    pub repo_id: str = ""
+    pub trigger_kind: str = "cross_branch_outbreak"
+    pub ref_id: str = ""
+    pub status: str = "open"
+    pub diagnosis_md: str = ""
+    pub proposed_action: str = ""
+    pub remedy_cr_id: i64 = 0
+    pub token_cost_micros: i64 = 0
+    pub decided_by: str = ""
+    pub created_at: i64 = 0
+    pub decided_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct TamperViolation {
+    pub path: str
+    pub line: i64
+    pub rule: str
+    pub detail: str
+}
+
+@derive(std.Json)
+pub struct TamperAuditResult {
+    pub blocked: bool = false
+    pub violations: Vec<TamperViolation> = []
+}
+
+@derive(std.Json)
+pub struct TestHygieneResult {
+    pub prod_lines: i64 = 0
+    pub test_lines: i64 = 0
+    pub mock_additions: i64 = 0
+    pub assertion_free: i64 = 0
+    pub tautologies: i64 = 0
+    pub flagged: bool = false
+    pub reasons: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct CheckRoiRow {
+    pub check_id: i64
+    pub repo_id: str
+    pub name: str
+    pub category: str
+    pub compute_mins: i64 = 0
+    pub fault_count: i64 = 0
+    pub flake_count: i64 = 0
+    pub flake_tax: i64 = 0
+    pub roi_score: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct RbacRule {
+    pub token_id: i64
+    pub parent_token_id: i64
+    pub branch: str = ""
+    pub detail: str
+}
+
+@derive(std.Json)
+pub struct RbacProofResult {
+    pub proven: bool = false
+    pub active_tokens: i64 = 0
+    pub counterexamples: Vec<RbacRule> = []
+}

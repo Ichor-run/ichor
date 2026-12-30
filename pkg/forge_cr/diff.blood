@@ -1,0 +1,151 @@
+namespace forge_cr
+
+@derive(std.Json)
+pub struct DiffLine {
+    pub kind: str
+    pub old_line: i64
+    pub new_line: i64
+    pub text: str
+}
+
+@derive(std.Json)
+pub struct DiffHunk {
+    pub hunk_id: str
+    pub header: str
+    pub old_start: i64
+    pub old_count: i64
+    pub new_start: i64
+    pub new_count: i64
+    pub lines: Vec<DiffLine>
+}
+
+@derive(std.Json)
+pub struct FileDiff {
+    pub old_path: str
+    pub new_path: str
+    pub status: str
+    pub insertions: i64 = 0
+    pub deletions: i64 = 0
+    pub hunks: Vec<DiffHunk> = []
+}
+
+@derive(std.Json)
+pub struct StructuredDiff {
+    pub from_sha: str
+    pub to_sha: str
+    pub files: Vec<FileDiff>
+    pub raw_unified: str
+}
+
+priv fn parse_files(raw: str) -> Vec<FileDiff> fails { forge.Error } {
+    let fields = raw.split("\x00")
+    let files: Vec<FileDiff> = []
+    let i: u64 = 0
+    while i < fields.len() {
+        let info = fields[i].split(" ")
+        if info.len() != 5 || i + 1 >= fields.len() { fail forge.Error.Git { detail: "invalid raw diff" } }
+        let code = info[4]
+        let old_path = fields[i + 1].clone()
+        i += 2
+        let new_path = old_path.clone()
+        let kind = "modified"
+        if code == "A" { kind = "added" }
+        if code == "D" { kind = "deleted" }
+        if code == "T" { kind = "type_changed" }
+        if code.starts_with("R") || code.starts_with("C") {
+            if i == fields.len() { fail forge.Error.Git { detail: "missing rename destination" } }
+            kind = if code.starts_with("R") { "renamed" } else { "copied" }
+            new_path = fields[i].clone()
+            i += 1
+        }
+        files.push(FileDiff { old_path, new_path, status: kind })
+    }
+    files
+}
+
+priv fn hunk_range(token: str) -> (i64, i64) fails { forge.Error } {
+    if token.len() < 2 { fail forge.Error.Git { detail: "missing hunk range" } }
+    let parts = token[1..token.len()].clone().split(",")
+    let start = std.num.parse_i64(parts[0]) catch { _ => fail forge.Error.Git { detail: "invalid hunk start" } }
+    let count: i64 = 1
+    if parts.len() == 2 {
+        count = std.num.parse_i64(parts[1]) catch { _ => fail forge.Error.Git { detail: "invalid hunk count" } }
+    }
+    (start, count)
+}
+
+priv fn parse_hunk(mut file: FileDiff, rows: [str], mut at: u64) needs { netffi.RawNet } fails { forge.Error } {
+    let header = rows[at].clone()
+    let parts = header.split(" ")
+    if parts.len() < 4 { fail forge.Error.Git { detail: "invalid hunk header" } }
+    let (old_start, old_count) = hunk_range(parts[1])?
+    let (new_start, new_count) = hunk_range(parts[2])?
+    let old = old_start
+    let new = new_start
+    let lines: Vec<DiffLine> = []
+    let key = file.old_path.clone()
+    key.push("\x00")
+    key.push(file.new_path)
+    key.push("\x00")
+    key.push(header)
+    at += 1
+    while at < rows.len() {
+        let row = rows[at]
+        if row.starts_with("@@ ") || row.starts_with("diff --git ") { break }
+        at += 1
+        key.push("\n")
+        key.push(row)
+        if row.starts_with("\\") || row.is_empty() { continue }
+        let add = row.starts_with("+")
+        let del = row.starts_with("-")
+        lines.push(DiffLine {
+            kind: if add { "add" } else if del { "del" } else { "ctx" },
+            old_line: if add { 0 } else { old }, new_line: if del { 0 } else { new },
+            text: row[1..row.len()].clone(),
+        })
+        if add { file.insertions += 1 } else { old += 1 }
+        if del { file.deletions += 1 } else { new += 1 }
+    }
+    if old - old_start != old_count || new - new_start != new_count {
+        fail forge.Error.Git { detail: "incomplete unified diff" }
+    }
+    let digest = netffi.sha256_hex(std.bytes.of_str(key)) catch { _ => fail forge.Error.Io { detail: "cannot hash hunk" } }
+    file.hunks.push(DiffHunk { hunk_id: digest[0..16].clone(), header, old_start, old_count, new_start, new_count, lines })
+}
+
+pub fn compute_cr_diff(mut store: forge.ForgeStore, repo: forge.Repo, cr_id: i64, rev_num: i64, base_rev: i64, file_filter: str) -> StructuredDiff needs { std.sys.Fs, netffi.RawNet } fails { forge.Error } {
+    let _ = repo_cr(mut store, repo, cr_id)?
+    let rev = revision(mut store, cr_id, rev_num)?
+    let from_sha = if base_rev == 0 { rev.base_sha.clone() } else { revision(mut store, cr_id, base_rev)?.commit_sha }
+    let to_sha = rev.commit_sha.clone()
+    let args: Vec<str> = [
+        "diff", "--raw", "-z", "--patch", "--unified=3", "--no-color", "--no-ext-diff", "--no-textconv",
+        from_sha.clone(), to_sha.clone(), "--",
+    ]
+    if !file_filter.is_empty() { args.push(file_filter.clone()) }
+    let output = git_text(repo, args, "")?
+    if output.is_empty() { return StructuredDiff { from_sha, to_sha, files: [], raw_unified: "" } }
+    let split = output.find("\x00\x00") catch { _ => fail forge.Error.Git { detail: "missing patch" } }
+    let files = parse_files(output[0..split].clone())?
+    let raw_unified = output[split + 2..output.len()].clone()
+    let rows = raw_unified.lines()
+    let at: u64 = 0
+    for file in mut files {
+        let patches: u64 = if file.status == "type_changed" { 2 } else { 1 }
+        for _ in 0..patches {
+            if at >= rows.len() || !rows[at].starts_with("diff --git ") {
+                fail forge.Error.Git { detail: "missing file patch" }
+            }
+            at += 1
+            while at < rows.len() && !rows[at].starts_with("diff --git ") {
+                if rows[at].starts_with("@@ ") { parse_hunk(mut file, rows, mut at)? } else { at += 1 }
+            }
+        }
+    }
+    if at != rows.len() { fail forge.Error.Git { detail: "unexpected file patch" } }
+    StructuredDiff { from_sha, to_sha, files, raw_unified }
+}
+
+pub fn diff_to_json(d: StructuredDiff) -> str {
+    std.json.encode(d)
+}

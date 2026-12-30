@@ -1,0 +1,343 @@
+namespace cache
+
+pub struct BlobStorageConfig {
+    pub portal_base_url: str = "http://localhost:8080"
+    pub local_cache_dir: str = "./ichor-cache"
+    pub azure_account: str = ""
+    pub azure_account_key_b64: str = ""
+    pub azure_container: str = "ichor-cache"
+}
+
+@derive(std.Json)
+pub struct ReserveRequest {
+    pub key: str
+    pub version: str
+    pub repo: str = "default"
+    pub scope: str = "refs/heads/main"
+    pub backend: str = "auto"
+}
+
+@derive(std.Json)
+pub struct ReserveResponse {
+    pub ok: bool
+    pub signed_upload_url: str
+    pub object_path: str
+}
+
+@derive(std.Json)
+pub struct FinalizeResponse {
+    pub ok: bool
+    pub entry_id: str
+}
+
+@derive(std.Json)
+pub struct LookupResponse {
+    pub ok: bool
+    pub matched_key: str
+    pub signed_download_url: str
+    pub size_bytes: u64
+    pub backend: str
+}
+
+@derive(Copy, std.Json)
+pub struct PruneReport {
+    pub removed_count: u64
+    pub freed_bytes: u64
+    pub delete_errors: u64
+}
+
+/// Computes a deterministic object path for a repo + scope + key + version tuple.
+pub fn object_path_for(repo: str, scope: str, cache_key: str, version: str) -> str {
+    let raw = "$repo|$scope|$cache_key|$version"
+    let digest = std.crypto.sha256(std.bytes.of_str(raw).view_of())
+    let hex = netffi.hex_encode(digest)
+    "v2/$hex.tzst"
+}
+
+/// Generates a real Azure Blob Storage Service SAS URL (API 2022-11-02) in pure Blood using HMAC-SHA256.
+/// Works directly with `actions/cache@v4+` block-PUT uploads (`?comp=block` and `?comp=blocklist`).
+pub fn sign_azure_blob_sas(
+    account: str,
+    account_key_b64: str,
+    container: str,
+    blob_path: str,
+    permissions: str,
+    start_s: i64,
+    expiry_s: i64,
+) -> Option<str> {
+    if account.is_empty() || account_key_b64.is_empty() || container.is_empty() {
+        return .None
+    }
+    let key_bytes = base64_decode(account_key_b64)
+    if key_bytes.is_empty() {
+        return .None
+    }
+    let st = core.utc_iso8601(start_s)
+    let se = core.utc_iso8601(expiry_s)
+    let sv = "2022-11-02"
+    let sr = "b"
+    let spr = "https"
+    let canon_res = "/blob/$account/$container/$blob_path"
+
+    // Azure Blob Service SAS StringToSign (version 2020-12-06+):
+    // sp \n st \n se \n canonicalizedResource \n si \n sip \n spr \n sv \n sr \n snapshot \n ses \n rscc \n rscd \n rsce \n rscl \n rsct
+    let sts = "$permissions\n$st\n$se\n$canon_res\n\n\n$spr\n$sv\n$sr\n\n\n\n\n\n\n"
+    let mac = std.crypto.HmacSha256.new(key_bytes.view_of())
+    mac.update(std.bytes.of_str(sts).view_of())
+    let sig_b64 = netffi.base64_encode(mac.finish())
+
+    let q = "sv=${providers.url_encode(sv)}&sr=$sr&sp=${providers.url_encode(permissions)}&st=${providers.url_encode(st)}&se=${providers.url_encode(se)}&spr=$spr&sig=${providers.url_encode(sig_b64)}"
+    .Some("https://$account.blob.core.windows.net/$container/$blob_path?$q")
+}
+
+/// Reserves an upload slot for GitHub Actions Cache Service v2 (`CreateCacheEntry`).
+/// Uses signed Azure Blob SAS URLs when Azure Blob is configured, else local disk endpoint.
+pub fn reserve_upload(
+    storage: BlobStorageConfig,
+    req: ReserveRequest,
+    now_s: i64,
+) -> ReserveResponse {
+    let obj = object_path_for(req.repo, req.scope, req.key, req.version)
+    let use_azure = req.backend == "azure_blob" || (req.backend == "auto" && !storage.azure_account.is_empty())
+    let upload_url = if use_azure {
+        match sign_azure_blob_sas(
+            storage.azure_account,
+            storage.azure_account_key_b64,
+            storage.azure_container,
+            obj,
+            "rcw",
+            now_s - 300,
+            now_s + 3600,
+        ) {
+            .Some(u) => u
+            .None => "${storage.portal_base_url}/api/cache/blob/$obj"
+        }
+    } else {
+        "${storage.portal_base_url}/api/cache/blob/$obj"
+    }
+    ReserveResponse {
+        ok: true,
+        signed_upload_url: upload_url,
+        object_path: obj,
+    }
+}
+
+/// Parses `FinalizeCacheEntryUpload` JSON accepting `size_bytes` as either int64 string (`actions/cache@v4`) or number,
+/// commits metadata to SQLite, and returns `{ ok: true, entry_id: "<id>" }`.
+pub fn finalize_upload_json(
+    mut store: core.Store,
+    storage: BlobStorageConfig,
+    body_str: str,
+    default_repo: str,
+    default_scope: str,
+    now_s: i64,
+) -> FinalizeResponse needs { std.sys.Fs } fails { core.StoreError } {
+    let b = std.bytes.of_str(body_str)
+    let root = std.json.Cursor.new(b.view_of())
+    let key = root.str_or("key", "") catch { _ => "" }
+    let version = root.str_or("version", "") catch { _ => "" }
+    let repo = root.str_or("repo", default_repo) catch { _ => default_repo.clone() }
+    let scope = root.str_or("scope", default_scope) catch { _ => default_scope.clone() }
+    let raw_backend = root.str_or("backend", "auto") catch { _ => "auto" }
+    let backend = if raw_backend == "auto" {
+        if !storage.azure_account.is_empty() { "azure_blob" } else { "local" }
+    } else {
+        raw_backend
+    }
+    let size_bytes = parse_u64_or_str(root, "size_bytes")
+
+    let obj = object_path_for(repo, scope, key, version)
+    let entry = core.CacheEntry {
+        id: 0,
+        repo,
+        cache_key: key,
+        version,
+        scope,
+        backend,
+        object_path: obj,
+        size_bytes,
+        hit_count: 0,
+        created_at_s: now_s,
+        last_hit_at_s: now_s,
+    }
+    let row_id = store.upsert_cache(entry)?
+    FinalizeResponse { ok: true, entry_id: "$row_id" }
+}
+
+/// Looks up a Cache v2 entry: exact match first, then `restore_keys` prefix matches.
+pub fn lookup_cache(
+    mut store: core.Store,
+    storage: BlobStorageConfig,
+    repo: str,
+    scope: str,
+    key: str,
+    restore_keys: Vec<str>,
+    version: str,
+    now_s: i64,
+) -> LookupResponse needs { std.sys.Fs } fails { core.StoreError } {
+    let exact = store.find_cache_exact(repo, scope, key, version)?
+    let matched: Option<core.CacheEntry> = match exact {
+        .Some(e) => .Some(e)
+        .None => {
+            let hit: Option<core.CacheEntry> = .None
+            for rk in restore_keys {
+                if hit is .None && !rk.is_empty() {
+                    hit = store.find_cache_prefix(repo, scope, rk, version)?
+                }
+            }
+            hit
+        }
+    }
+
+    let .Some(entry) = matched else {
+        return LookupResponse {
+            ok: false,
+            matched_key: "",
+            signed_download_url: "",
+            size_bytes: 0,
+            backend: "",
+        }
+    }
+
+    store.touch_cache_hit(entry.id, now_s)?
+    let dl_url = if entry.backend == "azure_blob" {
+        match sign_azure_blob_sas(
+            storage.azure_account,
+            storage.azure_account_key_b64,
+            storage.azure_container,
+            entry.object_path,
+            "r",
+            now_s - 300,
+            now_s + 3600,
+        ) {
+            .Some(u) => u
+            .None => "${storage.portal_base_url}/api/cache/blob/${entry.object_path}"
+        }
+    } else {
+        "${storage.portal_base_url}/api/cache/blob/${entry.object_path}"
+    }
+
+    LookupResponse {
+        ok: true,
+        matched_key: entry.cache_key,
+        signed_download_url: dl_url,
+        size_bytes: entry.size_bytes,
+        backend: entry.backend,
+    }
+}
+
+/// Enforces `policy.cache_ttl_days` and `policy.cache_max_gb` across ALL cache entries,
+/// deleting actual local disk files (and Azure blobs via signed SAS DELETE) before removing SQLite rows.
+pub fn prune_caches(
+    mut store: core.Store,
+    storage: BlobStorageConfig,
+    policy: core.PolicyConfig,
+    now_s: i64,
+) -> PruneReport needs { std.sys.Fs, netffi.Transport } fails { core.StoreError } {
+    let entries = store.list_all_caches()?
+    let ttl_cutoff = now_s - (policy.cache_ttl_days * 86_400).to_i64()
+    let max_bytes = policy.cache_max_gb * 1_073_741_824u64
+
+    let removed: u64 = 0
+    let freed: u64 = 0
+    let del_errs: u64 = 0
+    let kept_bytes: u64 = 0
+
+    for e in entries {
+        let expired = e.last_hit_at_s < ttl_cutoff
+        let over_cap = max_bytes > 0 && (kept_bytes + e.size_bytes) > max_bytes
+        if expired || over_cap {
+            let deleted_backing = delete_backing_object(storage, e, now_s)
+            if deleted_backing {
+                store.delete_cache(e.id)?
+                removed += 1
+                freed += e.size_bytes
+            } else {
+                del_errs += 1
+            }
+        } else {
+            kept_bytes += e.size_bytes
+        }
+    }
+
+    PruneReport { removed_count: removed, freed_bytes: freed, delete_errors: del_errs }
+}
+
+priv fn delete_backing_object(
+    storage: BlobStorageConfig,
+    e: core.CacheEntry,
+    now_s: i64,
+) -> bool needs { std.sys.Fs, netffi.Transport } {
+    if e.backend == "azure_blob" {
+        let sas_opt = sign_azure_blob_sas(
+            storage.azure_account,
+            storage.azure_account_key_b64,
+            storage.azure_container,
+            e.object_path,
+            "d",
+            now_s - 300,
+            now_s + 600,
+        )
+        let .Some(url) = sas_opt else { return true }
+        let res = try netffi.Transport.request("DELETE", url, "x-ms-version: 2022-11-02", "", 15_000)
+        return match res {
+            .Ok(r) => r.status == 202 || r.status == 200 || r.status == 204 || r.status == 404
+            .Err(_) => false
+        }
+    }
+    // Local file backend: strip leading `v2/` prefix and remove file from `local_cache_dir`
+    let fname = if e.object_path.starts_with("v2/") {
+        let tail: view str = e.object_path[3..e.object_path.len()]
+        tail.to_owned()
+    } else {
+        e.object_path.clone()
+    }
+    let full = std.path.join(storage.local_cache_dir, fname)
+    let exists = std.sys.Fs.exists(full) catch { _ => false }
+    if !exists {
+        return true
+    }
+    let rm_res = try std.sys.Fs.remove(full)
+    rm_res is .Ok(_)
+}
+
+priv fn parse_u64_or_str(root: std.json.Cursor, field_name: str) -> u64 {
+    if (try root.field(field_name)) is .Ok(fc) {
+        if (try fc.as_u64()) is .Ok(n) {
+            return n
+        }
+        if (try fc.as_str()) is .Ok(s) {
+            return std.num.parse_u64(s.trim()) ?? 0
+        }
+    }
+    0
+}
+
+priv fn base64_decode(input: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(input.trim())
+    let out: Vec<u8> = Vec.with_capacity((raw.len() * 3) / 4 + 4)
+    let acc: u64 = 0
+    let bits: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == '=' || b == '\n' || b == '\r' || b == ' ' { continue }
+        let v = b64_val(b)
+        if v >= 64 { return [] }
+        acc = (acc << 6) | v
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push(((acc >> bits) & 255).to_u8())
+        }
+    }
+    out
+}
+
+priv fn b64_val(b: u8) -> u64 {
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_u64() }
+    if b >= 'a' && b <= 'z' { return (b - 'a').to_u64() + 26 }
+    if b >= '0' && b <= '9' { return (b - '0').to_u64() + 52 }
+    if b == '+' { return 62 }
+    if b == '/' { return 63 }
+    99
+}

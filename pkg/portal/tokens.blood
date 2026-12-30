@@ -1,0 +1,60 @@
+namespace portal
+
+priv fn tokens_page(mut s: forge.ForgeStore, cfg: PortalConfig, rid: u32, badges: RailBadges, repos: Vec<forge.Repo>, form: Map<str, str>,
+    now: i64, kind: str, flash: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { forge.Error } {
+    if rid == ROUTE_REVOKE {
+        forge.revoke_token(mut s, form_i64(form, "token_id", 0), form_get(form, "children", "0") == "1")?
+        return banner(cfg, "/tokens", "ok", "Token revoked.")
+    }
+    let key = ""
+    if rid == ROUTE_MINT {
+        let ids: Vec<str> = []
+        for slug in split_csv(form_get(form, "repos", "")) {
+            if slug == "*" {
+                ids.push("*")
+                continue
+            }
+            let id = ""
+            for repo in repos {
+                if slug == "${repo.owner}/${repo.name}" { id = repo.id.clone() }
+            }
+            if id.is_empty() { return banner(cfg, "/tokens", "err", "Unknown repository $slug.") }
+            ids.push(id)
+        }
+        let name = form_get(form, "name", "").trim()
+        let token_kind = form_get(form, "kind", "agent")
+        let hours = form_i64(form, "ttl_hours", 24)
+        if name.is_empty() || ids.is_empty() || hours < 1 || hours > (std.i64.MAX - now) / 3600 {
+            return banner(cfg, "/tokens", "err", "Enter a name, repositories and an expiry in hours.")
+        }
+        let prefix = form_get(form, "branch_prefix", "").trim()
+        if prefix.is_empty() && token_kind == "agent" { prefix = "agent/*" }
+        let scopes: Vec<str> = if token_kind == "pat" { ["*"] } else {
+            ["git:read", "git:write", "repo:read", "cr:read", "cr:write", "cr:review", "check:read"]
+        }
+        let (_, plaintext) = forge.mint_token(mut s, forge.TokenSpec {
+            name, kind: token_kind, scopes_json: std.json.encode(scopes), repos_json: std.json.encode(ids), branch_prefix: prefix,
+            read_only: form_get(form, "read_only", "") == "1", expires_at: now + hours * 3600,
+        })?
+        key = plaintext
+    }
+    let rows: Vec<TokenRowView> = []
+    for token in s.list_tokens()? {
+        let grants = std.json.decode<Vec<str>>(token.repos_json) ?? []
+        let names: Vec<str> = []
+        for id in grants {
+            let slug = id.clone()
+            for repo in repos { if repo.id == id { slug = "${repo.owner}/${repo.name}" } }
+            names.push(slug)
+        }
+        let scopes = std.json.decode<Vec<str>>(token.scopes_json) ?? []
+        rows.push(TokenRowView {
+            id: "${token.id}", prefix: token.token_prefix.clone(), name: token.name.clone(), kind: token.kind.clone(),
+            repos: std.text.join(names, ", "), scopes: std.text.join(scopes, ", "), branch_prefix: token.branch_prefix.clone(),
+            read_only: token.read_only, expires_text: if token.expires_at == 0 { "Never" } else { format_when(token.expires_at) },
+            revoked: token.revoked_at != 0,
+        })
+    }
+    let viewer = ViewerContext { has_tokens: !rows.is_empty(), ..badges.viewer.clone() }
+    html_response(render_tokens_page(with_viewer(badges, viewer), rows, key, kind, flash)).with_header("Cache-Control", "no-store")
+}

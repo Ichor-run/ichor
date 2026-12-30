@@ -1,0 +1,453 @@
+namespace ci_graph
+
+priv struct Batch {
+    repo: str
+    now: i64
+    files: Set<str> = Set.new()
+    nodes: Vec<GraphNode> = []
+    names: Map<str, i64> = Map.new()
+    edges: Vec<(str, str, str)> = []
+    unresolved: Set<str> = Set.new()
+}
+
+priv fn Batch.add(mut batch: Batch, key: str, move node: GraphNode) fails { Error } {
+    if key.is_empty() || batch.names.contains(key) || ci_lang.adapter_tier(node.adapter) != 1 {
+        fail Error.Invalid { detail: "invalid graph key or adapter: $key" }
+    }
+    node.repo_id = batch.repo.clone()
+    node.updated_at = batch.now
+    node.id = batch.nodes.len().to_i64() + 1
+    batch.names.insert(key.clone(), node.id)
+    let _ = batch.files.insert(node.file_path.clone())
+    batch.nodes.push(move node)
+}
+
+priv fn Batch.link(mut batch: Batch, a: str, b: str, kind: str) {
+    batch.edges.push((a.clone(), b.clone(), kind.clone()))
+}
+
+priv fn Batch.module(mut batch: Batch, adapter: str, name: str) fails { Error } {
+    if batch.names.contains(name) { return }
+    batch.add(name, GraphNode { adapter: adapter.clone(), kind: "module", name: name.clone(), file_path: name.clone() })?
+}
+
+priv fn persist_batch(batch: Batch, mut store: GraphStore) needs { std.sys.Fs } fails { Error } {
+    if batch.nodes.is_empty() { fail Error.Invalid { detail: "empty graph" } }
+    graph_script(mut store, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try graph_script(mut store, "ROLLBACK") }
+    let ids = graph_replace_nodes(mut store, batch.repo, batch.files, batch.nodes)?
+    for (a, b, kind) in batch.edges {
+        let .Some(src) = batch.names.lookup(a) else { fail Error.Invalid { detail: "unknown source: $a" } }
+        let .Some(dst) = batch.names.lookup(b) else {
+            if kind != "imports" { fail Error.Invalid { detail: "unknown dependency: $b" } }
+            graph_mark_unknown(mut store, batch.repo, ids.lookup(src) ?? 0)?
+            continue
+        }
+        let _ = store.upsert_edge(GraphEdge { repo_id: batch.repo.clone(), kind: kind.clone(),
+            from_node_id: ids.lookup(src) ?? 0, to_node_id: ids.lookup(dst) ?? 0 })?
+    }
+    for key in batch.unresolved.items_view() {
+        let .Some(local) = batch.names.lookup(key) else { fail Error.Invalid { detail: "unknown module: $key" } }
+        graph_mark_unknown(mut store, batch.repo, ids.lookup(local) ?? 0)?
+    }
+    graph_script(mut store, "COMMIT")?
+}
+
+priv fn key_of(value: std.json.Cursor) -> str fails { std.json.Bad } {
+    if (try value.as_i64()) is .Ok(id) { return "#$id" }
+    value.as_str()?
+}
+
+priv fn parse_generic(mut batch: Batch, doc: std.json.Cursor) fails { std.json.Bad, Error } {
+    let adapter = doc.str_or("adapter", "blood")?
+    let nodes = doc.field("nodes")?
+    while nodes.next_elem()? is .Some(obj) {
+        let name = obj.str_or("name", "")?
+        let key = if obj.get_field("id")? is .Some(id) { key_of(id)? } else { name.clone() }
+        let file = obj.str_or("file_path", obj.str_or("file", "")?)?
+        batch.add(key, GraphNode {
+            name: name.clone(), adapter: obj.str_or("adapter", adapter)?, kind: obj.str_or("kind", "symbol")?,
+            lang_tier: obj.i64_or("lang_tier", 1)?, file_path: file, content_digest: obj.str_or("content_digest", "")?,
+            is_pure: obj.bool_or("is_pure", false)?, sig64: obj.u64_or("sig64", 0)?,
+        })?
+    }
+    let edges = doc.field("edges")?
+    while edges.next_elem()? is .Some(edge) {
+        let a = key_of(edge.get_field("from_node_id")? ?? edge.field("from")?)?
+        let b = key_of(edge.get_field("to_node_id")? ?? edge.field("to")?)?
+        batch.link(a, b, edge.str_or("kind", "calls")?)
+    }
+}
+
+priv fn parse_blood(mut batch: Batch, doc: std.json.Cursor) fails { std.json.Bad, Error } {
+    if doc.i64_or("skipped", 0)? != 0 { fail Error.Invalid { detail: "incomplete compiler map" } }
+    if doc.get_field("modules")? is .Some(modules) {
+        while modules.next_elem()? is .Some(obj) { batch.module("blood", obj.field("name")?.as_str()?)? }
+    }
+    let deps = doc.field("deps")?
+    while deps.next_elem()? is .Some(dep) {
+        let a = dep.field("from")?.as_str()?
+        let b = dep.field("to")?.as_str()?
+        batch.module("blood", a)?
+        batch.module("blood", b)?
+        batch.link(a, b, "imports")
+    }
+    for field in ["outline", "sigs", "defs", "symbols"] {
+        let .Some(entries) = doc.get_field(field)? else { continue }
+        while entries.next_elem()? is .Some(obj) {
+            let module = obj.field("module")?.as_str()?
+            let name = obj.field("name")?.as_str()?
+            let file = obj.str_or("file", obj.str_or("file_path", "")?)?
+            let is_test = obj.str_or("kind", "")? == "test"
+            batch.module("blood", module)?
+            let file_key = "file:$file"
+            if !batch.names.contains(file_key) {
+                batch.add(file_key, GraphNode { adapter: "blood", kind: "module", name: file.clone(), file_path: file.clone(),
+                    content_digest: obj.str_or("content_digest", "")? })?
+            }
+            if batch.names.lookup(name) is .Some(id) && batch.nodes[id.to_u64() - 1].file_path == file { continue }
+            batch.add(name, GraphNode {
+                adapter: "blood", name: name.clone(), file_path: file, kind: if is_test { "test" } else { "symbol" },
+                content_digest: obj.str_or("content_digest", "")?, is_pure: obj.bool_or("is_pure", false)?,
+            })?
+            batch.link(name, file_key, if is_test { "tests" } else { "calls" })
+            if is_test { batch.link(name, module, "tests") } else { batch.link(module, name, "calls") }
+        }
+    }
+}
+
+priv fn parse_go(mut batch: Batch, doc: std.json.Cursor) fails { std.json.Bad, Error } {
+    let name = doc.field("ImportPath")?.as_str()?
+    batch.module("go", name)?
+    if doc.bool_or("Incomplete", false)? || doc.get_field("Error")?.is_some() {
+        let _ = batch.unresolved.insert(name.clone())
+    }
+    let dir = doc.str_or("Dir", name)?
+    if doc.get_field("Module")? is .Some(module) {
+        let root = module.str_or("Dir", "")?
+        if !root.is_empty() && (dir == root || dir.starts_with("$root/")) { dir = std.path.relative(root, dir) }
+    }
+    for key in ["GoFiles", "CgoFiles", "TestGoFiles", "XTestGoFiles"] {
+        let .Some(files) = doc.get_field(key)? else { continue }
+        let is_test = key.ends_with("TestGoFiles")
+        while files.next_elem()? is .Some(item) {
+            let file = std.path.normalize(std.path.join(dir, item.as_str()?))
+            batch.add(file, GraphNode { adapter: "go", name: file.clone(), file_path: file.clone(),
+                kind: if is_test { "test" } else { "symbol" } })?
+            if is_test {
+                batch.link(file, name, "tests")
+                let import_key = if key == "TestGoFiles" { "TestImports" } else { "XTestImports" }
+                if doc.get_field(import_key)? is .Some(imports) {
+                    while imports.next_elem()? is .Some(imp) { batch.link(file, imp.as_str()?, "imports") }
+                }
+            } else { batch.link(name, file, "calls") }
+        }
+    }
+    if doc.get_field("Imports")? is .Some(imports) {
+        while imports.next_elem()? is .Some(imp) { batch.link(name, imp.as_str()?, "imports") }
+    }
+}
+
+priv fn parse_docs(mut batch: Batch, payload: str) fails { std.json.Bad, Error } {
+    let stream = std.json.Cursor.new(std.bytes.of_str(payload))
+    while stream.next_doc()? is .Some(doc) {
+        if doc.get_field("ImportPath")?.is_some() {
+            parse_go(mut batch, doc)?
+        } else if doc.get_field("nodes")?.is_some() {
+            parse_generic(mut batch, doc)?
+        } else {
+            parse_blood(mut batch, doc)?
+        }
+    }
+}
+
+priv fn module_name(adapter: str, file: str, content: str) -> str {
+    if adapter == "swift" {
+        let parts = file.split("/")
+        for i in 0..parts.len() {
+            if (parts[i] == "Sources" || parts[i] == "Tests") && i + 2 < parts.len() { return parts[i + 1].clone() }
+        }
+        return std.path.file_name(std.path.parent(file) ?? ".") ?? "."
+    }
+    if adapter == "go" {
+        let prefix = "package "
+        for raw in content.lines() {
+            let line = raw.trim()
+            if line.starts_with(prefix) { return line[prefix.len()..line.len()].trim().split(" ")[0].clone() }
+        }
+    }
+    file.clone()
+}
+
+priv fn blood_ident_start(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == '_'
+}
+
+priv fn blood_tokens(src: str, manifest: bool) -> Vec<str> {
+    let tokens: Vec<str> = [""]
+    let strings: Vec<(str, u64)> = []
+    let depth: u64 = 0
+    let quote = ""
+    let literal: u64 = 0
+    let interpolate = false
+    let pos: u64 = 0
+    while pos < src.len() {
+        let start = pos
+        let b = src.byte(pos)
+        pos += 1
+        if !quote.is_empty() {
+            if b == '\\' && pos < src.len() { pos += 1 }
+            else if b == quote.byte(0) && src[start..src.len()].starts_with(quote) {
+                pos = start + quote.len()
+                if manifest { tokens.push(src[literal..pos].clone()) }
+                quote = ""
+            } else if b == '$' && pos < src.len() && interpolate {
+                if src.byte(pos) == '$' { pos += 1 }
+                else if src.byte(pos) == '{' {
+                    strings.push((quote.clone(), depth))
+                    depth = 0
+                    quote = ""
+                    pos += 1
+                    tokens.push("{")
+                }
+            }
+            continue
+        }
+        if std.text.is_ascii_space(b) || b >= 128 { continue }
+        if b == '/' && pos < src.len() && src.byte(pos) == '/' {
+            pos = src.find_from("\n", pos) ?? src.len()
+            continue
+        }
+        if b == 'r' {
+            let end = std.text.skip_bytes(src, pos) { c => c == '#' }
+            if end < src.len() && src.byte(end) == '"' {
+                let close = "\"${src[pos..end]}"
+                let stop = src.find_from(close, end + 1) ?? break
+                tokens.push(if manifest { src[end..stop + 1].clone() } else { "\"" })
+                pos = stop + close.len()
+                continue
+            }
+        }
+        if b == '"' || b == '\'' {
+            literal = start
+            interpolate = !manifest && b == '"' && (start == 0 || src.byte(start - 1) != 'b')
+            quote = if src[start..src.len()].starts_with("\"\"\"") { "\"\"\"" } else { src[start..pos].clone() }
+            pos = start + quote.len()
+            if !manifest { tokens.push(quote.clone()) }
+            continue
+        }
+        if !strings.is_empty() {
+            if b == '{' { depth += 1 }
+            if b == '}' {
+                if depth == 0 {
+                    let (outer, saved) = strings.pop() ?? break
+                    quote = outer
+                    interpolate = true
+                    depth = saved
+                } else { depth -= 1 }
+            }
+        }
+        if !manifest && b == '.' && start > 0 && std.text.is_ascii_space(src.byte(start - 1)) &&
+            pos < src.len() && std.text.is_ascii_upper(src.byte(pos)) {
+            tokens.push("")
+        }
+        if std.text.is_ascii_alnum(b) || b == '_' {
+            pos = std.text.skip_bytes(src, pos) { c => std.text.is_ascii_alnum(c) || c == '_' }
+        } else if pos < src.len() && ((b == '=' && src.byte(pos) == '>') || (b == '.' && src.byte(pos) == '.')) {
+            pos += 1
+        }
+        tokens.push(src[start..pos].clone())
+    }
+    tokens.push("")
+    tokens.push("")
+    tokens.push("")
+    tokens
+}
+
+priv struct BloodFile {
+    namespaces: Set<str> = Set.new()
+    qualifiers: Set<str> = Set.new()
+    imports: Set<str> = Set.new()
+    external: Set<str> = Set.new()
+    has_tests: bool = false
+}
+
+priv fn blood_manifest(tokens: [str]) -> BloodFile fails { Error } {
+    let out = BloodFile {}
+    let depth: u64 = 0
+    let dep = false
+    let name = ""
+    let source = ""
+    for i in 1..tokens.len() - 3 {
+        if tokens[i] == "{" {
+            depth += 1
+            if depth == 2 && tokens[i - 1] == "Dep" { dep = true }
+        } else if tokens[i] == "}" {
+            if depth == 0 { fail Error.Invalid { detail: "unbalanced Blood manifest" } }
+            if dep && depth == 2 {
+                if name.is_empty() { fail Error.Invalid { detail: "missing dependency name" } }
+                if source == "Path" { let _ = out.imports.insert(name.clone()) }
+                else if source == "Blood" { let _ = out.external.insert(name.clone()) }
+                else { fail Error.Invalid { detail: "unknown Blood dependency source" } }
+                dep = false
+                name = ""
+                source = ""
+            }
+            depth -= 1
+        } else if tokens[i + 1] == ":" {
+            let value = tokens[i + 2]
+            if tokens[i] == "name" && value.len() > 2 && value.starts_with("\"") {
+                if depth == 1 { let _ = out.namespaces.insert(value[1..value.len() - 1].clone()) }
+                if dep && depth == 2 { name = value[1..value.len() - 1].clone() }
+            }
+            if dep && depth == 2 && tokens[i] == "source" && value == "." { source = tokens[i + 3].clone() }
+        }
+    }
+    if depth != 0 || out.namespaces.len() != 1 { fail Error.Invalid { detail: "invalid Blood manifest" } }
+    out
+}
+
+priv fn blood_keyword(name: str) -> bool {
+    match name {
+        "let" | "is" | "return" | "if" | "else" | "for" | "in" | "while" | "match" | "mut" | "move" |
+        "try" | "fail" | "pub" | "priv" | "fn" | "struct" | "enum" | "layer" | "service" | "test" |
+        "namespace" | "defer" | "errdefer" | "provide" | "catch" | "as" | "true" | "false" | "self" |
+        "loop" | "break" | "continue" | "assert" | "needs" | "fails" | "type" | "view" | "std" => true
+        _ => false
+    }
+}
+
+priv fn blood_source(tokens: [str]) -> BloodFile {
+    let out = BloodFile {}
+    let declarations: Set<str> = Set.new()
+    let locals: Set<str> = Set.new()
+    let pattern = false
+    for i in 1..tokens.len() - 3 {
+        let word = tokens[i]
+        let prev = tokens[i - 1]
+        let next = tokens[i + 1]
+        if word == "namespace" {
+            let name = next.clone()
+            let j = i + 2
+            while j + 1 < tokens.len() && tokens[j] == "." {
+                name.push(".${tokens[j + 1]}")
+                j += 2
+            }
+            if !name.is_empty() { let _ = out.namespaces.insert(name.clone()) }
+        }
+        if word == "fn" || (word == "test" && next == "\"") {
+            locals = Set.new()
+            if word == "test" { out.has_tests = true }
+        }
+        if word == "let" || word == "for" || word == "is" { pattern = true }
+        if word == "=" || word == "in" || word == "{" || word == ":" || word == ")" { pattern = false }
+        if word.is_empty() || !(std.text.is_ascii_lower(word.byte(0)) || word.byte(0) == '_') ||
+            blood_keyword(word) || prev == "." || prev == "namespace" { continue }
+        if prev == "fn" || prev == "struct" || prev == "enum" || prev == "type" || prev == "layer" || prev == "service" {
+            let _ = declarations.insert(word.clone())
+        }
+        if prev == "import" {
+            let _ = out.imports.insert(word.clone())
+            let _ = out.qualifiers.insert(word.clone())
+        }
+        if next == "." && !tokens[i + 2].is_empty() && blood_ident_start(tokens[i + 2].byte(0)) {
+            let _ = out.qualifiers.insert(word.clone())
+            if !locals.contains(word) && !declarations.contains(word) { let _ = out.imports.insert(word.clone()) }
+        } else if pattern || next == "=>" || (next == ")" && tokens[i + 2] == "=>") ||
+            prev == "mut" || prev == "move" || (next == ":" && (prev == "(" || prev == ",")) {
+            let _ = locals.insert(word.clone())
+        }
+    }
+    out
+}
+
+priv fn rust_imports(line: str, mut imports: Set<str>) {
+    for prefix in ["crate::", "super::", "self::", "mod "] {
+        let pos: u64 = 0
+        while pos < line.len() {
+            let start = line.find_from(prefix, pos) ?? break
+            pos = start + prefix.len()
+            if start > 0 && (std.text.is_ascii_alnum(line.byte(start - 1)) || line.byte(start - 1) == '_') { continue }
+            let first = if prefix == "mod " { pos } else { start }
+            while pos < line.len() && (std.text.is_ascii_alnum(line.byte(pos)) || line.byte(pos) == '_') { pos += 1 }
+            if pos > first { let _ = imports.insert(line[first..pos].clone()) }
+        }
+    }
+    if line.starts_with("use ") || line.starts_with("pub use ") {
+        let stem = line.replace("pub use ", "").replace("use ", "").split("::")[0].replace(";", "")
+        if stem != "crate" && stem != "super" && stem != "self" { let _ = imports.insert(stem.clone()) }
+    }
+}
+
+priv fn static_imports(file: GraphNode, content: str, delta: ci_lang.ImpactDelta) -> Set<str> {
+    let imports: Set<str> = Set.new()
+    let dir = std.path.parent(file.file_path) ?? "."
+    if file.adapter == "swift" || file.adapter == "typescript" {
+        for target in delta.affected_targets {
+            if target != dir && target != "." { let _ = imports.insert(target.clone()) }
+        }
+    }
+    let block = false
+    for raw in content.lines() {
+        let line = raw.trim()
+        if line.starts_with("//") { continue }
+        if file.adapter == "swift" && line.starts_with("@testable import ") {
+            let prefix = "@testable import "
+            let _ = imports.insert(line[prefix.len()..line.len()].trim().split(" ")[0].clone())
+        }
+        if file.adapter == "go" && line.starts_with("import (") { block = true }
+        if file.adapter == "go" && line == ")" { block = false }
+        let go_import = file.adapter == "go" && (block || line.starts_with("import "))
+        let ts_import = file.adapter == "typescript" && (line.starts_with("import ") || line.contains(" from "))
+        if go_import || ts_import {
+            for quote in ["\"", "'", "`"] {
+                let parts = line.split(quote)
+                if parts.len() >= 3 {
+                    let _ = imports.insert(parts[1].clone())
+                    break
+                }
+            }
+        }
+        if file.adapter == "rust" { rust_imports(line, mut imports) }
+    }
+    imports
+}
+
+priv fn rust_module_path(file: str, name: str) -> str {
+    let dir = std.path.parent(file) ?? "."
+    let base = std.path.file_name(file) ?? file.clone()
+    if name.starts_with("crate::") {
+        let parts = file.split("/")
+        let root = "."
+        for i in 0..parts.len() {
+            if parts[i] == "src" || parts[i] == "tests" {
+                root = std.path.join(std.text.join(parts.slice(0, i), "/"), "src")
+                break
+            }
+        }
+        return std.path.normalize(std.path.join(root, name[7..name.len()].clone()))
+    }
+    if name.starts_with("super::") {
+        if base == "mod.rs" { dir = std.path.parent(dir) ?? "." }
+        return std.path.normalize(std.path.join(dir, name[7..name.len()].clone()))
+    }
+    if base != "lib.rs" && base != "main.rs" && base != "mod.rs" && file.ends_with(".rs") {
+        dir = file[0..file.len() - 3].clone()
+    }
+    let child = if name.starts_with("self::") { name[6..name.len()].clone() } else { name.clone() }
+    std.path.normalize(std.path.join(dir, child))
+}
+
+priv fn resolve_import(mut store: GraphStore, file: GraphNode, name: str) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    let local = std.path.normalize(std.path.join(std.path.parent(file.file_path) ?? ".", name))
+    let target = if file.adapter == "swift" { "swift_mod:$name" } else { name.clone() }
+    let rust = if file.adapter == "rust" { rust_module_path(file.file_path, name) } else { local.clone() }
+    let rows = graph_query(mut store, """
+SELECT id FROM graph_nodes WHERE repo_id=? AND adapter=? AND kind='module' AND file_path<>?
+AND (name=? OR file_path IN (?,?,?,?,?,?,?,?))
+""", [txt(file.repo_id), txt(file.adapter), txt(file.file_path), txt(target), txt(local), txt("$local.ts"), txt("$local.tsx"),
+        txt("$local/index.ts"), txt("$rust.rs"), txt("$rust/mod.rs"), txt("$local.rs"), txt("$local/mod.rs")])?
+    let found: Vec<i64> = []
+    for i in 0..rows.len() { found.push(num(rows, i, 0)) }
+    found
+}

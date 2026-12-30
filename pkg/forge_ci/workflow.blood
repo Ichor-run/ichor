@@ -1,0 +1,345 @@
+namespace forge_ci
+
+pub struct ParsedJob {
+    pub id: str
+    pub name: str
+    pub runs_on: Vec<str> = []
+    pub r#needs: Vec<str> = []
+    pub image: str = ""
+    pub cache_key: str = ""
+    pub max_spot_usd_micros: i64 = 0
+    pub commands: Vec<str> = []
+    pub uses_checkout: bool = false
+    pub uses_cache: bool = false
+    pub unsupported_uses: Vec<str> = []
+}
+
+pub struct ParsedWorkflow {
+    pub name: str = ""
+    pub source_kind: str
+    pub on_events: Vec<str> = []
+    pub on_branches: Vec<str> = []
+    pub jobs: Vec<ParsedJob> = []
+    priv branch_events: Vec<str> = []
+}
+
+priv struct Field {
+    indent: u64
+    key: str = ""
+    value: str = ""
+    item: bool = false
+}
+
+priv fn scalar(s: str) -> str {
+    if s.len() >= 2 && s.starts_with("'") && s.ends_with("'") {
+        return s[1..s.len() - 1].clone().replace("''", "'")
+    }
+    if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") {
+        return std.json.decode<str>(s) ?? s[1..s.len() - 1].clone()
+    }
+    s.clone()
+}
+
+priv fn delimiter(s: str, target: u8, start: u64) -> u64 {
+    let quote: u8 = 0
+    let depth: u64 = 0
+    let i = start
+    while i < s.len() {
+        let c = s.byte(i)
+        if quote != 0 {
+            if c == quote { quote = 0 }
+            else if c == '\\' && quote == '"' { i += 1 }
+        } else if (c == '"' || c == '\'') && (i == start || s.byte(i - 1) == ' ' || s.byte(i - 1) == '[') {
+            quote = c
+        } else if c == target && depth == 0 && (target != '#' || i == 0 || s.byte(i - 1) == ' ') {
+            return i
+        } else if c == '[' || c == '{' {
+            depth += 1
+        } else if (c == ']' || c == '}') && depth > 0 {
+            depth -= 1
+        }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn flow_parts(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let body = s[1..s.len() - 1].clone()
+    let start: u64 = 0
+    while start < body.len() {
+        let end = delimiter(body, ',', start)
+        let part = body[start..end].trim()
+        if !part.is_empty() { out.push(part) }
+        start = end + 1
+    }
+    out
+}
+
+priv fn items(s: str) -> Vec<str> {
+    if s.is_empty() { return [] }
+    if !s.starts_with("[") || !s.ends_with("]") { return [scalar(s)] }
+    flow_parts(s).map { part => scalar(part) }
+}
+
+priv fn inline_field(mut fields: Vec<Field>, indent: u64, key: str, value: str, levels: u64) {
+    let item = key.is_empty()
+    if levels > 0 && value.starts_with("{") && value.ends_with("}") {
+        fields.push(Field { indent, item, key: key.clone() })
+        for part in flow_parts(value) {
+            let colon = delimiter(part, ':', 0)
+            if colon == part.len() { continue }
+            let name = scalar(part[0..colon].trim())
+            inline_field(mut fields, indent + 2, name, part[colon + 1..part.len()].trim(), levels - 1)
+        }
+    } else if levels > 0 && key == "steps" && value.starts_with("[") && value.ends_with("]") {
+        fields.push(Field { indent, key: "steps" })
+        for step in flow_parts(value) {
+            inline_field(mut fields, indent + 2, "", step, levels - 1)
+        }
+    } else {
+        let text = if item { scalar(value) } else { value.clone() }
+        fields.push(Field { indent, item, key: key.clone(), value: text })
+    }
+}
+
+priv fn indentation(line: str) -> u64 {
+    let i: u64 = 0
+    while i < line.len() && line.byte(i) == ' ' { i += 1 }
+    i
+}
+
+priv fn block_text(lines: Vec<str>, mut i: u64, indent: u64, folded: bool) -> str {
+    let parts: Vec<str> = []
+    let base: u64 = 0
+    while i < lines.len() {
+        let spaces = indentation(lines[i])
+        if spaces == lines[i].len() {
+            parts.push("")
+        } else {
+            if spaces <= indent { break }
+            if base == 0 { base = spaces }
+            if spaces < base { break }
+            parts.push(lines[i][base..lines[i].len()].clone())
+        }
+        i += 1
+    }
+    let sep = if folded { " " } else { "\n" }
+    std.text.join(parts, sep).trim_end()
+}
+
+priv fn workflow_fields(yaml_text: str) -> Vec<Field> {
+    let lines = yaml_text.lines()
+    let fields: Vec<Field> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let indent = indentation(lines[i])
+        let line = lines[i][0..delimiter(lines[i], '#', 0)].trim()
+        i += 1
+        if line.is_empty() || line == "---" || line == "..." { continue }
+        let item = line == "-" || line.starts_with("- ")
+        if item {
+            line = line[1..line.len()].trim()
+            if line.starts_with("{") && line.ends_with("}") {
+                inline_field(mut fields, indent, "", line, 4)
+                continue
+            }
+            let separator = delimiter(line, ':', 0)
+            if separator == line.len() || (separator + 1 < line.len() && line.byte(separator + 1) != ' ') {
+                let text = if line == "|" || line == "|-" || line == ">" {
+                    block_text(lines, mut i, indent, line == ">")
+                } else { scalar(line) }
+                fields.push(Field { indent, item: true, value: text })
+                continue
+            }
+            fields.push(Field { indent, item: true })
+            indent += 2
+        }
+        let colon = delimiter(line, ':', 0)
+        if colon == line.len() { continue }
+        let key = scalar(line[0..colon].trim())
+        let value = line[colon + 1..line.len()].trim()
+        if value == "|" || value == "|-" || value == "|+" || value == ">" || value == ">-" {
+            value = block_text(lines, mut i, indent, value.starts_with(">"))
+            fields.push(Field { indent, key, value })
+        } else {
+            inline_field(mut fields, indent, key, value, 6)
+        }
+    }
+    fields
+}
+
+priv fn children(fields: Vec<Field>, parent: u64) -> Vec<u64> {
+    let indices: Vec<u64> = []
+    let first = parent + 1
+    if first >= fields.len() { return indices }
+    let base = fields[parent].indent
+    for i in first..fields.len() {
+        let depth = fields[i].indent
+        if depth < base || (depth == base && (!fields[i].item || fields[parent].item)) { break }
+        if depth == fields[first].indent { indices.push(i) }
+    }
+    indices
+}
+
+priv fn values(fields: Vec<Field>, parent: u64) -> Vec<str> {
+    let result = items(fields[parent].value)
+    for i in children(fields, parent) {
+        if fields[i].item { result.push(fields[i].value.clone()) }
+    }
+    result
+}
+
+priv fn parse_triggers(mut wf: ParsedWorkflow, fields: Vec<Field>, parent: u64) {
+    wf.on_events = values(fields, parent)
+    for i in children(fields, parent) {
+        let key = fields[i].key
+        if key == "events" || key == "event" {
+            wf.on_events = values(fields, i)
+        } else if key == "branches" || key == "branch" {
+            wf.on_branches = values(fields, i)
+        } else if !key.is_empty() {
+            wf.on_events.push(key.clone())
+            for j in children(fields, i) {
+                if fields[j].key != "branches" { continue }
+                for branch in values(fields, j) {
+                    wf.on_branches.push(branch.clone())
+                    wf.branch_events.push(key.clone())
+                }
+            }
+        }
+    }
+}
+
+priv fn spot_micros(s: str) -> i64 {
+    let parts = s.split(".")
+    if parts.len() > 2 { return 0 }
+    let frac = if parts.len() == 2 { parts[1].clone() } else { "" }
+    let padded = "${frac}000000"
+    for i in 0..frac.len() {
+        if !std.text.is_ascii_digit(frac.byte(i)) { return 0 }
+    }
+    let digits = "${parts[0]}${padded[0..6]}"
+    let amount = std.num.parse_i64(digits) ?? 0
+    if amount > 0 { amount } else { 0 }
+}
+
+priv fn parse_step(mut job: ParsedJob, fields: Vec<Field>, step: u64, native: bool) {
+    let parts = children(fields, step)
+    let action = ""
+    let cache_key = ""
+    let run = ""
+    for i in parts {
+        let f = fields[i]
+        if f.key == "run" { run = scalar(f.value) }
+        if f.key == "uses" { action = scalar(f.value) }
+        if f.key == "with" {
+            for j in children(fields, i) {
+                if fields[j].key == "key" { cache_key = scalar(fields[j].value) }
+            }
+        }
+    }
+    if !action.is_empty() {
+        if action.starts_with("actions/checkout@") && !action.ends_with("@") {
+            job.uses_checkout = true
+        } else if action.starts_with("actions/cache@") && !action.ends_with("@") {
+            job.uses_cache = true
+            job.cache_key = cache_key
+        } else {
+            job.unsupported_uses.push(action)
+        }
+    } else if !run.is_empty() {
+        job.commands.push(run)
+    } else if native && !fields[step].value.is_empty() {
+        job.commands.push(fields[step].value.clone())
+    }
+}
+
+priv fn parse_job(fields: Vec<Field>, parent: u64, native: bool) -> ParsedJob {
+    let job = ParsedJob { id: fields[parent].key.clone(), name: fields[parent].key.clone() }
+    for i in children(fields, parent) {
+        let f = fields[i]
+        match f.key {
+            "name" => job.name = scalar(f.value)
+            "runs-on" | "pool" => job.runs_on = values(fields, i)
+            "needs" => job.r#needs = values(fields, i)
+            "image" => job.image = scalar(f.value)
+            "max_spot_usd" => job.max_spot_usd_micros = spot_micros(scalar(f.value))
+            "cache" => {
+                job.uses_cache = true
+                job.cache_key = scalar(f.value)
+                for j in children(fields, i) {
+                    if fields[j].key == "key" { job.cache_key = scalar(fields[j].value) }
+                }
+            }
+            "uses" => job.unsupported_uses.push(scalar(f.value))
+            "steps" => {
+                if native && !f.value.is_empty() { job.commands.push(scalar(f.value)) }
+                for j in children(fields, i) {
+                    if fields[j].item { parse_step(mut job, fields, j, native) }
+                }
+            }
+            _ => ()
+        }
+    }
+    job
+}
+
+priv fn parse_workflow(yaml_text: str, kind: str) -> ParsedWorkflow {
+    let fields = workflow_fields(yaml_text)
+    let wf = ParsedWorkflow { source_kind: kind.clone() }
+    let native = kind == "ichor"
+    let trigger = if native { "when" } else { "on" }
+    for i in 0..fields.len() {
+        if fields[i].indent != fields[0].indent { continue }
+        if fields[i].key == "name" { wf.name = scalar(fields[i].value) }
+        if fields[i].key == trigger { parse_triggers(mut wf, fields, i) }
+        if fields[i].key == "jobs" {
+            for j in children(fields, i) {
+                if !fields[j].key.is_empty() { wf.jobs.push(parse_job(fields, j, native)) }
+            }
+        }
+    }
+    wf
+}
+
+pub fn parse_ichor_workflow(yaml_text: str) -> ParsedWorkflow {
+    parse_workflow(yaml_text, "ichor")
+}
+
+pub fn parse_github_workflow(yaml_text: str) -> ParsedWorkflow {
+    parse_workflow(yaml_text, "github")
+}
+
+pub fn workflow_matches_event(wf: ParsedWorkflow, event_name: str, branch: str) -> bool {
+    if !wf.on_events.contains(event_name) { return false }
+    let filtered = false
+    for i in 0..wf.on_branches.len() {
+        if i < wf.branch_events.len() && wf.branch_events[i] != event_name { continue }
+        filtered = true
+        if glob_matches(wf.on_branches[i], branch, wf.source_kind == "github") { return true }
+    }
+    !filtered
+}
+
+pub fn discover_workflows_at_sha(bare_repo_path: str, sha: str) -> Vec<ParsedWorkflow> needs { std.sys.Process } {
+    let workflows: Vec<ParsedWorkflow> = []
+    if sha.len() < 4 || sha.len() > 64 { return workflows }
+    for i in 0..sha.len() {
+        if !std.text.is_ascii_hexdigit(sha.byte(i)) { return workflows }
+    }
+    let repo = "--git-dir=$bare_repo_path"
+    for kind in ["ichor", "github"] {
+        let dir = "${sha}:.$kind/workflows"
+        let .Some(tree) = git_output([repo.clone(), "ls-tree", "-z", dir.clone()]) else { continue }
+        for entry in tree.split("\x00") {
+            if !entry.starts_with("100644 blob ") && !entry.starts_with("100755 blob ") { continue }
+            let file = entry.split_once("\t") ?? std.text.Pair { before: "", after: "" }
+            if !file.after.ends_with(".yml") && !file.after.ends_with(".yaml") { continue }
+            let .Some(yaml) = git_output([repo.clone(), "cat-file", "-p", "$dir/${file.after}"]) else { continue }
+            let wf = parse_workflow(yaml, kind)
+            if !wf.jobs.is_empty() { workflows.push(wf) }
+        }
+    }
+    workflows
+}

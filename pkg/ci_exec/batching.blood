@@ -1,0 +1,120 @@
+namespace ci_exec
+
+priv fn overlaps(signatures: Set<u64>, other: [u64]) -> bool {
+    for sig in other { if signatures.contains(sig) { return true } }
+    false
+}
+
+pub fn signatures_intersect(a: [u64], b: [u64]) -> bool {
+    if a.is_empty() || b.is_empty() { return false }
+    let signatures: Set<u64> = Set.new()
+    for sig in a { let _ = signatures.insert(sig) }
+    overlaps(signatures, b)
+}
+
+pub fn detect_fleet_collisions(repo_id: str, incoming_sigs: [u64], incoming_symbols: [str], active_candidates: [BatchCandidate]) -> Vec<i64> {
+    let incoming: Set<u64> = Set.new()
+    for sig in incoming_sigs { let _ = incoming.insert(sig) }
+    for symbol in incoming_symbols {
+        let name = symbol.trim()
+        if !name.is_empty() { let _ = incoming.insert(std.hash.fnv1a(name)) }
+    }
+    let wildcard = std.hash.fnv1a("*")
+    let _ = incoming.remove(wildcard)
+    let seen: Set<i64> = Set.new()
+    let collisions: Vec<i64> = []
+    for row in active_candidates {
+        if row.repo_id != repo_id { continue }
+        if overlaps(incoming, row.signatures) && seen.insert(row.cr_id) { collisions.push(row.cr_id) }
+    }
+    collisions
+}
+
+priv fn lane_root(mut parents: Vec<u64>, index: u64) -> u64 {
+    let i = index
+    while i != parents[i] {
+        let next = parents[parents[i]]
+        parents[i] = next
+        i = next
+    }
+    i
+}
+
+priv fn partition_branch(rows: [BatchCandidate]) -> Vec<u64> {
+    let parents: Vec<u64> = []
+    let owners: Map<u64, u64> = Map.new()
+    for i in 0..rows.len() {
+        if rows[i].signatures.is_empty() { return Vec.filled(rows.len(), 0) }
+        parents.push(i)
+        for sig in rows[i].signatures {
+            if owners.lookup(sig) is .Some(other) {
+                let a = lane_root(mut parents, i)
+                let b = lane_root(mut parents, other)
+                parents[std.num.max(a, b)] = std.num.min(a, b)
+            } else {
+                owners.insert(sig, i)
+            }
+        }
+    }
+    for i in 0..rows.len() {
+        let root = lane_root(mut parents, i)
+        parents[i] = root
+    }
+    parents
+}
+
+pub fn plan_parallel_batches(candidates: [BatchCandidate], max_batch_size: i64) -> Vec<ParallelBatchPlan> {
+    let limit: u64 = if max_batch_size > 0 { std.num.min(max_batch_size, 16).to_u64() } else { 5 }
+    let ordered = std.slice.to_vec(candidates)
+    ordered.sort_by { a, b =>
+        if a.repo_id != b.repo_id { std.text.cmp(a.repo_id, b.repo_id) }
+        else if a.target_branch != b.target_branch { std.text.cmp(a.target_branch, b.target_branch) }
+        else if a.priority != b.priority { b.priority.cmp(a.priority) }
+        else { a.enqueued_at.cmp(b.enqueued_at) }
+    }
+    let plans: Vec<ParallelBatchPlan> = []
+    let start: u64 = 0
+    while start < ordered.len() {
+        let end = start + 1
+        while end < ordered.len() && ordered[end].repo_id == ordered[start].repo_id &&
+            ordered[end].target_branch == ordered[start].target_branch { end += 1 }
+        let rows = ordered.view_of()[start..end]
+        let roots = partition_branch(rows)
+        let latest: Map<u64, u64> = Map.new()
+        for i in 0..rows.len() {
+            let lane = roots[i]
+            let n = latest.lookup(lane) ?? plans.len()
+            if n == plans.len() || plans[n].cr_ids.len() == limit {
+                n = plans.len()
+                latest.insert(lane, n)
+                plans.push(ParallelBatchPlan {
+                    lane_id: (start + lane + 1).to_i64(), repo_id: rows[i].repo_id.clone(),
+                    target_branch: rows[i].target_branch.clone(),
+                })
+            }
+            plans[n].cr_ids.push(rows[i].cr_id)
+            for sig in rows[i].signatures {
+                if !plans[n].combined_sigs.contains(sig) { plans[n].combined_sigs.push(sig) }
+            }
+        }
+        start = end
+    }
+    plans
+}
+
+pub fn plan_failed_test_bisect(batch_cr_ids: [i64], failed_targets: [str], is_spot_interruption: bool) -> BisectStep {
+    if batch_cr_ids.is_empty() { return BisectStep { action: "empty" } }
+    let failed = std.slice.to_vec(failed_targets)
+    if is_spot_interruption {
+        return BisectStep { action: "retry_spot", left_cr_ids: std.slice.to_vec(batch_cr_ids), failed_targets_only: failed }
+    }
+    if batch_cr_ids.len() == 1 {
+        return BisectStep { action: "isolate_culprit", culprit_cr_id: batch_cr_ids[0], failed_targets_only: failed }
+    }
+    let mid = batch_cr_ids.len() / 2
+    BisectStep {
+        action: if failed.is_empty() { "split_full_suite" } else { "split" },
+        left_cr_ids: std.slice.to_vec(batch_cr_ids[0..mid]),
+        right_cr_ids: std.slice.to_vec(batch_cr_ids[mid..batch_cr_ids.len()]), failed_targets_only: failed,
+    }
+}

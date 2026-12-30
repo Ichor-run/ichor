@@ -1,0 +1,554 @@
+namespace ci_control
+
+pub struct CiStore {
+    priv db: bsqlite.Database
+}
+
+priv fn run_script(mut s: CiStore, sql: str) needs { std.sys.Fs } fails { Error } {
+    let _ = s.db.exec(sql) catch { e => fail Error.Db { detail: "script: $e" } }
+}
+
+priv fn query_rows(mut s: CiStore, sql: str, args: [bsqlite.OwnedVal]) -> bsqlite.RowSet needs { std.sys.Fs } fails { Error } {
+    s.db.query_params(sql, args) catch { e => fail Error.Db { detail: "query: $e" } }
+}
+
+priv fn CiStore.write(mut s: CiStore, sql: str, args: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { Error } {
+    let count = s.db.exec_params(sql, args) catch { e => fail Error.Db { detail: "write: $e" } }
+    if count != 1 { fail Error.Invalid { detail: "missing or stale record" } }
+}
+
+priv fn txt(value: str) -> bsqlite.OwnedVal {
+    .Text(std.bytes.of_str(value))
+}
+
+priv fn bit(value: bool) -> bsqlite.OwnedVal {
+    .Int(if value { 1 } else { 0 })
+}
+
+priv fn string_cell(rows: bsqlite.RowSet, i: u64, j: u64) -> str {
+    let .Some(.Text(bytes)) = rows.cell(i, j) else { return "" }
+    std.text.from_utf8(bytes) ?? ""
+}
+
+priv fn number_cell(rows: bsqlite.RowSet, i: u64, j: u64) -> i64 {
+    let .Some(.Int(n)) = rows.cell(i, j) else { return 0 }
+    n
+}
+
+pub fn CiStore.close(move s: CiStore) needs { std.sys.Fs } {
+    bsqlite.Database.close(move s.db)
+}
+
+pub fn CiStore.open_and_migrate(db_path: str) -> CiStore needs { std.sys.Fs } fails { Error } {
+    let db = bsqlite.Database.open_rw(db_path) catch { e => fail Error.Db { detail: "open: $e" } }
+    let s = CiStore { db }
+    errdefer s.close()
+    run_script(mut s, """
+PRAGMA busy_timeout=5000;
+PRAGMA foreign_keys=ON;
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=NORMAL;
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS ci_checks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    lang_tier INTEGER NOT NULL CHECK (lang_tier IN (1,2)),
+    adapter TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    tier TEXT NOT NULL CHECK (tier IN ('push','fast','queue','nightly')),
+    command TEXT NOT NULL,
+    env_globs_json TEXT NOT NULL,
+    budget_ms INTEGER NOT NULL CHECK (budget_ms>=0),
+    critical_invariant INTEGER NOT NULL CHECK (critical_invariant IN (0,1)),
+    enabled INTEGER NOT NULL CHECK (enabled IN (0,1)),
+    policy_version INTEGER NOT NULL CHECK (policy_version>0),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(repo_id, name),
+    UNIQUE(repo_id, id)
+);
+CREATE INDEX IF NOT EXISTS ci_checks_by_tier ON ci_checks(repo_id, tier, enabled);
+CREATE TABLE IF NOT EXISTS ci_check_changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    check_id INTEGER NOT NULL,
+    repo_id TEXT NOT NULL,
+    proposer TEXT NOT NULL,
+    direction TEXT NOT NULL CHECK (direction IN ('stronger','weaker','neutral','prune')),
+    rationale TEXT NOT NULL,
+    proposed_json TEXT NOT NULL,
+    approved_by TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('pending','approved','rejected')),
+    created_at INTEGER NOT NULL,
+    decided_at INTEGER NOT NULL,
+    FOREIGN KEY(repo_id, check_id) REFERENCES ci_checks(repo_id, id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS ci_check_changes_by_state ON ci_check_changes(repo_id, state, created_at);
+CREATE INDEX IF NOT EXISTS ci_check_changes_by_check_id ON ci_check_changes(repo_id, check_id);
+CREATE TABLE IF NOT EXISTS fault_ledger (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id TEXT NOT NULL,
+    bad_sha TEXT NOT NULL,
+    good_sha TEXT NOT NULL,
+    catching_test TEXT NOT NULL,
+    severity TEXT NOT NULL CHECK (severity IN ('sev1','sev2','sev3')),
+    source TEXT NOT NULL CHECK (source IN ('prod_bug','revert','bisect_ejection')),
+    verified_k INTEGER NOT NULL CHECK (verified_k>=0),
+    notes TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    check_id INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS fault_ledger_by_catching_test ON fault_ledger(repo_id, catching_test, severity);
+CREATE TABLE IF NOT EXISTS flake_cases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id TEXT NOT NULL,
+    test_id TEXT NOT NULL,
+    error_sig TEXT NOT NULL,
+    first_seen INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL,
+    onset_sha TEXT NOT NULL,
+    branch_count INTEGER NOT NULL,
+    branches_json TEXT NOT NULL,
+    runs_on_tree INTEGER NOT NULL,
+    fails_on_tree INTEGER NOT NULL,
+    failure_rate_bps INTEGER NOT NULL CHECK (failure_rate_bps BETWEEN 0 AND 10000),
+    classification TEXT NOT NULL CHECK (classification IN ('flake','product_bug','infra','unknown')),
+    owner TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('open','investigating','quarantined','fixed','deleted')),
+    sla_due_at INTEGER NOT NULL,
+    fixed_at INTEGER NOT NULL DEFAULT 0,
+    check_id INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(repo_id, test_id, error_sig)
+);
+CREATE INDEX IF NOT EXISTS flake_cases_by_state ON flake_cases(repo_id, state, sla_due_at);
+CREATE TABLE IF NOT EXISTS test_observations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id TEXT NOT NULL,
+    test_id TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    tree_sha TEXT NOT NULL,
+    passed INTEGER NOT NULL CHECK (passed IN (0,1)),
+    duration_ms INTEGER NOT NULL CHECK (duration_ms>=0),
+    timeout_ms INTEGER NOT NULL CHECK (timeout_ms>=0),
+    error_sig TEXT NOT NULL,
+    stack_frame TEXT NOT NULL,
+    host_id TEXT NOT NULL,
+    observed_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS test_observations_by_observed_at ON test_observations(repo_id, test_id, observed_at);
+CREATE INDEX IF NOT EXISTS test_observations_by_error_sig ON test_observations(repo_id, test_id, error_sig, passed, observed_at);
+CREATE INDEX IF NOT EXISTS test_observations_by_tree_sha ON test_observations(repo_id, test_id, tree_sha, observed_at);
+CREATE TABLE IF NOT EXISTS ci_reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_id TEXT NOT NULL,
+    trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('cross_branch_outbreak','needs_spec_fix','test_bloat','bisect_or_canary')),
+    ref_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('open','proposed','approved','rejected','dismissed')),
+    diagnosis_md TEXT NOT NULL,
+    proposed_action TEXT NOT NULL CHECK (proposed_action IN ('','fix_cr','delete_test','quarantine','policy_change','spec_clarify')),
+    remedy_cr_id INTEGER NOT NULL,
+    token_cost_micros INTEGER NOT NULL CHECK (token_cost_micros>=0),
+    decided_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    decided_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ci_reviews_by_status ON ci_reviews(repo_id, status, created_at);
+CREATE INDEX IF NOT EXISTS ci_reviews_by_created_at ON ci_reviews(created_at, token_cost_micros);
+COMMIT;
+""")?
+    s
+}
+
+priv fn read_check(rows: bsqlite.RowSet, i: u64) -> CiCheck {
+    CiCheck {
+        id: number_cell(rows, i, 0),
+        repo_id: string_cell(rows, i, 1),
+        name: string_cell(rows, i, 2),
+        lang_tier: number_cell(rows, i, 3),
+        adapter: string_cell(rows, i, 4),
+        owner: string_cell(rows, i, 5),
+        tier: string_cell(rows, i, 6),
+        command: string_cell(rows, i, 7),
+        env_globs_json: string_cell(rows, i, 8),
+        budget_ms: number_cell(rows, i, 9),
+        critical_invariant: number_cell(rows, i, 10) != 0,
+        enabled: number_cell(rows, i, 11) != 0,
+        policy_version: number_cell(rows, i, 12),
+        created_at: number_cell(rows, i, 13),
+        updated_at: number_cell(rows, i, 14),
+    }
+}
+
+pub fn CiStore.create_check(mut s: CiStore, v: CiCheck) -> i64 needs { std.sys.Fs } fails { Error } {
+    s.write("INSERT INTO ci_checks (repo_id, name, lang_tier, adapter, owner, tier, command, env_globs_json, budget_ms, critical_invariant, enabled, policy_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+        txt(v.repo_id), txt(v.name), .Int(v.lang_tier), txt(v.adapter),
+        txt(v.owner), txt(v.tier), txt(v.command), txt(v.env_globs_json),
+        .Int(v.budget_ms), bit(v.critical_invariant), bit(v.enabled), .Int(v.policy_version),
+        .Int(v.created_at), .Int(v.updated_at),
+    ])?
+    s.db.last_insert_rowid()
+}
+
+pub fn CiStore.update_check(mut s: CiStore, v: CiCheck) needs { std.sys.Fs } fails { Error } {
+    s.write("UPDATE ci_checks SET name=?, lang_tier=?, adapter=?, owner=?, tier=?, command=?, env_globs_json=?, budget_ms=?, critical_invariant=?, enabled=?, updated_at=?, policy_version=policy_version+1 WHERE id=? AND repo_id=? AND policy_version=?", [
+        txt(v.name), .Int(v.lang_tier), txt(v.adapter), txt(v.owner),
+        txt(v.tier), txt(v.command), txt(v.env_globs_json), .Int(v.budget_ms),
+        bit(v.critical_invariant), bit(v.enabled), .Int(v.updated_at), .Int(v.id),
+        txt(v.repo_id), .Int(v.policy_version),
+    ])?
+}
+
+pub fn CiStore.delete_check(mut s: CiStore, id: i64) needs { std.sys.Fs } fails { Error } {
+    s.write("DELETE FROM ci_checks WHERE id=?", [.Int(id)])?
+}
+
+pub fn CiStore.get_check(mut s: CiStore, id: i64) -> Option<CiCheck> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT * FROM ci_checks WHERE id=?", [.Int(id)])?
+    if rows.len() == 0 { .None } else { .Some(read_check(rows, 0)) }
+}
+
+pub fn CiStore.list_checks(mut s: CiStore, repo_id: str) -> Vec<CiCheck> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT * FROM ci_checks WHERE repo_id=? ORDER BY id", [txt(repo_id)])?
+    let result: Vec<CiCheck> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() { result.push(read_check(rows, i)) }
+    result
+}
+
+priv fn read_check_change(rows: bsqlite.RowSet, i: u64) -> CiCheckChange {
+    CiCheckChange {
+        id: number_cell(rows, i, 0),
+        check_id: number_cell(rows, i, 1),
+        repo_id: string_cell(rows, i, 2),
+        proposer: string_cell(rows, i, 3),
+        direction: string_cell(rows, i, 4),
+        rationale: string_cell(rows, i, 5),
+        proposed_json: string_cell(rows, i, 6),
+        approved_by: string_cell(rows, i, 7),
+        state: string_cell(rows, i, 8),
+        created_at: number_cell(rows, i, 9),
+        decided_at: number_cell(rows, i, 10),
+    }
+}
+
+pub fn CiStore.create_check_change(mut s: CiStore, v: CiCheckChange) -> i64 needs { std.sys.Fs } fails { Error } {
+    if v.state != "pending" || !v.approved_by.is_empty() || v.decided_at != 0 {
+        fail Error.Invalid { detail: "a new proposal must be pending" }
+    }
+    s.write("INSERT INTO ci_check_changes (check_id, repo_id, proposer, direction, rationale, proposed_json, approved_by, state, created_at, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+        .Int(v.check_id), txt(v.repo_id), txt(v.proposer), txt(v.direction),
+        txt(v.rationale), txt(v.proposed_json), txt(v.approved_by), txt(v.state),
+        .Int(v.created_at), .Int(v.decided_at),
+    ])?
+    s.db.last_insert_rowid()
+}
+
+pub fn CiStore.update_check_change(mut s: CiStore, v: CiCheckChange) fails { Error } {
+    fail Error.Denied { detail: "check proposals are immutable, submit a new proposal" }
+}
+
+pub fn CiStore.delete_check_change(mut s: CiStore, id: i64) needs { std.sys.Fs } fails { Error } {
+    s.write("DELETE FROM ci_check_changes WHERE id=?", [.Int(id)])?
+}
+
+pub fn CiStore.get_check_change(mut s: CiStore, id: i64) -> Option<CiCheckChange> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT * FROM ci_check_changes WHERE id=?", [.Int(id)])?
+    if rows.len() == 0 { .None } else { .Some(read_check_change(rows, 0)) }
+}
+
+pub fn CiStore.list_check_changes(mut s: CiStore, repo_id: str) -> Vec<CiCheckChange> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT * FROM ci_check_changes WHERE repo_id=? ORDER BY id", [txt(repo_id)])?
+    let result: Vec<CiCheckChange> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() { result.push(read_check_change(rows, i)) }
+    result
+}
+
+priv fn read_fault(rows: bsqlite.RowSet, i: u64) -> FaultEntry {
+    FaultEntry {
+        id: number_cell(rows, i, 0),
+        repo_id: string_cell(rows, i, 1),
+        bad_sha: string_cell(rows, i, 2),
+        good_sha: string_cell(rows, i, 3),
+        catching_test: string_cell(rows, i, 4),
+        severity: string_cell(rows, i, 5),
+        source: string_cell(rows, i, 6),
+        verified_k: number_cell(rows, i, 7),
+        notes: string_cell(rows, i, 8),
+        created_at: number_cell(rows, i, 9),
+        check_id: number_cell(rows, i, 10),
+    }
+}
+
+pub fn CiStore.create_fault(mut s: CiStore, v: FaultEntry) -> i64 needs { std.sys.Fs } fails { Error } {
+    s.write("INSERT INTO fault_ledger (repo_id, bad_sha, good_sha, catching_test, severity, source, verified_k, notes, created_at, check_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+        txt(v.repo_id), txt(v.bad_sha), txt(v.good_sha), txt(v.catching_test),
+        txt(v.severity), txt(v.source), .Int(v.verified_k), txt(v.notes),
+        .Int(v.created_at), .Int(v.check_id),
+    ])?
+    s.db.last_insert_rowid()
+}
+
+pub fn CiStore.update_fault(mut s: CiStore, v: FaultEntry) needs { std.sys.Fs } fails { Error } {
+    s.write("UPDATE fault_ledger SET bad_sha=?, good_sha=?, catching_test=?, severity=?, source=?, verified_k=?, notes=?, check_id=? WHERE id=? AND repo_id=?", [
+        txt(v.bad_sha), txt(v.good_sha), txt(v.catching_test), txt(v.severity),
+        txt(v.source), .Int(v.verified_k), txt(v.notes), .Int(v.check_id), .Int(v.id),
+        txt(v.repo_id),
+    ])?
+}
+
+pub fn CiStore.delete_fault(mut s: CiStore, id: i64) needs { std.sys.Fs } fails { Error } {
+    s.write("DELETE FROM fault_ledger WHERE id=?", [.Int(id)])?
+}
+
+pub fn CiStore.get_fault(mut s: CiStore, id: i64) -> Option<FaultEntry> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT * FROM fault_ledger WHERE id=?", [.Int(id)])?
+    if rows.len() == 0 { .None } else { .Some(read_fault(rows, 0)) }
+}
+
+pub fn CiStore.list_faults(mut s: CiStore, repo_id: str) -> Vec<FaultEntry> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT * FROM fault_ledger WHERE repo_id=? ORDER BY id", [txt(repo_id)])?
+    let result: Vec<FaultEntry> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() { result.push(read_fault(rows, i)) }
+    result
+}
+
+priv fn read_flake_case(rows: bsqlite.RowSet, i: u64) -> FlakeCase {
+    FlakeCase {
+        id: number_cell(rows, i, 0),
+        repo_id: string_cell(rows, i, 1),
+        test_id: string_cell(rows, i, 2),
+        error_sig: string_cell(rows, i, 3),
+        first_seen: number_cell(rows, i, 4),
+        last_seen: number_cell(rows, i, 5),
+        onset_sha: string_cell(rows, i, 6),
+        branch_count: number_cell(rows, i, 7),
+        branches_json: string_cell(rows, i, 8),
+        runs_on_tree: number_cell(rows, i, 9),
+        fails_on_tree: number_cell(rows, i, 10),
+        failure_rate_bps: number_cell(rows, i, 11),
+        classification: string_cell(rows, i, 12),
+        owner: string_cell(rows, i, 13),
+        state: string_cell(rows, i, 14),
+        sla_due_at: number_cell(rows, i, 15),
+        fixed_at: number_cell(rows, i, 16),
+        check_id: number_cell(rows, i, 17),
+    }
+}
+
+priv fn fix_boundary(mut s: CiStore, v: FlakeCase) -> i64 needs { std.sys.Fs } fails { Error } {
+    if v.state != "fixed" || (v.fixed_at > 0 && v.fixed_at >= v.last_seen) { return v.fixed_at }
+    let rows = query_rows(mut s, "SELECT MAX(observed_at) FROM test_observations WHERE repo_id=? AND test_id=?", [
+        txt(v.repo_id), txt(v.test_id),
+    ])?
+    std.num.max(v.last_seen, number_cell(rows, 0, 0))
+}
+
+pub fn CiStore.create_flake_case(mut s: CiStore, v: FlakeCase) -> i64 needs { std.sys.Fs } fails { Error } {
+    let fixed_at = fix_boundary(mut s, v)?
+    s.write("INSERT INTO flake_cases (repo_id, test_id, error_sig, first_seen, last_seen, onset_sha, branch_count, branches_json, runs_on_tree, fails_on_tree, failure_rate_bps, classification, owner, state, sla_due_at, fixed_at, check_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+        txt(v.repo_id), txt(v.test_id), txt(v.error_sig), .Int(v.first_seen),
+        .Int(v.last_seen), txt(v.onset_sha), .Int(v.branch_count), txt(v.branches_json),
+        .Int(v.runs_on_tree), .Int(v.fails_on_tree), .Int(v.failure_rate_bps), txt(v.classification),
+        txt(v.owner), txt(v.state), .Int(v.sla_due_at), .Int(fixed_at), .Int(v.check_id),
+    ])?
+    s.db.last_insert_rowid()
+}
+
+pub fn CiStore.update_flake_case(mut s: CiStore, v: FlakeCase) needs { std.sys.Fs } fails { Error } {
+    let fixed_at = fix_boundary(mut s, v)?
+    s.write("UPDATE flake_cases SET test_id=?, error_sig=?, first_seen=?, last_seen=?, onset_sha=?, branch_count=?, branches_json=?, runs_on_tree=?, fails_on_tree=?, failure_rate_bps=?, classification=?, owner=?, state=?, sla_due_at=?, fixed_at=?, check_id=? WHERE id=? AND repo_id=?", [
+        txt(v.test_id), txt(v.error_sig), .Int(v.first_seen), .Int(v.last_seen),
+        txt(v.onset_sha), .Int(v.branch_count), txt(v.branches_json), .Int(v.runs_on_tree),
+        .Int(v.fails_on_tree), .Int(v.failure_rate_bps), txt(v.classification), txt(v.owner),
+        txt(v.state), .Int(v.sla_due_at), .Int(fixed_at), .Int(v.check_id), .Int(v.id), txt(v.repo_id),
+    ])?
+}
+
+pub fn CiStore.delete_flake_case(mut s: CiStore, id: i64) needs { std.sys.Fs } fails { Error } {
+    s.write("DELETE FROM flake_cases WHERE id=?", [.Int(id)])?
+}
+
+pub fn CiStore.get_flake_case(mut s: CiStore, id: i64) -> Option<FlakeCase> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT * FROM flake_cases WHERE id=?", [.Int(id)])?
+    if rows.len() == 0 { .None } else { .Some(read_flake_case(rows, 0)) }
+}
+
+pub fn CiStore.list_flake_cases(mut s: CiStore, repo_id: str) -> Vec<FlakeCase> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT * FROM flake_cases WHERE repo_id=? ORDER BY id", [txt(repo_id)])?
+    let result: Vec<FlakeCase> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() { result.push(read_flake_case(rows, i)) }
+    result
+}
+
+priv fn read_observation(rows: bsqlite.RowSet, i: u64) -> TestObservation {
+    TestObservation {
+        id: number_cell(rows, i, 0),
+        repo_id: string_cell(rows, i, 1),
+        test_id: string_cell(rows, i, 2),
+        branch: string_cell(rows, i, 3),
+        tree_sha: string_cell(rows, i, 4),
+        passed: number_cell(rows, i, 5) != 0,
+        duration_ms: number_cell(rows, i, 6),
+        timeout_ms: number_cell(rows, i, 7),
+        error_sig: string_cell(rows, i, 8),
+        stack_frame: string_cell(rows, i, 9),
+        host_id: string_cell(rows, i, 10),
+        observed_at: number_cell(rows, i, 11),
+    }
+}
+
+pub fn CiStore.create_observation(mut s: CiStore, v: TestObservation) -> i64 needs { std.sys.Fs } fails { Error } {
+    s.write("INSERT INTO test_observations (repo_id, test_id, branch, tree_sha, passed, duration_ms, timeout_ms, error_sig, stack_frame, host_id, observed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+        txt(v.repo_id), txt(v.test_id), txt(v.branch), txt(v.tree_sha),
+        bit(v.passed), .Int(v.duration_ms), .Int(v.timeout_ms), txt(v.error_sig),
+        txt(v.stack_frame), txt(v.host_id), .Int(v.observed_at),
+    ])?
+    s.db.last_insert_rowid()
+}
+
+pub fn CiStore.update_observation(mut s: CiStore, v: TestObservation) needs { std.sys.Fs } fails { Error } {
+    s.write("UPDATE test_observations SET test_id=?, branch=?, tree_sha=?, passed=?, duration_ms=?, timeout_ms=?, error_sig=?, stack_frame=?, host_id=?, observed_at=? WHERE id=? AND repo_id=?", [
+        txt(v.test_id), txt(v.branch), txt(v.tree_sha), bit(v.passed),
+        .Int(v.duration_ms), .Int(v.timeout_ms), txt(v.error_sig), txt(v.stack_frame),
+        txt(v.host_id), .Int(v.observed_at), .Int(v.id), txt(v.repo_id),
+    ])?
+}
+
+pub fn CiStore.delete_observation(mut s: CiStore, id: i64) needs { std.sys.Fs } fails { Error } {
+    s.write("DELETE FROM test_observations WHERE id=?", [.Int(id)])?
+}
+
+pub fn CiStore.get_observation(mut s: CiStore, id: i64) -> Option<TestObservation> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT * FROM test_observations WHERE id=?", [.Int(id)])?
+    if rows.len() == 0 { .None } else { .Some(read_observation(rows, 0)) }
+}
+
+pub fn CiStore.list_observations(mut s: CiStore, repo_id: str, test_id: str, since_ts: i64) -> Vec<TestObservation> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT * FROM test_observations WHERE repo_id=? AND test_id=? AND observed_at>=? ORDER BY observed_at, id", [txt(repo_id), txt(test_id), .Int(since_ts)])?
+    let result: Vec<TestObservation> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() { result.push(read_observation(rows, i)) }
+    result
+}
+
+priv fn read_review(rows: bsqlite.RowSet, i: u64) -> CiReviewRecord {
+    CiReviewRecord {
+        id: number_cell(rows, i, 0),
+        repo_id: string_cell(rows, i, 1),
+        trigger_kind: string_cell(rows, i, 2),
+        ref_id: string_cell(rows, i, 3),
+        status: string_cell(rows, i, 4),
+        diagnosis_md: string_cell(rows, i, 5),
+        proposed_action: string_cell(rows, i, 6),
+        remedy_cr_id: number_cell(rows, i, 7),
+        token_cost_micros: number_cell(rows, i, 8),
+        decided_by: string_cell(rows, i, 9),
+        created_at: number_cell(rows, i, 10),
+        decided_at: number_cell(rows, i, 11),
+    }
+}
+
+pub fn CiStore.create_review(mut s: CiStore, v: CiReviewRecord) -> i64 needs { std.sys.Fs } fails { Error } {
+    s.write("INSERT INTO ci_reviews (repo_id, trigger_kind, ref_id, status, diagnosis_md, proposed_action, remedy_cr_id, token_cost_micros, decided_by, created_at, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+        txt(v.repo_id), txt(v.trigger_kind), txt(v.ref_id), txt(v.status),
+        txt(v.diagnosis_md), txt(v.proposed_action), .Int(v.remedy_cr_id), .Int(v.token_cost_micros),
+        txt(v.decided_by), .Int(v.created_at), .Int(v.decided_at),
+    ])?
+    s.db.last_insert_rowid()
+}
+
+pub fn CiStore.update_review(mut s: CiStore, v: CiReviewRecord) needs { std.sys.Fs } fails { Error } {
+    s.write("UPDATE ci_reviews SET trigger_kind=?, ref_id=?, status=?, diagnosis_md=?, proposed_action=?, remedy_cr_id=?, token_cost_micros=?, decided_by=?, decided_at=? WHERE id=? AND repo_id=?", [
+        txt(v.trigger_kind), txt(v.ref_id), txt(v.status), txt(v.diagnosis_md),
+        txt(v.proposed_action), .Int(v.remedy_cr_id), .Int(v.token_cost_micros), txt(v.decided_by),
+        .Int(v.decided_at), .Int(v.id), txt(v.repo_id),
+    ])?
+}
+
+pub fn CiStore.delete_review(mut s: CiStore, id: i64) needs { std.sys.Fs } fails { Error } {
+    s.write("DELETE FROM ci_reviews WHERE id=?", [.Int(id)])?
+}
+
+pub fn CiStore.get_review(mut s: CiStore, id: i64) -> Option<CiReviewRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT * FROM ci_reviews WHERE id=?", [.Int(id)])?
+    if rows.len() == 0 { .None } else { .Some(read_review(rows, 0)) }
+}
+
+pub fn CiStore.list_reviews(mut s: CiStore, repo_id: str) -> Vec<CiReviewRecord> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT * FROM ci_reviews WHERE repo_id=? ORDER BY id", [txt(repo_id)])?
+    let result: Vec<CiReviewRecord> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() { result.push(read_review(rows, i)) }
+    result
+}
+
+pub fn CiStore.get_flake_by_signature(mut s: CiStore, repo_id: str, test_id: str, error_sig: str) -> Option<FlakeCase> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT * FROM flake_cases WHERE repo_id=? AND test_id=? AND error_sig=?", [txt(repo_id), txt(test_id), txt(error_sig)])?
+    if rows.len() == 0 { .None } else { .Some(read_flake_case(rows, 0)) }
+}
+
+pub fn CiStore.sum_reviewer_spend_micros_since(mut s: CiStore, since_ts: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT SUM(token_cost_micros) FROM ci_reviews WHERE created_at>=?", [.Int(since_ts)])?
+    number_cell(rows, 0, 0)
+}
+
+pub fn CiStore.reject_check_change(mut s: CiStore, change_id: i64, decided_by: str, is_agent: bool, now_ts: i64) needs { std.sys.Fs } fails { Error } {
+    if is_agent { fail Error.Denied { detail: "only humans may reject check changes" } }
+    if decided_by.trim().is_empty() { fail Error.Invalid { detail: "expected a reviewer" } }
+    s.write("UPDATE ci_check_changes SET state='rejected', approved_by=?, decided_at=? WHERE id=? AND state='pending'", [
+        txt(decided_by), .Int(now_ts), .Int(change_id),
+    ])?
+}
+
+priv fn apply_proposal(mut c: CiCheck, change: CiCheckChange) fails { Error } {
+    let value = std.json.Value.parse(change.proposed_json) catch { _ => fail Error.Invalid { detail: "invalid proposed JSON" } }
+    let .Object { keys, values } = value else { fail Error.Invalid { detail: "expected a check object" } }
+    let touched = false
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let v = values[i]
+        let bad = Error.Invalid { detail: "invalid or stale check field $key" }
+        match key {
+            "id" => { if v.as_i64() != .Some(c.id) { fail bad } }
+            "repo_id" => { if v.as_str() != .Some(c.repo_id.clone()) { fail bad } }
+            "policy_version" => { if v.as_i64() != .Some(c.policy_version) { fail bad } }
+            "created_at" => {}
+            "updated_at" => {}
+            "name" => { c.name = v.as_str() ?? fail bad }
+            "lang_tier" => { c.lang_tier = v.as_i64() ?? fail bad }
+            "adapter" => { c.adapter = v.as_str() ?? fail bad }
+            "owner" => { c.owner = v.as_str() ?? fail bad }
+            "tier" => { c.tier = v.as_str() ?? fail bad }
+            "command" => { c.command = v.as_str() ?? fail bad }
+            "env_globs_json" => {
+                c.env_globs_json = v.as_str() ?? fail bad
+                let _ = std.json.decode<Vec<str>>(c.env_globs_json) catch { _ => fail bad }
+            }
+            "budget_ms" => { c.budget_ms = v.as_i64() ?? fail bad }
+            "critical_invariant" => { c.critical_invariant = v.as_bool() ?? fail bad }
+            "enabled" => { c.enabled = v.as_bool() ?? fail bad }
+            _ => fail bad
+        }
+        if key != "id" && key != "repo_id" && key != "policy_version" && key != "created_at" && key != "updated_at" {
+            touched = true
+        }
+    }
+    if change.direction == "prune" { c.enabled = false }
+    else if !touched { fail Error.Invalid { detail: "empty proposal" } }
+}
+
+pub fn CiStore.approve_check_change(mut s: CiStore, change_id: i64, approved_by: str, is_agent: bool, now_ts: i64) -> CiCheck needs { std.sys.Fs } fails { Error } {
+    if is_agent { fail Error.Denied { detail: "only humans may approve check changes" } }
+    run_script(mut s, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try run_script(mut s, "ROLLBACK") }
+    let .Some(change) = s.get_check_change(change_id)? else { fail Error.Invalid { detail: "unknown proposal" } }
+    if change.state != "pending" || approved_by.trim().is_empty() { fail Error.Invalid { detail: "expected pending proposal and approver" } }
+    let .Some(c) = s.get_check(change.check_id)? else { fail Error.Invalid { detail: "unknown check" } }
+    if c.repo_id != change.repo_id { fail Error.Invalid { detail: "repository mismatch" } }
+    apply_proposal(mut c, change)?
+    c.updated_at = now_ts
+    s.update_check(c)?
+    s.write("UPDATE ci_check_changes SET state='approved', approved_by=?, decided_at=? WHERE id=? AND state='pending'", [
+        txt(approved_by), .Int(now_ts), .Int(change_id),
+    ])?
+    run_script(mut s, "COMMIT")?
+    c.policy_version += 1
+    c
+}

@@ -1,0 +1,81 @@
+namespace providers
+
+@derive(std.Json)
+pub struct ReapCandidate {
+    pub runner_id: str
+    pub reason: str
+    pub mark_failed: bool
+}
+
+@derive(std.Json)
+pub struct ReapReport {
+    pub reaped_boot_timeout: u64
+    pub reaped_draining: u64
+    pub reaped_max_age: u64
+    pub candidates: Vec<ReapCandidate>
+}
+
+/// Identifies runners that must be terminated (or retried if already Draining).
+/// Does NOT mark runners Terminated until the caller confirms provider deletion succeeded,
+/// preventing leaked VMs when a cloud DELETE fails or returns Azure 202 Accepted.
+pub fn find_reap_candidates(
+    mut store: core.Store,
+    policy: core.PolicyConfig,
+    now_s: i64,
+) -> ReapReport needs { std.sys.Fs } fails { core.StoreError } {
+    let active = store.list_active_runners()?
+    let boot_count: u64 = 0
+    let drain_count: u64 = 0
+    let max_age_count: u64 = 0
+    let out: Vec<ReapCandidate> = []
+
+    for r in active {
+        if r.simulated { continue }
+        let age = if now_s > r.created_at_s { (now_s - r.created_at_s).to_u64() } else { 0u64 }
+
+        if r.state is .Queued | .Provisioning | .Booting {
+            if age >= policy.boot_timeout_secs {
+                boot_count += 1
+                out.push(ReapCandidate {
+                    runner_id: r.id.clone(),
+                    reason: "boot_timeout",
+                    mark_failed: true,
+                })
+            }
+        } else if r.state is .Draining {
+            // Keep retrying deletion until provider confirms VM is gone
+            drain_count += 1
+            out.push(ReapCandidate {
+                runner_id: r.id.clone(),
+                reason: "draining_retry",
+                mark_failed: false,
+            })
+        } else if r.state is .Running {
+            let max_s = if policy.max_job_secs > 0 { policy.max_job_secs } else { 5400u64 }
+            let hb_active = r.last_heartbeat_s > r.started_at_s && r.started_at_s > 0
+            let hb_age = if now_s > r.last_heartbeat_s { (now_s - r.last_heartbeat_s).to_u64() } else { 0u64 }
+            if age >= max_s {
+                max_age_count += 1
+                out.push(ReapCandidate {
+                    runner_id: r.id.clone(),
+                    reason: "max_job_secs_exceeded",
+                    mark_failed: false,
+                })
+            } else if hb_active && hb_age >= policy.idle_reap_secs * 2 {
+                drain_count += 1
+                out.push(ReapCandidate {
+                    runner_id: r.id.clone(),
+                    reason: "heartbeat_lost",
+                    mark_failed: false,
+                })
+            }
+        }
+    }
+
+    ReapReport {
+        reaped_boot_timeout: boot_count,
+        reaped_draining: drain_count,
+        reaped_max_age: max_age_count,
+        candidates: out,
+    }
+}

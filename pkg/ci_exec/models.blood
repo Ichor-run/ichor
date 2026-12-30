@@ -1,0 +1,98 @@
+namespace ci_exec
+
+@derive(std.Json)
+pub struct EnvManifestInput {
+    pub path: str
+    pub sha256: str
+}
+
+@derive(std.Json)
+pub struct EnvMountSpec {
+    pub env_hash: str
+    pub platform: str
+    pub image_path: str = ""
+    pub lower_dir: str = ""
+    pub upper_dir: str = ""
+    pub work_dir: str = ""
+    pub merged_dir: str = ""
+    pub mount_args: Vec<str> = []
+    pub env_vars: Vec<str> = []
+    pub host_mount_args: Vec<str> = []
+    pub tmpfs_mount_args: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct ActionSpec {
+    pub env_hash: str
+    pub effective_tree_sha: str
+    pub command: str
+    pub target_id: str
+    pub env_digest: str
+    pub priority: str = "speculative"
+}
+
+@derive(std.Json)
+pub struct ActionOutcome {
+    pub ok: bool = false
+    pub exit_code: i32 = 0
+    pub stdout_digest: str = ""
+    pub stderr_tail: str = ""
+    pub duration_ms: i64 = 0
+    pub from_cache: bool = false
+}
+
+@derive(std.Json)
+pub struct SubscriberEntry {
+    pub sub_id: str
+    pub caller_tag: str
+    pub priority: str
+}
+
+@derive(std.Json)
+pub struct FlightRecord {
+    pub action_key: str = ""
+    pub flight_id: str = ""
+    pub state: str = "queued"
+    pub priority: str = "speculative"
+    pub subscribers: Vec<SubscriberEntry> = []
+    pub grace_until_ts: i64 = 0
+    pub outcome: Option<ActionOutcome> = .None
+}
+
+@derive(std.Json)
+pub struct SubscribeResult {
+    pub flight_id: str = ""
+    pub sub_id: str = ""
+    pub action_key: str
+    pub joined_existing: bool = false
+    pub cache_hit: bool = false
+    pub cached_outcome: Option<ActionOutcome> = .None
+}
+
+@derive(std.Json)
+pub struct BatchCandidate {
+    pub cr_id: i64
+    pub repo_id: str
+    pub target_branch: str
+    pub priority: i64 = 0
+    pub signatures: Vec<u64> = []
+    pub enqueued_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct ParallelBatchPlan {
+    pub lane_id: i64
+    pub repo_id: str = ""
+    pub target_branch: str
+    pub cr_ids: Vec<i64> = []
+    pub combined_sigs: Vec<u64> = []
+}
+
+@derive(std.Json)
+pub struct BisectStep {
+    pub action: str
+    pub left_cr_ids: Vec<i64> = []
+    pub right_cr_ids: Vec<i64> = []
+    pub failed_targets_only: Vec<str> = []
+    pub culprit_cr_id: i64 = 0
+}

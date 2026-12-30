@@ -1,0 +1,168 @@
+namespace ci_control
+
+priv struct Evidence {
+    branches: Vec<str> = []
+    first_seen: i64 = 0
+    onset_sha: str = ""
+    failures: i64 = 0
+    timeouts: i64 = 0
+    matching_frames: i64 = 0
+    same_host: i64 = 0
+    passes_on_tree: i64 = 0
+    runs_on_tree: i64 = 0
+    fails_on_tree: i64 = 0
+}
+
+priv fn evidence(mut s: CiStore, obs: TestObservation, now: i64, fixed_at: i64) -> Evidence needs { std.sys.Fs } fails { Error } {
+    let e = Evidence { first_seen: obs.observed_at, onset_sha: obs.tree_sha.clone() }
+    let failures = query_rows(mut s, "SELECT branch, tree_sha, stack_frame, host_id, duration_ms, timeout_ms, observed_at FROM test_observations WHERE repo_id=? AND test_id=? AND error_sig=? AND passed=0 AND observed_at>? AND observed_at>=? AND observed_at<=? ORDER BY observed_at, id", [
+        txt(obs.repo_id), txt(obs.test_id), txt(obs.error_sig), .Int(fixed_at), .Int(now - 86_400), .Int(now),
+    ])?
+    let seen: Set<str> = Set.new()
+    for i in 0..failures.len() {
+        let branch = string_cell(failures, i, 0)
+        if !branch.is_empty() && seen.insert(branch.clone()) { e.branches.push(move branch) }
+        if i == 0 {
+            e.first_seen = number_cell(failures, i, 6)
+            e.onset_sha = string_cell(failures, i, 1)
+        }
+        e.failures += 1
+        if !obs.stack_frame.is_empty() && string_cell(failures, i, 2) == obs.stack_frame { e.matching_frames += 1 }
+        if !obs.host_id.is_empty() && string_cell(failures, i, 3) == obs.host_id { e.same_host += 1 }
+        let timeout = number_cell(failures, i, 5)
+        if timeout > 0 && number_cell(failures, i, 4) >= timeout - timeout / 20 { e.timeouts += 1 }
+    }
+    let tree = query_rows(mut s, "SELECT passed, error_sig, COUNT(*) FROM test_observations WHERE repo_id=? AND test_id=? AND tree_sha=? AND observed_at>? AND observed_at<=? GROUP BY passed, error_sig", [
+        txt(obs.repo_id), txt(obs.test_id), txt(obs.tree_sha), .Int(fixed_at), .Int(now),
+    ])?
+    for i in 0..tree.len() {
+        let n = number_cell(tree, i, 2)
+        e.runs_on_tree += n
+        if number_cell(tree, i, 0) != 0 { e.passes_on_tree += n }
+        else if string_cell(tree, i, 1) == obs.error_sig { e.fails_on_tree += n }
+    }
+    e
+}
+
+priv fn sprt(runs: i64, failures: i64) -> i64 {
+    let log_fail_ratio: f64 = 1.6094379124341003
+    let log_pass_ratio: f64 = -0.0412429585340492
+    let log_boundary: f64 = 2.9444389791664403
+    let llr = failures.to_f64() * log_fail_ratio + (runs - failures).to_f64() * log_pass_ratio
+    if llr >= log_boundary { return 1 }
+    if llr <= -log_boundary { return -1 }
+    0
+}
+
+priv fn classify(e: Evidence, signature: str) -> str {
+    if e.passes_on_tree > 0 && e.fails_on_tree > 0 { return "flake" }
+    if e.matching_frames >= 2 && e.matching_frames == e.failures { return "product_bug" }
+    let sig = std.text.ascii_lower_str(signature)
+    if (e.failures > 0 && e.timeouts * 2 >= e.failures) || sig.contains("timeout") || sig.contains("infra") ||
+        sig.contains("connection reset") || sig.contains("no space left") || sig.contains("runner lost") {
+        return "infra"
+    }
+    if e.same_host >= 2 && e.same_host == e.failures && e.matching_frames == 0 { return "infra" }
+    if e.runs_on_tree >= 2 && e.runs_on_tree == e.fails_on_tree { return "product_bug" }
+    "unknown"
+}
+
+priv fn route_failure(mut s: CiStore, obs: TestObservation, owner: str, now: i64) -> Option<FlakeCase> needs { std.sys.Fs } fails { Error } {
+    let c = s.get_flake_by_signature(obs.repo_id, obs.test_id, obs.error_sig)? ?? FlakeCase {}
+    if obs.observed_at <= c.fixed_at { return .None }
+    let e = evidence(mut s, obs, now, c.fixed_at)?
+    let fresh = c.id == 0 || c.state == "fixed" || c.state == "deleted"
+    if fresh && e.branches.len() < 2 && (obs.tree_sha.is_empty() || sprt(e.passes_on_tree + e.fails_on_tree, e.fails_on_tree) != 1) {
+        return .None
+    }
+    if fresh {
+        c.repo_id = obs.repo_id.clone()
+        c.test_id = obs.test_id.clone()
+        c.error_sig = obs.error_sig.clone()
+        c.owner = owner.clone()
+        c.sla_due_at = now + 86_400
+        c.first_seen = e.first_seen
+        c.onset_sha = e.onset_sha.clone()
+        c.state = "open"
+    }
+    c.last_seen = std.num.max(c.last_seen, obs.observed_at)
+    c.branch_count = e.branches.len().to_i64()
+    c.branches_json = std.json.encode(e.branches)
+    c.runs_on_tree = e.runs_on_tree
+    c.fails_on_tree = e.fails_on_tree
+    c.failure_rate_bps = if e.runs_on_tree > 0 { e.fails_on_tree * 10_000 / e.runs_on_tree } else { 0 }
+    c.classification = classify(e, obs.error_sig)
+    if c.id == 0 { c.id = s.create_flake_case(c)? } else { s.update_flake_case(c)? }
+    .Some(c)
+}
+
+priv fn refresh_after_pass(mut s: CiStore, obs: TestObservation, now: i64) needs { std.sys.Fs } fails { Error } {
+    let cases = query_rows(mut s, "SELECT error_sig FROM flake_cases WHERE repo_id=? AND test_id=? AND fixed_at<? AND state NOT IN ('fixed','deleted')", [
+        txt(obs.repo_id), txt(obs.test_id), .Int(obs.observed_at),
+    ])?
+    for i in 0..cases.len() {
+        let rows = query_rows(mut s, "SELECT * FROM test_observations WHERE repo_id=? AND test_id=? AND error_sig=? AND passed=0 AND observed_at>=? AND observed_at<=? ORDER BY observed_at DESC, id DESC LIMIT 1", [
+            txt(obs.repo_id), txt(obs.test_id), txt(string_cell(cases, i, 0)), .Int(now - 86_400), .Int(now),
+        ])?
+        if rows.len() == 0 { continue }
+        let latest = read_observation(rows, 0)
+        if latest.tree_sha == obs.tree_sha { let _ = route_failure(mut s, latest, "", now)? }
+    }
+}
+
+pub fn record_observation_and_route(mut store: CiStore, obs: TestObservation, default_owner: str, now_ts: i64) -> Option<FlakeCase> needs { std.sys.Fs } fails { Error } {
+    let sample = obs.clone()
+    if sample.observed_at == 0 { sample.observed_at = now_ts }
+    run_script(mut store, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try run_script(mut store, "ROLLBACK") }
+    let _ = store.create_observation(sample)?
+    let result: Option<FlakeCase> = if sample.observed_at > now_ts || sample.observed_at < now_ts - 86_400 {
+        .None
+    } else if sample.passed {
+        refresh_after_pass(mut store, sample, now_ts)?
+        .None
+    } else {
+        route_failure(mut store, sample, default_owner, now_ts)?
+    }
+    run_script(mut store, "COMMIT")?
+    result
+}
+
+priv fn matches_check(check: CiCheck, repo: str, id: i64, test_id: str) -> bool {
+    check.repo_id == repo && (if id == 0 { check.name == test_id } else { check.id == id })
+}
+
+pub fn compute_check_roi(checks: [CiCheck], faults: [FaultEntry], flakes: [FlakeCase], compute_mins_by_check: [(i64, i64)]) -> Vec<CheckRoiRow> {
+    let out: Vec<CheckRoiRow> = Vec.with_capacity(checks.len())
+    let costs: Map<i64, i64> = Map.new()
+    for pair in compute_mins_by_check {
+        let previous = costs.lookup(pair.0) ?? 0
+        costs.insert(pair.0, previous + pair.1)
+    }
+    for check in checks {
+        let row = CheckRoiRow {
+            check_id: check.id, repo_id: check.repo_id.clone(), name: check.name.clone(),
+            compute_mins: costs.lookup(check.id) ?? 0, category: "redundant_candidate",
+        }
+        let protected = check.critical_invariant
+        for fault in faults {
+            if !matches_check(check, fault.repo_id, fault.check_id, fault.catching_test) { continue }
+            row.fault_count += 1
+            if fault.severity == "sev1" { protected = true }
+        }
+        for incident in flakes {
+            if !matches_check(check, incident.repo_id, incident.check_id, incident.test_id) ||
+                incident.classification != "flake" || incident.state == "fixed" || incident.state == "deleted" { continue }
+            row.flake_count += 1
+            row.flake_tax += std.num.max(1, incident.fails_on_tree)
+        }
+        let catches_per_hour = 60.0 * row.fault_count.to_f64() / std.num.max(1, row.compute_mins).to_f64()
+        row.roi_score = catches_per_hour / (1.0 + row.flake_tax.to_f64())
+        if protected { row.category = "exempt_critical" }
+        else if row.fault_count > 0 { row.category = "load_bearing" }
+        else if row.compute_mins < 10 { row.category = "new_unmeasured" }
+        else if row.flake_tax > 0 { row.category = "noisy_flake" }
+        out.push(move row)
+    }
+    out
+}

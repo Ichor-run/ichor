@@ -1,0 +1,661 @@
+namespace forge_http
+
+priv const ZERO: str = "0000000000000000000000000000000000000000"
+
+priv fn config(root: str) -> GitHttpConfig {
+    GitHttpConfig {
+        storage: forge.ForgeStorageConfig {
+            repos_dir: "$root/repos", lfs_dir: "$root/lfs", hooks_dir: "$root/hooks", logs_dir: "$root/logs",
+        },
+        public_base_url: "https://git.example.test", internal_hook_url: "http://127.0.0.1:1",
+        hook_secret: "test-secret", admin_token: "owner-token",
+    }
+}
+
+priv fn git(disk: str, args: [str], input: str) -> str needs { netffi.RawNet } fails { netffi.Error, std.Malformed } {
+    let argv: Vec<str> = ["git"]
+    for arg in args { argv.push(arg.clone()) }
+    let result = netffi.exec_pipe(argv, ["GIT_CONFIG_NOSYSTEM=1", "HOME=/nonexistent"], disk, input)?
+    assert result.exit_code == 0
+    std.text.from_utf8(result.stdout)?.trim()
+}
+
+priv fn commit(disk: str, text: str, parent: str) -> str needs { netffi.RawNet } fails { netffi.Error, std.Malformed } {
+    let blob = git(disk, ["hash-object", "-w", "--stdin"], text)?
+    let tree = git(disk, ["mktree"], "100644 blob $blob\tnotes.txt\n")?
+    let ancestry = if parent.is_empty() { "" } else { "parent $parent\n" }
+    let who = "A User <a@example.test> 1700000000 +0000"
+    git(disk, ["hash-object", "-w", "-t", "commit", "--stdin"], "tree $tree\n${ancestry}author $who\ncommitter $who\n\nsubject\n")?
+}
+
+priv fn basic(key: str) -> str {
+    "Basic ${netffi.base64_encode(std.bytes.of_str("x-access-token:$key"))}"
+}
+
+priv fn packet(line: str) -> str {
+    "${std.text.fmt_hex_u64(line.len() + 4, 4)}$line"
+}
+
+priv fn response_text(r: http.Response) -> str {
+    std.text.from_utf8_slice(r.body.as_bytes()) ?? ""
+}
+
+test "discovery and RPC challenge uniformly and distinguish scope from invalid credentials" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = config(d.path())
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let repo = forge.create_bare_repo(mut s, cfg.storage, "team", "one", "", "private", "main")?
+        let _ = forge.create_bare_repo(mut s, cfg.storage, "team", "two", "", "private", "main")?
+        let (token, key) = forge.mint_token(mut s, forge.TokenSpec {
+            name: "reader", scopes_json: "[\"*\"]", read_only: true, repos_json: "[\"${repo.id}\"]",
+        })?
+        let auth = basic(key)
+        for name in ["one.git", "missing", "two"] {
+            for service in ["git-upload-pack", "git-receive-pack"] {
+                for header in ["", "Basic !!!", "Bearer invalid"] {
+                    let a = handle_info_refs(mut s, cfg, "team", name, service, "", header)
+                    let b = handle_git_rpc(mut s, cfg, "team", name, service, "", "", "", header, b"")
+                    assert a.status == 401 && b.status == 401
+                    assert a.header("WWW-Authenticate") == .Some("Basic realm=\"Ichor Git\"")
+                    assert a.headers == b.headers && response_text(a) == "Unauthorized\n" && response_text(a) == response_text(b)
+                }
+            }
+        }
+        assert handle_info_refs(mut s, cfg, "team", "one.git", "git-upload-pack", "version=1", auth).status == 200
+        assert handle_info_refs(mut s, cfg, "team", "one", "git-receive-pack", "", auth).status == 403
+        for name in ["two", "missing"] {
+            assert handle_info_refs(mut s, cfg, "team", name, "git-upload-pack", "", auth).status == 404
+            assert handle_info_refs(mut s, cfg, "team", name, "git-receive-pack", "", auth).status == 404
+        }
+        let admin = "Bearer owner-token"
+        assert handle_info_refs(mut s, cfg, "team", "missing.git", "git-upload-pack", "", admin).status == 404
+        assert handle_info_refs(mut s, cfg, "team", "one", "git-upload-pack", "version=2\nBAD", admin).status == 400
+        assert handle_info_refs(mut s, cfg, "team", "one", "git-shell", "", admin).status == 400
+        let advert = handle_info_refs(mut s, cfg, "team", "one", "git-receive-pack", "", admin)
+        assert advert.status == 200 && advert.content_type == "application/x-git-receive-pack-advertisement"
+        assert response_text(advert).starts_with("001f# service=git-receive-pack\n0000") && response_text(advert).contains("push-options")
+        forge.revoke_token(mut s, token.id, false)?
+        assert handle_info_refs(mut s, cfg, "team", "one", "git-upload-pack", "", auth).status == 401
+        assert handle_info_refs(mut s, cfg, "team", "missing", "git-upload-pack", "", auth).status == 401
+    }
+}
+
+test "real public and authenticated fetch returns pack data and gzip v2 ls-refs" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = config(d.path())
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let repo = forge.create_bare_repo(mut s, cfg.storage, "team", "demo", "", "public", "main")?
+        let sha = commit(repo.disk_path, "root\n", "")?
+        let _ = git(repo.disk_path, ["update-ref", "refs/heads/main", sha.clone()], "")?
+        let adv = handle_info_refs(mut s, cfg, "team", "demo.git", "git-upload-pack", "", "")
+        assert adv.status == 200 && adv.content_type == "application/x-git-upload-pack-advertisement"
+        assert adv.header("Cache-Control") == .Some("no-cache")
+        assert response_text(adv).starts_with("001e# service=git-upload-pack\n0000") && response_text(adv).contains(sha)
+        let v2 = handle_info_refs(mut s, cfg, "team", "demo", "git-upload-pack", "version=2", "")
+        assert response_text(v2).starts_with("001e# service=git-upload-pack\n0000000eversion 2\n")
+        assert handle_info_refs(mut s, cfg, "team", "demo", "git-upload-pack", "", "Bearer invalid").status == 401
+        assert handle_info_refs(mut s, cfg, "team", "demo", "git-receive-pack", "", "").status == 401
+        let ct = "application/x-git-upload-pack-request"
+        let want = packet("want $sha\n")
+        let body = "${want}00000009done\n"
+        let (_, pat) = forge.mint_token(mut s, forge.TokenSpec { name: "pat", scopes_json: "[\"*\"]", repos_json: "[\"*\"]" })?
+        for header in ["", basic(pat)] {
+            if !header.is_empty() { s.update_visibility(repo.id, "private", 1)? }
+            let result = handle_git_rpc(mut s, cfg, "team", "demo", "git-upload-pack", ct, "", "", header, body)
+            assert result.status == 200 && result.content_type == "application/x-git-upload-pack-result"
+            assert result.header("Cache-Control") == .Some("no-cache")
+            let pack = result.body.as_bytes()
+            assert std.bytes.starts_with(pack, b"0008NAK\nPACK")
+            let verify = netffi.exec_pipe(["git", "index-pack", "--stdin"], [], repo.disk_path, pack[8..pack.len()])?
+            assert verify.exit_code == 0
+        }
+        let zipped = netffi.exec_pipe(["gzip", "-c"], [], "", b"0014command=ls-refs\n00010000")?
+        let v2refs = handle_git_rpc(mut s, cfg, "team", "demo", "git-upload-pack", ct, "gzip", "version=2", "Bearer $pat", zipped.stdout)
+        assert v2refs.status == 200 && response_text(v2refs).contains("$sha refs/heads/main")
+        assert handle_git_rpc(mut s, cfg, "team", "demo", "git-upload-pack", ct, "gzip", "", basic(pat), b"invalid").status == 400
+        assert handle_git_rpc(mut s, cfg, "team", "demo", "git-upload-pack", "text/plain", "", "", basic(pat), body).status == 415
+    }
+}
+
+test "LFS batch, authenticated binary transfer, deduplication and per-repository links" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = config(d.path())
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let repo = forge.create_bare_repo(mut s, cfg.storage, "team", "demo", "", "private", "main")?
+        let _ = forge.create_bare_repo(mut s, cfg.storage, "team", "other", "", "private", "main")?
+        let data: Vec<u8> = [0, 255, 64, 128, 0]
+        let oid = netffi.sha256_hex(data)?
+        let upload = "{\"operation\":\"upload\",\"transfers\":[\"basic\"],\"objects\":[{\"oid\":\"$oid\",\"size\":5}]}"
+        let download = upload.replace("upload", "download")
+        let (_, key) = forge.mint_token(mut s, forge.TokenSpec { name: "writer", scopes_json: "[\"*\"]", repos_json: "[\"*\"]" })?
+        let auth = basic(key)
+        for body in [upload.clone(), download.clone()] {
+            let challenge = handle_lfs_batch(mut s, cfg, "team", "demo.git", "", body)
+            assert challenge.status == 401 && challenge.header("WWW-Authenticate") == .Some("Basic realm=\"Ichor LFS\"")
+            assert challenge.header("LFS-Authenticate") == challenge.header("WWW-Authenticate")
+        }
+        let wrong_size = handle_lfs_batch(mut s, cfg, "team", "demo.git", auth, upload.replace(":5", ":6"))
+        assert wrong_size.status == 200 && response_text(wrong_size).contains("actions")
+        assert handle_lfs_upload(mut s, cfg, "team", "demo.git", oid, auth, data).status == 422
+        assert handle_lfs_download(mut s, cfg, "team", "demo", oid, auth).status == 404
+        let batch = handle_lfs_batch(mut s, cfg, "team", "demo.git", auth, upload)
+        assert batch.status == 200 && batch.content_type == "application/vnd.git-lfs+json"
+        assert response_text(batch).contains("https://git.example.test/team/demo.git/info/lfs/objects/$oid") && response_text(batch).contains(auth)
+        assert handle_lfs_upload(mut s, cfg, "team", "demo", oid, "", data).status == 401
+        assert handle_lfs_upload(mut s, cfg, "team", "demo", "invalid", auth, data).status == 422
+        assert handle_lfs_upload(mut s, cfg, "team", "demo", oid, auth, b"wrong").status == 422
+        assert handle_lfs_upload(mut s, cfg, "team", "demo.git", oid, auth, data).status == 200
+        let dedup = handle_lfs_batch(mut s, cfg, "team", "demo", auth, upload)
+        assert dedup.status == 200 && !response_text(dedup).contains("actions") && !response_text(dedup).contains("error")
+        let mismatch = handle_lfs_batch(mut s, cfg, "team", "demo", auth, upload.replace(":5", ":6"))
+        assert response_text(mismatch).contains("\"code\":422")
+        assert handle_lfs_download(mut s, cfg, "team", "other.git", oid, auth).status == 404
+        assert handle_lfs_download(mut s, cfg, "team", "demo", oid, "").status == 401
+        s.update_visibility(repo.id, "public", 1)?
+        assert handle_lfs_batch(mut s, cfg, "team", "demo", "", upload).status == 401
+        assert response_text(handle_lfs_batch(mut s, cfg, "team", "demo", "", download)).contains("\"download\"")
+        let result = handle_lfs_download(mut s, cfg, "team", "demo", oid, "")
+        assert result.status == 200 && result.content_type == "application/octet-stream"
+        assert std.bytes.eq(result.body.as_bytes(), data)
+        assert handle_lfs_batch(mut s, cfg, "team", "demo", auth, "{").status == 400
+    }
+}
+
+test "AGit options and hook payload preserve quoted and multiline input" {
+    let opts = parse_push_options(["cr.create", "cr.title=One = two", "cr.description={base64}Zmlyc3QKc2Vjb25k", "cr.base=release", "ci.mode=full", "force-push=true"])
+    assert opts.cr_create && opts.cr_title == "One = two" && opts.cr_description == "first\nsecond"
+    assert opts.cr_base == "release" && opts.ci_mode == "full" && opts.force_push
+    assert parse_push_options(["ci.mode=skip"]).ci_mode == "skip"
+    assert parse_push_options(["ci.mode=bad"]).ci_mode != "bad"
+    assert parse_push_options(["cr.description=plain"]).cr_description == "plain"
+    assert parse_hook_payload("{bad").is_none()
+}
+
+test "pre-receive checks all refs, deletion scope, incoming blobs, LFS pointers and conflicting files" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = config(d.path())
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let repo = forge.create_bare_repo(mut s, cfg.storage, "team", "demo", "", "private", "main")?
+        let (agent, _) = forge.mint_token(mut s, forge.TokenSpec {
+            kind: "agent", name: "worker", scopes_json: "[\"git:write\"]", repos_json: "[\"*\"]", branch_prefix: "t3/*",
+        })?
+        let opts = parse_push_options(["cr.create", "force-push=true"])
+        let base = commit(repo.disk_path, "base\n", "")?
+        let main = commit(repo.disk_path, "main\n", base)?
+        let topic = commit(repo.disk_path, "topic\n", base)?
+        let _ = git(repo.disk_path, ["update-ref", "refs/heads/main", main.clone()], "")?
+        let update = RefUpdate { old_sha: ZERO, new_sha: topic.clone(), ref_name: "refs/heads/t3/feat" }
+        let verdict = evaluate_pre_receive(mut s, repo, agent.id, false, "t3/*", [update.clone()], opts, 10)
+        assert verdict.allow && verdict.conflicts.len() == 1
+        assert verdict.conflicts[0] == "CONFLICT (content): Merge conflict in notes.txt" && verdict.message.contains(verdict.conflicts[0])
+        for name in ["refs/heads/main", "refs/tags/t3/feat", "refs/heads/t30/feat", "refs/notes/t3/feat"] {
+            let blocked = RefUpdate { old_sha: main.clone(), new_sha: ZERO, ref_name: name.clone() }
+            assert !evaluate_pre_receive(mut s, repo, agent.id, false, "", [update.clone(), blocked.clone()], opts, 10).allow
+            blocked.new_sha = topic.clone()
+            assert !evaluate_pre_receive(mut s, repo, agent.id, false, "t3/*", [blocked.clone()], opts, 10).allow
+        }
+        update.new_sha = commit(repo.disk_path, "oversized content", main)?
+        let too_big = evaluate_pre_receive(mut s, repo, agent.id, false, "t3/*", [update.clone()], opts, 10)
+        assert !too_big.allow && too_big.message.contains("17") && too_big.message.contains("LFS")
+        let digest = netffi.sha256_hex(b"oversized content")?
+        let pointer = "version https://git-lfs.github.com/spec/v1\noid sha256:$digest\nsize 17\n"
+        update.new_sha = commit(repo.disk_path, pointer, main)?
+        assert evaluate_pre_receive(mut s, repo, agent.id, false, "t3/*", [update.clone()], opts, 10).allow
+        update.new_sha = commit(repo.disk_path, "${pointer}junk\n", main)?
+        assert !evaluate_pre_receive(mut s, repo, 0, true, "", [update.clone()], opts, 10).allow
+        update.new_sha = ZERO
+        update.old_sha = topic.clone()
+        assert evaluate_pre_receive(mut s, repo, agent.id, false, "t3/*", [update.clone()], opts, 10).allow
+        forge.revoke_token(mut s, agent.id, false)?
+        assert !evaluate_pre_receive(mut s, repo, agent.id, false, "t3/*", [update.clone()], opts, 10).allow
+    }
+}
+
+priv fn receive_request(disk: str, sha: str, refname: str) -> Vec<u8> needs { netffi.RawNet } fails { netffi.Error } {
+    let pack = netffi.exec_pipe(["git", "-c", "pack.compression=0", "pack-objects", "--stdout", "--revs"], git_env(), disk, "$sha\n")?
+    assert pack.exit_code == 0
+    let line = packet("$ZERO $sha $refname\x00report-status push-options\n")
+    let title = packet("cr.title=Fix \"quoted\" \\ title")
+    let body = std.bytes.of_str("${line}0000000dcr.create${title}0000")
+    body.push_bytes(pack.stdout)
+    body
+}
+
+priv fn ready(listener: std.os.Fd) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    std.sys.Poll.register_fd(mut p, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut p, mut events, .Some(5_000_000_000))? > 0
+}
+
+priv fn read_request(peer: std.os.Fd) -> Option<http.Request> needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    let scan: u64 = 0
+    while std.sys.Net.recv(peer, mut rx)? > 0 {
+        match http.next_request(rx, mut scan, 65536) {
+            .More => continue
+            .Refused { .. } => return .None
+            .Whole { req } => return .Some(http.Request.from_wire(req, move rx))
+        }
+    }
+    .None
+}
+
+priv fn hook_request(listener: std.os.Fd, repo: forge.Repo, stage: str, allow: bool, check: (str) -> bool)
+    -> bool needs { std.sys.Poll, std.sys.Net } {
+    hook_updates(listener, repo, stage, allow, 1, check)
+}
+
+priv fn hook_updates(listener: std.os.Fd, repo: forge.Repo, stage: str, allow: bool, count: u64, check: (str) -> bool)
+    -> bool needs { std.sys.Poll, std.sys.Net } {
+    try {
+        if !ready(listener)? { return false }
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let .Some(request) = read_request(peer)? else { return false }
+        if !std.bytes.eq(request.path(), "/internal/hooks/$stage") || request.header("X-Ichor-Hook-Secret") != .Some("test-secret") { return false }
+        let json = std.text.from_utf8_slice(request.body_bytes())?
+        let .Some(event) = parse_hook_payload(json) else { return false }
+        if event.repo_id != repo.id || event.token_id < 1 || event.updates.len() != count || !event.opts.cr_create ||
+            event.opts.cr_title != "Fix \"quoted\" \\ title" || event.actor_label != "worker" || json.contains("test-secret") { return false }
+        if !check(json) { return false }
+        let code = if allow { "200 OK" } else { "403 Forbidden" }
+        std.sys.Net.send(peer, "HTTP/1.1 $code\r\nContent-Length: 5\r\nConnection: close\r\n\r\nreply")?
+        true
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => false
+    }
+}
+
+test "real receive-pack posts both hooks, rejects forbidden ref, and accepts a file-backed push" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = config(d.path())
+        let db = d.join("db")?
+        let s = forge.ForgeStore.open_and_migrate(db)?
+        defer s.close()
+        assert install_global_hooks(cfg.storage.hooks_dir)
+        let repo = forge.create_bare_repo(mut s, cfg.storage, "team", "demo", "", "private", "main")?
+        let source = forge.create_bare_repo(mut s, cfg.storage, "team", "src", "", "private", "main")?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        cfg.internal_hook_url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let ct = "application/x-git-receive-pack-request"
+        for kind in ["agent", "pat"] {
+            let agent = kind == "agent"
+            let prefix = if agent { "t3/*" } else { "" }
+            let (_, key) = forge.mint_token(mut s, forge.TokenSpec {
+                kind: kind.clone(), name: "worker", scopes_json: "[\"git:read\",\"git:write\"]", repos_json: "[\"*\"]", branch_prefix: prefix,
+            })?
+            let auth = if agent { "Bearer $key" } else { basic(key) }
+            let payload = if agent { "hello" } else { std.text.from_utf8(Vec.zeroed_u8(8_388_609))? }
+            let sha = commit(source.disk_path, payload, "")?
+            let refname = if agent { "refs/heads/t3/feat" } else { "refs/heads/main" }
+            if agent {
+                let bad = receive_request(source.disk_path, sha, "refs/heads/main")?
+                let rejected = scope {
+                    let task = fork { hook_request(listener, repo, "pre-receive", false) { json => json.contains("refs/heads/main") } }
+                    let result = handle_git_rpc(mut s, cfg, "team", "demo.git", "git-receive-pack", ct, "", "", auth, bad)
+                    assert std.tasks.Task.join_ok(move task)
+                    result
+                }
+                assert response_text(rejected).contains("pre-receive hook declined")
+                assert forge.list_branches(repo.disk_path)?.is_empty()
+            }
+            let request = receive_request(source.disk_path, sha, refname)?
+            if !agent { assert request.len() > 8_388_608 }
+            let response = scope {
+                let task = fork {
+                    hook_request(listener, repo, "pre-receive", true) { json => json.contains(refname) } &&
+                    hook_request(listener, repo, "post-receive", true) { json => json.contains(refname) }
+                }
+                let result = handle_git_rpc(mut s, cfg, "team", "demo.git", "git-receive-pack", ct, "", "", auth, request)
+                assert std.tasks.Task.join_ok(move task)
+                result
+            }
+            assert response.status == 200 && response.content_type == "application/x-git-receive-pack-result"
+            assert response_text(response).contains("ok $refname")
+            assert git(repo.disk_path, ["rev-parse", refname.clone()], "")? == sha
+            assert handle_info_refs(mut s, cfg, "team", "demo", "git-upload-pack", "", auth).status == 200
+        }
+        for entry in std.sys.Fs.list(cfg.storage.repos_dir)? { assert !entry.name.starts_with("rpc-") }
+        std.sys.Fs.remove("${cfg.storage.hooks_dir}/pre-receive")?
+        cfg.internal_hook_url = "http://127.0.0.1:1"
+        let incoming = commit(source.disk_path, "unreviewed", "")?
+        let push = receive_request(source.disk_path, incoming, "refs/heads/unguarded")?
+        let stopped = handle_git_rpc(mut s, cfg, "team", "demo", "git-receive-pack", ct, "", "", "Bearer owner-token", push)
+        assert stopped.status == 503
+        assert forge.list_branches(repo.disk_path)?.len() == 2
+    }
+}
+
+test "loopback guard inspects live quarantined pack before accepting a ref" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = config(d.path())
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        assert install_global_hooks(cfg.storage.hooks_dir)
+        let repo = forge.create_bare_repo(mut s, cfg.storage, "team", "demo", "", "private", "main")?
+        let source = forge.create_bare_repo(mut s, cfg.storage, "team", "src", "", "private", "main")?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        cfg.internal_hook_url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let (token, _) = forge.mint_token(mut s, forge.TokenSpec {
+            name: "worker", kind: "agent", scopes_json: "[\"git:write\"]", repos_json: "[\"*\"]", branch_prefix: "t3/*",
+        })?
+        let ctx = GitAuthContext { authenticated: true, is_admin: false, token: .Some(token), actor_label: "worker" }
+        let env = git_env()
+        assert hook_environment(mut env, cfg, repo, ctx)
+        let cmd = std.sys.argv_command(git_command("git-receive-pack", false, repo.disk_path))
+        cmd.env = .Some(env)
+        let sha = commit(source.disk_path, "123456", "")?
+        let body = receive_request(source.disk_path, sha, "refs/heads/t3/test")?
+        for allowed in [false, true] {
+            let child = std.sys.spawn_stdin(cmd)?
+            let sent = try child.write_all(body)
+            child.close_stdin()
+            let checked = hook_request(listener, repo, "pre-receive", allowed) { json =>
+                let limit: i64 = if allowed { 6 } else { 5 }
+                let decision = evaluate_pre_receive_payload(mut s, repo, json, limit)
+                decision.allow == allowed && (allowed || decision.message.contains("6 bytes"))
+            }
+            let post = !allowed || (checked && hook_request(listener, repo, "post-receive", true) { _ => true })
+            let output = child.close()?
+            assert sent.is_ok() && checked && post
+            assert output.stderr.contains("reply")
+            if allowed {
+                assert git(repo.disk_path, ["rev-parse", "refs/heads/t3/test"], "")? == sha
+            } else {
+                assert forge.list_branches(repo.disk_path)?.is_empty()
+            }
+        }
+    }
+}
+
+priv fn clone_request(mut s: forge.ForgeStore, cfg: GitHttpConfig, listener: std.os.Fd, version: str)
+    -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, netffi.RawNet } {
+    try {
+        if !ready(listener)? { return false }
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        let .Some(request) = read_request(peer)? else { return false }
+        let protocol = request.header("Git-Protocol") ?? ""
+        if protocol != "version=$version" { return false }
+        let auth = request.header("Authorization") ?? ""
+        let response = if std.bytes.eq(request.path(), "/team/demo.git/info/refs") {
+            handle_info_refs(mut s, cfg, "team", "demo.git", "git-upload-pack", protocol, auth)
+        } else {
+            handle_git_rpc(mut s, cfg, "team", "demo.git", "git-upload-pack", request.header("Content-Type") ?? "",
+                request.header("Content-Encoding") ?? "", protocol, auth, request.body_bytes())
+        }
+        if response.status != 200 { return false }
+        std.sys.Net.send(peer, "HTTP/1.1 200 OK\r\nContent-Type: ${response.content_type}\r\n${response.headers}Content-Length: ${response.body.len()}\r\nConnection: close\r\n\r\n")?
+        std.sys.Net.send(peer, response.body.as_bytes())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+test "git clone checks out the advertised commit over HTTP v1 anonymously and v2 with Basic" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = config(d.path())
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let repo = forge.create_bare_repo(mut s, cfg.storage, "team", "demo", "", "public", "main")?
+        let sha = commit(repo.disk_path, "contents\n", "")?
+        let _ = git(repo.disk_path, ["update-ref", "refs/heads/main", sha.clone()], "")?
+        let (_, key) = forge.mint_token(mut s, forge.TokenSpec { name: "clone", scopes_json: "[\"git:read\"]", repos_json: "[\"*\"]" })?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/team/demo.git"
+        for version in ["1", "2"] {
+            let dest = d.join("clone-$version")?
+            let cmd = std.sys.command("git")
+            cmd.args = ["-c", "protocol.version=$version", "clone", "-q", url.clone(), dest.clone()]
+            let env = git_env()
+            if version == "2" {
+                s.update_visibility(repo.id, "private", 1)?
+                env.push("GIT_CONFIG_COUNT=1")
+                env.push("GIT_CONFIG_KEY_0=http.extraHeader")
+                env.push("GIT_CONFIG_VALUE_0=Authorization: ${basic(key)}")
+            }
+            cmd.env = .Some(env)
+            let child = std.sys.spawn_stdin(cmd)?
+            child.close_stdin()
+            let count: u64 = if version == "1" { 2 } else { 3 }
+            let served = true
+            for _ in 0..count {
+                if !clone_request(mut s, cfg, listener, version) {
+                    served = false
+                    break
+                }
+            }
+            let result = child.close()?
+            assert served && result.status is .Code(0)
+            assert git(dest, ["rev-parse", "HEAD"], "")? == sha
+            assert std.sys.Fs.read_text("$dest/notes.txt")? == "contents\n"
+        }
+    }
+}
+
+priv fn gate_commit(disk: str, parent: str, name: str, content: str) -> str needs { netffi.RawNet } fails { netffi.Error, std.Malformed } {
+    let blob = git(disk, ["hash-object", "-w", "--stdin"], content)?
+    let tree = git(disk, ["mktree"], "100644 blob $blob\t$name\n")?
+    let who = "A User <a@example.test> 1700000000 +0000"
+    git(disk, ["hash-object", "-w", "-t", "commit", "--stdin"], "tree $tree\nparent $parent\nauthor $who\ncommitter $who\n\ngate\n")?
+}
+
+test "proc receive honors admin and human SQL approvals but ignores agent override options" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let r = forge.create_bare_repo(mut s, config(d.path()).storage, "team", "sql", "", "private", "main")?
+        let base = commit(r.disk_path, "base\n", "")?
+        let _ = git(r.disk_path, ["update-ref", "refs/heads/main", base.clone()], "")?
+        let (agent, _) = forge.mint_token(mut s, forge.TokenSpec { kind: "agent", name: "admin", scopes_json: "[\"git:write\"]", repos_json: "[\"*\"]" })?
+        let (pat, _) = forge.mint_token(mut s, forge.TokenSpec { name: "owner", scopes_json: "[\"git:write\"]", repos_json: "[\"*\"]" })?
+        let request = HookPayload {
+            repo_id: r.id.clone(), actor_label: "admin", token_id: 0, proc_receive: true, is_admin: true,
+            updates: [RefUpdate { old_sha: ZERO, new_sha: "", ref_name: "refs/heads/topic" }],
+        }
+        for sql in ["ALTER TABLE users DROP COLUMN legacy;", "CREATE INDEX IF NOT EXISTS idx ON users (name);"] {
+            request.updates[0].new_sha = gate_commit(r.disk_path, base, "postgres.sql", sql)?
+            request.is_admin = true
+            request.token_id = 0
+            request.push_options = []
+            assert evaluate_pre_receive_payload(mut s, r, std.json.encode(request), 10000).allow
+            request.is_admin = false
+            request.token_id = pat.id
+            request.push_options = ["ci.override=true"]
+            assert evaluate_pre_receive_payload(mut s, r, std.json.encode(request), 10000).allow
+            request.token_id = agent.id
+            assert !evaluate_pre_receive_payload(mut s, r, std.json.encode(request), 10000).allow
+        }
+        request.push_options = []
+        request.updates[0].new_sha = gate_commit(r.disk_path, base, "schema.sqlite.sql", "CREATE INDEX IF NOT EXISTS idx ON users (name);")?
+        assert evaluate_pre_receive_payload(mut s, r, std.json.encode(request), 10000).allow
+        request.updates[0].new_sha = gate_commit(r.disk_path, base, "schema.sqlite.sql", "CREATE INDEX IF NOT EXISTS idx ON users (name); DROP TABLE users;")?
+        assert !evaluate_pre_receive_payload(mut s, r, std.json.encode(request), 10000).allow
+    }
+}
+
+test "proc receive warns for conflicting and orphan branches and still rejects invalid Git inputs" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let r = forge.create_bare_repo(mut s, config(d.path()).storage, "team", "conflicts", "", "private", "main")?
+        let base = commit(r.disk_path, "base\n", "")?
+        let main = commit(r.disk_path, "main\n", base)?
+        let _ = git(r.disk_path, ["update-ref", "refs/heads/main", main.clone()], "")?
+        for parent in [base.clone(), ""] {
+            let tip = commit(r.disk_path, "topic\n", parent)?
+            let request = HookPayload {
+                repo_id: r.id.clone(), actor_label: "admin", token_id: 0, proc_receive: true, is_admin: true,
+                updates: [RefUpdate { old_sha: ZERO, new_sha: tip.clone(), ref_name: "refs/heads/topic" }],
+            }
+            let decision = evaluate_pre_receive_payload(mut s, r, std.json.encode(request), 10000)
+            assert decision.allow && decision.message.contains("Warning") && decision.conflicts.len() == 1
+            let verdict = evaluate_proc_receive_push(r.disk_path, r.id, "agent", false, "main", ZERO, tip, [], false)
+            assert verdict.allow && verdict.parked_ref.is_empty() && verdict.diagnostics_json.contains("CONFLICT")
+        }
+        let topic = commit(r.disk_path, "topic\n", base)?
+        let _ = git(r.disk_path, ["config", "merge.conflictStyle", "invalid"], "")?
+        let invalid = evaluate_proc_receive_push(r.disk_path, r.id, "human", true, "main", base, topic, [], false)
+        assert !invalid.allow && invalid.diagnostics_json.contains("merge-tree failed")
+    }
+}
+
+test "push gate parks rejected commits, classifies SQL and distinguishes test hygiene from tampering" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let cfg = config(d.path())
+        let r = forge.create_bare_repo(mut s, cfg.storage, "team", "gate", "", "private", "main")?
+        let disk = r.disk_path
+        let base = commit(disk, "base\n", "")?
+        let _ = git(disk, ["update-ref", "refs/heads/main", base.clone()], "")?
+        let bad = gate_commit(disk, base, "test_case.py", "@pytest.mark.skip\ndef test_bad():\n    assert True\n")?
+        let parked = park_rejected_push(disk, "change", 7, bad)
+        assert parked == "refs/ichor/parked/change/7" && git(disk, ["rev-parse", parked.clone()], "")? == bad
+        assert park_rejected_push(disk, "../main", 1, bad).is_empty()
+        let queue = [ci_exec.BatchCandidate { repo_id: r.id.clone(), cr_id: 8, target_branch: "main", signatures: [ci_lang.compute_tango_sig64("test_case.py")] }]
+        let rejected = evaluate_proc_receive_push(disk, r.id, "agent", false, "main", ZERO, bad, queue, false)
+        assert !rejected.allow && rejected.tamper_blocked && rejected.collision_cr_ids == [8]
+        assert !rejected.stderr_json.contains("\n") && rejected.stderr_json.contains(rejected.parked_ref)
+        assert rejected.diagnostics_json.contains("suppression") && git(disk, ["rev-parse", rejected.parked_ref.clone()], "")? == bad
+        let suffix = rejected.parked_ref.strip_prefix("refs/ichor/parked/") ?? ""
+        let diagnostic = "$disk/ichor-diagnostics/${suffix.replace("/", "-")}.json"
+        assert std.sys.Fs.read_text(diagnostic)? == rejected.diagnostics_json
+        let retry = evaluate_proc_receive_push(disk, r.id, "agent", false, "main", ZERO, bad, [], false)
+        assert !retry.allow && retry.parked_ref == rejected.parked_ref
+        assert std.sys.Fs.list("$disk/ichor-diagnostics")?.len() == 1 && std.sys.Fs.read_text(diagnostic)? == retry.diagnostics_json
+        assert git(disk, ["for-each-ref", "--format=%(refname)", "refs/ichor/parked/"], "")?.lines().len() == 2
+        let sql = gate_commit(disk, base, "migration.sql", "DROP TABLE records;\n")?
+        let hazard = evaluate_proc_receive_push(disk, r.id, "agent", false, "main", base, sql, [], false)
+        assert !hazard.allow && hazard.sql_audit_blocked && hazard.diagnostics_json.contains("lossy")
+        assert evaluate_proc_receive_push(disk, r.id, "human", true, "main", base, sql, [], false).allow
+        let locked = gate_commit(disk, base, "add-index.sql", "CREATE INDEX idx ON records (name);\n")?
+        let lock = evaluate_proc_receive_push(disk, r.id, "human", false, "main", base, locked, [], false)
+        assert lock.allow && !lock.sql_audit_blocked && lock.diagnostics_json.contains("create_index_without_concurrently")
+        assert !evaluate_proc_receive_push(disk, r.id, "agent", false, "main", base, locked, [], false).allow
+        let ts = gate_commit(disk, base, "main.ts", "const x: any = 42\n")?
+        let guard = evaluate_proc_receive_push(disk, r.id, "agent", false, "main", base, ts, [], false)
+        assert !guard.allow && guard.diagnostics_json.contains("ts_no_any")
+        let typed = gate_commit(disk, base, "typed.ts", "export const x: number = 42\n")?
+        let compiled = evaluate_proc_receive_push(disk, r.id, "agent", false, "main", base, typed, [], true)
+        assert compiled.diagnostics_json.contains("typescript push check") || compiled.diagnostics_json.contains("skipped missing tool for typescript")
+        let test_only = gate_commit(disk, base, "test_case.py", "def test_example():\n    assert True\n")?
+        let advisory = evaluate_proc_receive_push(disk, r.id, "agent", false, "main", base, test_only, [], false)
+        assert advisory.allow && advisory.hygiene_flagged && advisory.parked_ref.is_empty()
+        let good = gate_commit(disk, base, "test_case.py", "def test_example():\n    assert actual() == 7\n")?
+        let clean = evaluate_proc_receive_push(disk, r.id, "agent", false, "main", base, good, [], false)
+        assert clean.allow && !clean.hygiene_flagged && git(disk, ["rev-parse", "main"], "")? == base
+    }
+}
+
+test "real atomic receive-pack parks a failed command and falls through on a clean push" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = config(d.path())
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let repo = forge.create_bare_repo(mut s, cfg.storage, "team", "destination", "", "private", "main")?
+        let src = forge.create_bare_repo(mut s, cfg.storage, "team", "source", "", "private", "main")?
+        assert install_global_hooks(cfg.storage.hooks_dir) && install_proc_receive_hook(cfg.storage.hooks_dir, repo.disk_path)
+        assert git(repo.disk_path, ["config", "receive.procReceiveRefs"], "")? == "refs/heads/"
+        let base = commit(src.disk_path, "base", "")?
+        assert commit(repo.disk_path, "base", "")? == base
+        let _ = git(repo.disk_path, ["update-ref", "refs/heads/main", base.clone()], "")?
+        let other = gate_commit(repo.disk_path, base, "test_case.py", "def test_other():\n    assert other()\n")?
+        let cr = s.create_cr(forge.ChangeRequest { repo_id: repo.id.clone(), number: 1, head_branch: "other", change_id: "I1" })?
+        let _ = s.create_revision(forge.CrRevision { cr_id: cr, rev_num: 1, base_sha: base.clone(), commit_sha: other })?
+        let _ = s.create_queue_entry(forge.QueueEntry { repo_id: repo.id.clone(), cr_id: cr, rev_num: 1, position: 1 })?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        cfg.internal_hook_url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let (token, _) = forge.mint_token(mut s, forge.TokenSpec {
+            name: "worker", kind: "agent", scopes_json: "[\"git:write\"]", repos_json: "[\"*\"]", branch_prefix: "topic/*",
+        })?
+        let env = git_env()
+        assert hook_environment(mut env, cfg, repo, GitAuthContext { authenticated: true, is_admin: false, token: .Some(token), actor_label: "worker" })
+        let cmd = std.sys.argv_command(git_command("git-receive-pack", false, repo.disk_path))
+        cmd.env = .Some(env)
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        for allowed in [false, true] {
+            let content = if allowed { "def test_ok():\n    assert foo() == 3\n" } else { "@pytest.mark.skip\ndef test_no():\n    assert False\n" }
+            let sha = gate_commit(src.disk_path, base, "test_case.py", content)?
+            let second = commit(src.disk_path, "clean second tip", base)?
+            let count = if allowed { 1u64 } else { 2u64 }
+            let pack = netffi.exec_pipe(["git", "pack-objects", "--stdout", "--revs"], git_env(), src.disk_path, "$sha\n$second\n")?
+            let line = packet("$ZERO $sha refs/heads/topic/test\x00report-status atomic push-options\n")
+            if !allowed { line.push(packet("$ZERO $second refs/heads/topic/second\n")) }
+            let title = packet("cr.title=Fix \"quoted\" \\ title")
+            let override = packet("ci.override=true")
+            let body = std.bytes.of_str("${line}0000000dcr.create${title}${override}0000")
+            body.push_bytes(pack.stdout)
+            let child = std.sys.spawn_stdin(cmd)?
+            let sent = try child.write_all(body)
+            child.close_stdin()
+            let pre = hook_updates(listener, repo, "pre-receive", true, count) { json =>
+                evaluate_pre_receive_payload(mut s, repo, json, 10000).allow
+            }
+            let gated = pre && hook_updates(listener, repo, "pre-receive", allowed, count) { json =>
+                let decision = evaluate_pre_receive_payload(mut s, repo, json, 10000)
+                json.contains("\"proc_receive\":true") && json.contains("\"ci.override=true\"") && decision.allow == allowed &&
+                    (if allowed { decision.message.contains("\"collision_cr_ids\":[$cr]") } else { decision.message.lines().len() == 2 })
+            }
+            let post = !allowed || (gated && hook_request(listener, repo, "post-receive", true) { _ => true })
+            let output = child.close()?
+            assert sent.is_ok() && pre && gated && post
+            if allowed {
+                assert output.stdout.contains("ok refs/heads/topic/test") && git(repo.disk_path, ["rev-parse", "refs/heads/topic/test"], "")? == sha
+            } else {
+                assert output.stdout.contains("ng refs/heads/topic/test")
+                let tips = git(repo.disk_path, ["for-each-ref", "--format=%(objectname)", "refs/ichor/parked/"], "")?.lines()
+                assert tips.len() == 2 && tips.contains(sha) && tips.contains(second)
+                assert git(repo.disk_path, ["for-each-ref", "--format=%(objectname)", "refs/heads/"], "")? == base
+            }
+        }
+    }
+}
+
+test "proc-receive allows branch updates when default branch ref does not exist yet" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = config(d.path())
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let repo = forge.create_bare_repo(mut s, cfg.storage, "team", "empty-default", "", "private", "main")?
+        let first = commit(repo.disk_path, "v1\n", "")?
+        let _ = git(repo.disk_path, ["update-ref", "refs/heads/dev", first.clone()], "")?
+        let second = gate_commit(repo.disk_path, first.clone(), "hello.txt", "v2\n")?
+        let verdict = evaluate_proc_receive_push(repo.disk_path, repo.id, "human", false, "main", first, second, [], false)
+        assert verdict.allow && verdict.parked_ref.is_empty()
+    }
+}

@@ -1,0 +1,58 @@
+namespace ci_reviewer
+
+@derive(std.Show)
+pub enum Error {
+    Disabled { detail: str }
+    Config { detail: str }
+    Budget { detail: str }
+    Http { status: u32, detail: str }
+    Parse { detail: str }
+}
+
+@derive(std.Json)
+pub struct ReviewerConfig {
+    pub enabled: bool = false
+    pub provider: str = "openai_compat"
+    pub endpoint_url: str = ""
+    pub model: str = ""
+    pub api_key: str = ""
+    pub daily_cap_usd_micros: i64 = 5_000_000
+    pub per_review_cap_usd_micros: i64 = 500_000
+    pub input_micros_per_token: i64 = 3
+    pub output_micros_per_token: i64 = 15
+    pub timeout_ms: u64 = 30000
+}
+
+@derive(std.Json)
+pub struct ReviewRequest {
+    pub trigger_kind: str
+    pub repo_slug: str
+    pub ref_id: str
+    pub summary: str
+    pub failing_test: str
+    pub error_tail: str
+    pub diff_excerpt: str
+    pub recent_commits: Vec<str>
+    pub branch_count: i64
+    pub test_to_prod_ratio_x10: i64
+    pub mock_count: i64
+}
+
+@derive(std.Json)
+pub struct ReviewProposal {
+    pub ok: bool
+    pub blocked_by_budget: bool
+    pub diagnosis_md: str
+    pub root_cause_kind: str
+    pub proposed_action: str
+    pub patch_diff: str
+    pub confidence_pct: i64
+    pub estimated_cost_micros: i64
+    pub raw_error: str
+}
+
+@derive(std.Json)
+pub struct ReviewerRoleCheck {
+    pub allowed: bool
+    pub reason: str
+}

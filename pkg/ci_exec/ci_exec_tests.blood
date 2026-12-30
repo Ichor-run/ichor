@@ -1,0 +1,423 @@
+namespace ci_exec
+
+test "manifest order and digest boundaries are canonical including repeated paths" {
+    provide { netffi.RawNet } {
+        let a = EnvManifestInput { path: "deps.lock", sha256: "ab" }
+        let b = EnvManifestInput { path: "tools/config", sha256: "c" }
+        let c = EnvManifestInput { path: "deps.lock", sha256: "xyz" }
+        let key = compute_env_hash([a.clone(), b.clone()], "v1")
+        assert key.len() == 64
+        assert key == compute_env_hash([b.clone(), a.clone()], "v1")
+        assert key != compute_env_hash([a.clone(), b.clone()], "v2")
+        assert key != compute_env_hash([c.clone(), b.clone()], "v1")
+        assert compute_env_hash([a.clone(), c.clone()], "v1") == compute_env_hash([c.clone(), a.clone()], "v1")
+        assert compute_env_hash([], "v1") != compute_env_hash([], "v2")
+        assert compute_env_hash([EnvManifestInput { path: "a", sha256: "bc" }], "") !=
+            compute_env_hash([EnvManifestInput { path: "ab", sha256: "c" }], "")
+    }
+}
+
+test "overlay uses host EROFS, isolated tmpfs and safe mount options" {
+    let m = plan_env_mount("abc", "linux_erofs_overlay", true, "/store", "/tree", "job", [])
+    assert m.image_path == "/store/envs/abc.erofs" && m.lower_dir == "/store/envs/abc"
+    assert m.mount_args[0] == "mount" && m.mount_args.contains("overlay")
+    let options = "lowerdir=/tree:/store/envs/abc,upperdir=${m.upper_dir},workdir=${m.work_dir},userxattr,nosuid,nodev,metacopy=off,redirect_dir=off,index=off"
+    assert m.mount_args.contains(options)
+    assert m.upper_dir != m.work_dir && m.upper_dir.contains("/tmpfs/")
+    assert std.path.parent(m.upper_dir)? == std.path.parent(m.work_dir)?
+    assert m.tmpfs_mount_args.contains("tmpfs") && m.tmpfs_mount_args.contains(std.path.parent(m.work_dir)?)
+    assert m.env_vars == ["TMPDIR=/tmp"]
+    let old = plan_env_mount("abc", "linux_erofs_overlay", false, "/store", "/tree", "second", ["OFFLINE=1", "CACHE=/tmp/cache"])
+    assert old.env_vars == ["TMPDIR=/tmp", "OFFLINE=1", "CACHE=/tmp/cache"]
+    assert old.host_mount_args.contains("ro,loop,nosuid,nodev")
+    assert m.host_mount_args.contains("ro,nosuid,nodev")
+    assert old.lower_dir == m.lower_dir && old.merged_dir != m.merged_dir
+    assert old.upper_dir != m.upper_dir && old.work_dir != m.work_dir
+    assert build_erofs_image_argv("/src", "/out") == ["mkfs.erofs", "-zlz4hc,9", "/out", "/src"]
+}
+
+test "copy plans use separate argv and refuse overlay options inside paths" {
+    let mac = plan_env_mount("abc", "macos_apfs_clone", false, "/store", "/some tree", "job", [])
+    assert mac.env_vars == ["TMPDIR=/tmp"]
+    assert mac.mount_args == ["cp", "-c", "-R", "/some tree/.", mac.merged_dir.clone()]
+    let dev = plan_env_mount("abc", "portable_copy", false, "/store", "/src", "job", ["BUILD_MODE=dev"])
+    assert dev.env_vars == ["TMPDIR=/tmp", "BUILD_MODE=dev"]
+    assert dev.mount_args == ["cp", "-R", "/src/.", dev.merged_dir.clone()]
+    assert dev.upper_dir.is_empty() && dev.image_path.is_empty()
+    assert plan_env_mount("abc", "linux_erofs_overlay", true, "/store", "/tree,suid", "job", []).mount_args.is_empty()
+    assert plan_env_mount("abc", "portable_copy", false, "/store", "/tree", "../job", []).mount_args.is_empty()
+}
+
+test "real sandbox preserves base, dotfiles and binary data while applying changes" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let tree = d.join("source tree")?
+        let out = d.join("out")?
+        std.sys.Fs.create_dir(tree)?
+        std.sys.write_text("$tree/file", "clean")?
+        std.sys.write_text("$tree/remove", "delete")?
+        std.sys.Fs.write("$tree/.binary", [0, 255, 8])?
+        assert materialize_portable_sandbox(tree, [("file", "dirty"), ("dir/a b", "new")], ["remove", "absent"], out)
+        assert std.sys.Fs.read_text("$out/file")? == "dirty"
+        assert std.sys.Fs.read_text("$out/dir/a b")? == "new"
+        assert netffi.sha256_file("$tree/.binary")? == netffi.sha256_file("$out/.binary")?
+        assert !std.sys.Fs.exists("$out/remove")? && std.sys.Fs.exists("$tree/remove")?
+        assert std.sys.Fs.read_text("$tree/file")? == "clean"
+        assert !materialize_portable_sandbox(tree, [], [], out)
+        assert std.sys.Fs.read_text("$out/file")? == "dirty"
+        assert !materialize_portable_sandbox(tree, [], [], "$tree/recursive")
+    }
+}
+
+test "reject traversal for both overlays and deletions including copied symlink parents" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let tree = d.join("src")?
+        let out = d.join("out")?
+        let outside = d.join("guard")?
+        std.sys.Fs.create_dir(tree)?
+        std.sys.write_text(outside, "original")?
+        std.sys.Fs.symlink(d.path(), "$tree/link")?
+        for bad in ["../guard", "a/../../guard", outside.clone(), ".", "", "a//b", "a\x00z", "..\\guard", "link/guard"] {
+            assert !materialize_portable_sandbox(tree, [("ok", "test"), (bad.clone(), "changed")], [], out)
+            assert !materialize_portable_sandbox(tree, [], [bad.clone()], out)
+            assert std.sys.Fs.read_text(outside)? == "original"
+            assert !std.sys.Fs.exists(out)?
+        }
+    }
+}
+
+priv fn action(target: str, priority: str) -> ActionSpec {
+    ActionSpec {
+        env_hash: "runtime", effective_tree_sha: "snapshot", command: "check",
+        target_id: target.clone(), env_digest: "variables", priority: priority.clone(),
+    }
+}
+
+test "action identity frames all five inputs and excludes scheduling priority" {
+    provide { netffi.RawNet } {
+        let a = action("unit", "speculative")
+        let key = compute_action_key(a)
+        assert key.len() == 64 && compute_action_key(action("unit", "merge_queue")) == key
+        assert compute_action_key(action("other", "speculative")) != key
+        a.command = "chec"
+        a.target_id = "kunit"
+        assert compute_action_key(a) != key
+        a = action("unit", "speculative")
+        a.env_digest = "new variables"
+        assert compute_action_key(a) != key
+        a = action("unit", "speculative")
+        a.effective_tree_sha = "other tree"
+        assert compute_action_key(a) != key
+        a = action("unit", "speculative")
+        a.env_hash = "other runtime"
+        assert compute_action_key(a) != key
+    }
+}
+
+test "50 simultaneous operations share one flight, one cancel leaves 49 and one green certificate" {
+    provide { netffi.RawNet } {
+        let c = ActionCoalescer { grace_secs: 10 }
+        let spec = action("task", "speculative")
+        let first = subscribe(mut c, spec, "repeat", 1)
+        assert !first.joined_existing && !first.cache_hit
+        let ids: Set<str> = Set.new()
+        assert ids.insert(first.sub_id.clone())
+        for i in 1..50 {
+            let priority = if i == 24 { "merge_queue" } else { "speculative" }
+            let sub = subscribe(mut c, action("task", priority), "repeat", 1)
+            assert sub.joined_existing && sub.flight_id == first.flight_id
+            assert ids.insert(sub.sub_id.clone())
+        }
+        assert c.flights.len() == 1 && c.flights[0].priority == "merge_queue"
+        assert unsubscribe(mut c, first.sub_id, 1)
+        assert !unsubscribe(mut c, first.sub_id, 1)
+        assert reap_expired_unwatched(mut c, 100).is_empty()
+        assert start_flight(mut c, first.flight_id)
+        let encoded = std.json.encode(c.flights[0])
+        let decoded = std.json.decode<FlightRecord>(encoded)?
+        assert std.json.encode(decoded) == encoded
+        assert decoded.subscribers.any { sub => sub.priority == "merge_queue" && sub.caller_tag == "repeat" }
+        let outcome = ActionOutcome { ok: true, stdout_digest: "digest", duration_ms: 500 }
+        let fanout = complete_flight(mut c, first.flight_id, outcome, true)
+        assert fanout.len() == 49 && !fanout.contains(first.sub_id)
+        for id in fanout { assert ids.remove(id) }
+        assert c.flights.is_empty() && c.completed_certs.len() == 1
+        assert complete_flight(mut c, first.flight_id, outcome, true).is_empty()
+        assert reap_expired_unwatched(mut c, 500).is_empty()
+        let hit = subscribe(mut c, spec, "another", 501)
+        assert hit.cache_hit && !hit.joined_existing && c.flights.is_empty()
+        let cached = hit.cached_outcome ?? ActionOutcome {}
+        assert cached.ok && cached.from_cache && cached.stdout_digest == "digest"
+        assert !outcome.from_cache && c.completed_certs.len() == 1
+    }
+}
+
+test "last subscriber grace, rejoin, precise expiry and stale completion" {
+    provide { netffi.RawNet } {
+        let c = ActionCoalescer { grace_secs: 5 }
+        let spec = action("same", "fast_lane")
+        let sub = subscribe(mut c, spec, "caller", 10)
+        assert start_flight(mut c, sub.flight_id)
+        assert unsubscribe(mut c, sub.sub_id, 10)
+        assert c.flights[0].grace_until_ts == 15 && reap_expired_unwatched(mut c, 14).is_empty()
+        let joined = subscribe(mut c, spec, "caller", 14)
+        assert joined.joined_existing && joined.sub_id != sub.sub_id
+        assert !unsubscribe(mut c, sub.sub_id, 15)
+        assert c.flights[0].grace_until_ts == 0 && reap_expired_unwatched(mut c, 15).is_empty()
+        assert unsubscribe(mut c, joined.sub_id, 16)
+        assert reap_expired_unwatched(mut c, 21) == [sub.flight_id.clone()]
+        assert reap_expired_unwatched(mut c, 22).is_empty() && c.flights.is_empty()
+        let next = subscribe(mut c, spec, "caller", 22)
+        assert !next.joined_existing && next.flight_id != sub.flight_id
+        assert complete_flight(mut c, sub.flight_id, ActionOutcome { ok: true }, true).is_empty()
+        assert c.completed_certs.is_empty()
+    }
+}
+
+test "priority breaks ties by FIFO, skips unwatched work and never caches failures or opt-outs" {
+    provide { netffi.RawNet } {
+        let c = ActionCoalescer {}
+        let low = subscribe(mut c, action("s", "speculative"), "a", 0)
+        let medium = subscribe(mut c, action("f", "fast_lane"), "b", 0)
+        let high = subscribe(mut c, action("m", "merge_queue"), "c", 0)
+        let other = subscribe(mut c, action("m2", "merge_queue"), "d", 0)
+        assert (next_queued_flight(c) ?? FlightRecord {}).flight_id == high.flight_id
+        assert unsubscribe(mut c, other.sub_id, 1)
+        let failed = ActionOutcome { ok: false, exit_code: 1, stderr_tail: "error" }
+        assert complete_flight(mut c, high.flight_id, failed, true) == [high.sub_id.clone()]
+        assert c.flights.len() == 3
+        assert (next_queued_flight(c) ?? FlightRecord {}).flight_id == medium.flight_id
+        let _ = complete_flight(mut c, medium.flight_id, ActionOutcome { ok: true }, false)
+        assert (next_queued_flight(c) ?? FlightRecord {}).flight_id == low.flight_id
+        assert start_flight(mut c, low.flight_id)
+        assert next_queued_flight(c).is_none() && c.completed_certs.is_empty()
+        assert !subscribe(mut c, action("m", "merge_queue"), "again", 2).joined_existing
+        assert !subscribe(mut c, action("f", "fast_lane"), "again", 2).cache_hit
+    }
+}
+
+priv fn dispatch(shared: std.sync.Mutex<ActionCoalescer>) -> bool {
+    shared.with { mut c => claim_next_flight(mut c).is_some() }
+}
+
+test "competing dispatchers claim a shared flight exactly once" {
+    provide { std.tasks.PoolTasks, netffi.RawNet } {
+        let c = ActionCoalescer {}
+        let sub = subscribe(mut c, action("one", "fast_lane"), "first", 1)
+        let shared = std.sync.Mutex.new(move c)
+        let (a, b) = all { dispatch(shared), dispatch(shared) }
+        let after = std.sync.Mutex.into_inner(move shared)
+        assert a != b && after.high_streak == 1
+        assert after.flights[0].state == "running"
+        assert !start_flight(mut after, sub.flight_id) && claim_next_flight(mut after).is_none()
+        let late = subscribe(mut after, action("one", "merge_queue"), "second", 2)
+        assert late.joined_existing && late.flight_id == sub.flight_id
+        assert complete_flight(mut after, sub.flight_id, ActionOutcome {}, false) == [sub.sub_id.clone(), late.sub_id.clone()]
+        assert !start_flight(mut after, sub.flight_id)
+    }
+}
+
+test "every four high priority claims give a watched speculative flight a FIFO turn" {
+    provide { netffi.RawNet } {
+        let c = ActionCoalescer {}
+        let idle = subscribe(mut c, action("idle", "speculative"), "a", 0)
+        assert unsubscribe(mut c, idle.sub_id, 1)
+        assert !start_flight(mut c, idle.flight_id)
+        let first = subscribe(mut c, action("first", "speculative"), "a", 1)
+        let second = subscribe(mut c, action("second", "speculative"), "a", 1)
+        for i in 0..8 {
+            let lane = if i < 2 { "merge_queue" } else { "fast_lane" }
+            let _ = subscribe(mut c, action("high-$i", lane), "b", 1)
+        }
+        let last = subscribe(mut c, action("last", "fast_lane"), "b", 1)
+        for expected in [first.flight_id.clone(), second.flight_id.clone()] {
+            for i in 0..4 {
+                let next = next_queued_flight(c) ?? FlightRecord {}
+                assert next.priority != "speculative" && c.high_streak == i.to_i64()
+                if i == 0 { assert start_flight(mut c, next.flight_id) }
+                else { assert (claim_next_flight(mut c) ?? FlightRecord {}).flight_id == next.flight_id }
+                assert !start_flight(mut c, next.flight_id)
+            }
+            assert !start_flight(mut c, last.flight_id)
+            assert (next_queued_flight(c) ?? FlightRecord {}).flight_id == expected
+            let claimed = claim_next_flight(mut c) ?? FlightRecord {}
+            assert claimed.flight_id == expected && claimed.state == "running" && c.high_streak == 0
+        }
+        assert (claim_next_flight(mut c) ?? FlightRecord {}).flight_id == last.flight_id
+        assert claim_next_flight(mut c).is_none()
+    }
+}
+
+test "completed certificates evict oldest successes and allow disabling reuse" {
+    provide { netffi.RawNet } {
+        let c = ActionCoalescer { max_completed_certs: 3 }
+        let ok = ActionOutcome { ok: true }
+        for i in 0..200 {
+            let sub = subscribe(mut c, action("task-$i", "fast_lane"), "caller", 0)
+            assert start_flight(mut c, sub.flight_id)
+            assert complete_flight(mut c, sub.flight_id, ok, true) == [sub.sub_id.clone()]
+            assert c.flights.is_empty() && c.completed_certs.len() <= 3
+        }
+        for i in 197..200 { assert subscribe(mut c, action("task-$i", "fast_lane"), "later", 1).cache_hit }
+        let old = subscribe(mut c, action("task-196", "fast_lane"), "later", 1)
+        assert !old.cache_hit && !old.joined_existing
+        c.max_completed_certs = 0
+        assert start_flight(mut c, old.flight_id)
+        let _ = complete_flight(mut c, old.flight_id, ok, true)
+        assert c.completed_certs.is_empty()
+        assert !subscribe(mut c, action("task-196", "fast_lane"), "again", 2).cache_hit
+    }
+}
+
+test "priority follows live subscribers through promotion, removal and grace rejoin" {
+    provide { netffi.RawNet } {
+        let c = ActionCoalescer {}
+        let low = subscribe(mut c, action("same", "speculative"), "background", 0)
+        let fast = subscribe(mut c, action("same", "fast_lane"), "push", 1)
+        let high = subscribe(mut c, action("same", "merge_queue"), "queue", 2)
+        let other = subscribe(mut c, action("other", "fast_lane"), "push", 3)
+        assert c.flights[0].priority == "merge_queue"
+        assert unsubscribe(mut c, high.sub_id, 4)
+        assert c.flights[0].priority == "fast_lane"
+        assert (next_queued_flight(c) ?? FlightRecord {}).flight_id == low.flight_id
+        assert unsubscribe(mut c, fast.sub_id, 5)
+        assert c.flights[0].priority == "speculative"
+        assert (next_queued_flight(c) ?? FlightRecord {}).flight_id == other.flight_id
+        assert unsubscribe(mut c, other.sub_id, 6)
+        let rejoin = subscribe(mut c, action("other", "speculative"), "later", 7)
+        assert rejoin.joined_existing && c.flights[1].priority == "speculative"
+    }
+}
+
+priv fn candidate(id: i64, branch: str, sigs: Vec<u64>) -> BatchCandidate {
+    BatchCandidate {
+        cr_id: id, repo_id: "one", target_branch: branch.clone(), signatures: sigs.clone(), enqueued_at: id,
+    }
+}
+
+test "parallel lanes are disjoint even with a later bridge and never mix repositories or branches" {
+    let other = candidate(6, "main", [11])
+    other.repo_id = "two"
+    let urgent = candidate(2, "main", [22])
+    urgent.priority = 9
+    let plans = plan_parallel_batches([
+        candidate(4, "main", [22, 11, 11]), candidate(1, "main", [11]), urgent,
+        candidate(3, "main", [33]), candidate(5, "release", [11]), other,
+    ], 5)
+    assert plans.len() == 4
+    let lanes: Set<i64> = Set.new()
+    for plan in plans {
+        assert lanes.insert(plan.lane_id)
+        assert plan.repo_id == (if plan.cr_ids.contains(6) { "two" } else { "one" })
+        if plan.cr_ids.contains(1) {
+            assert plan.target_branch == "main" && plan.cr_ids == [2, 1, 4]
+            assert plan.combined_sigs.len() == 2 && plan.combined_sigs.contains(11) && plan.combined_sigs.contains(22)
+        } else if plan.cr_ids.contains(5) {
+            assert plan.target_branch == "release" && plan.cr_ids == [5]
+        } else {
+            assert plan.target_branch == "main" && (plan.cr_ids == [3] || plan.cr_ids == [6])
+        }
+    }
+}
+
+test "BatchAll drains shallow queues and keeps overflow in the same serial lane" {
+    assert plan_parallel_batches([], 0).is_empty()
+    let rows: Vec<BatchCandidate> = []
+    for i in 0..7 { rows.push(candidate(i.to_i64(), "main", [])) }
+    let alone = plan_parallel_batches(rows.view_of()[0..1], 5)
+    assert alone.len() == 1 && alone[0].cr_ids == [0]
+    let plans = plan_parallel_batches(rows, 0)
+    assert plans.len() == 2 && plans[0].cr_ids == [0, 1, 2, 3, 4] && plans[1].cr_ids == [5, 6]
+    assert plans[0].lane_id == plans[1].lane_id
+    let capped = plan_parallel_batches([candidate(1, "b", [1]), candidate(2, "b", [1]), candidate(3, "b", [1])], 2)
+    assert capped.len() == 2 && capped[0].lane_id == capped[1].lane_id
+    assert capped[0].cr_ids == [1, 2] && capped[1].cr_ids == [3]
+}
+
+test "batch size defaults to five and is bounded from one through sixteen" {
+    let rows: Vec<BatchCandidate> = []
+    for i in 0..17 { rows.push(candidate(i.to_i64(), "main", [42])) }
+    let large = plan_parallel_batches(rows, 500)
+    assert large.len() == 2 && large[0].cr_ids.len() == 16 && large[1].cr_ids == [16]
+    assert large[0].lane_id == large[1].lane_id
+    assert large[0].repo_id == "one" && large[1].repo_id == "one"
+    assert plan_parallel_batches(rows, 16).len() == 2
+    assert plan_parallel_batches(rows, 1).len() == 17
+    assert plan_parallel_batches(rows, -1)[0].cr_ids.len() == 5
+}
+
+test "fleet collisions ignore wildcard signatures while batching keeps a serial lane" {
+    let wildcard = std.hash.fnv1a("*")
+    let active = [candidate(1, "main", [wildcard]), candidate(2, "main", [wildcard, 42])]
+    assert detect_fleet_collisions("one", [wildcard], [], active).is_empty()
+    assert detect_fleet_collisions("one", [], [" * "], active).is_empty()
+    assert detect_fleet_collisions("one", [wildcard, 42], [], active) == [2]
+    assert plan_parallel_batches(active, 5).len() == 1
+}
+
+test "fleet collisions exclude identical symbols in a different repository" {
+    let other = candidate(3, "main", [std.hash.fnv1a("Beta")])
+    other.repo_id = "two"
+    let active = [other]
+    assert detect_fleet_collisions("one", [], ["Beta"], active).is_empty()
+    assert detect_fleet_collisions("two", [], ["Beta"], active) == [3]
+}
+
+test "fleet collisions keep concrete symbol and file matches alongside a wildcard" {
+    let wildcard = std.hash.fnv1a("*")
+    let file = std.hash.fnv1a("src/main.blood")
+    let active = [
+        candidate(4, "main", [wildcard, std.hash.fnv1a("Beta")]),
+        candidate(5, "main", [wildcard, file]),
+    ]
+    assert detect_fleet_collisions("one", [wildcard, file], ["Beta"], active) == [4, 5]
+}
+
+test "fleet collision labels are trimmed raw identifiers and preserve case" {
+    let active = [
+        candidate(1, "main", [std.hash.fnv1a("Beta")]),
+        candidate(2, "main", [std.hash.fnv1a("beta")]),
+        candidate(3, "main", [std.hash.fnv1a("go::Beta")]),
+        candidate(4, "main", [std.hash.fnv1a("")]),
+        candidate(5, "main", [std.hash.fnv1a("alpha")]),
+    ]
+    assert detect_fleet_collisions("one", [], ["  Beta\t", "", "  ", "alpha"], active) == [1, 5]
+}
+
+test "collision warnings intersect full 64 bit signatures and symbol labels once per active CR" {
+    assert !signatures_intersect([], [1]) && !signatures_intersect([1], [4294967297])
+    assert signatures_intersect([1, std.u64.MAX], [std.u64.MAX])
+    let active = [
+        candidate(7, "x", [1, 2]), candidate(8, "other", [3]), candidate(9, "y", [0xa430d84680aabd0b]),
+        candidate(7, "x", [2]),
+    ]
+    assert detect_fleet_collisions("one", [1, 2], ["hello"], active) == [7, 9]
+    assert detect_fleet_collisions("one", [], [], active).is_empty()
+}
+
+test "bisect without targets runs the full suite on both halves unless interrupted" {
+    let step = plan_failed_test_bisect([3, 5, 7], [], false)
+    assert step.action == "split_full_suite" && step.failed_targets_only.is_empty()
+    assert step.left_cr_ids == [3] && step.right_cr_ids == [5, 7]
+    assert plan_failed_test_bisect([3, 5], [], false).action == "split_full_suite"
+    assert plan_failed_test_bisect([3, 5], [], true).action == "retry_spot"
+    assert plan_failed_test_bisect([3], [], false).action == "isolate_culprit"
+}
+
+test "bisect carries only failed targets, preserving the whole batch on spot interruption" {
+    let ids: Vec<i64> = [5, 4, 8, 2, 6]
+    let failed: Vec<str> = ["unit/a", "integration/b"]
+    let step = plan_failed_test_bisect(ids, failed, false)
+    assert step.action == "split" && step.left_cr_ids == [5, 4] && step.right_cr_ids == [8, 2, 6]
+    assert step.failed_targets_only == failed && step.culprit_cr_id == 0
+    let single = plan_failed_test_bisect([8], failed, false)
+    assert single.action == "isolate_culprit" && single.culprit_cr_id == 8 && single.failed_targets_only == failed
+    let retry = plan_failed_test_bisect(ids, failed, true)
+    assert retry.action == "retry_spot" && retry.left_cr_ids == ids && retry.right_cr_ids.is_empty()
+    assert retry.failed_targets_only == failed && retry.culprit_cr_id == 0
+    assert plan_failed_test_bisect([1], [], true).action == "retry_spot"
+    assert plan_failed_test_bisect([], [], false).action == "empty"
+}

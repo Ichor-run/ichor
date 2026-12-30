@@ -1,0 +1,131 @@
+namespace github
+
+@derive(std.Json)
+pub struct WorkflowJobEvent {
+    pub action: str
+    pub repo: str
+    pub github_job_id: i64
+    pub run_id: i64
+    pub workflow: str
+    pub job_name: str
+    pub status: str
+    pub conclusion: str
+    pub runner_name: str
+    pub started_at_s: i64
+    pub completed_at_s: i64
+    pub labels: Vec<str>
+}
+
+/// Verifies GitHub's `X-Hub-Signature-256: sha256=<hex>` header in constant time.
+pub fn verify_webhook_signature(secret: str, payload: [u8], signature_header: str) -> bool {
+    if secret.is_empty() || !signature_header.starts_with("sha256=") {
+        return false
+    }
+    let sec_b = std.bytes.of_str(secret)
+    let mac = std.crypto.HmacSha256.new(sec_b.view_of())
+    mac.update(payload)
+    let digest = mac.finish()
+    let expected = "sha256=${netffi.hex_encode(digest)}"
+    let exp_b = std.bytes.of_str(expected)
+    let got_b = std.bytes.of_str(signature_header.trim())
+    if exp_b.len() != got_b.len() {
+        return false
+    }
+    std.crypto.ct_eq(exp_b.view_of(), got_b.view_of())
+}
+
+/// Parses a GitHub `workflow_job` webhook payload into a normalized event struct.
+pub fn parse_workflow_job_event(payload: str) -> WorkflowJobEvent fails { Error } {
+    let bytes = std.bytes.of_str(payload)
+    let root = std.json.Cursor.new(bytes.view_of())
+
+    let action = read_str_field(root, "action")?
+    let repo_obj = root.field("repository") catch {
+        _ => fail Error.Parse { detail: "missing repository object" }
+    }
+    let repo = read_str_opt(repo_obj, "full_name") ?? (read_str_opt(repo_obj, "name") ?? "unknown")
+
+    let job = root.field("workflow_job") catch {
+        _ => fail Error.Parse { detail: "missing workflow_job object" }
+    }
+    let github_job_id = read_i64_field(job, "id")?
+    let run_id = read_i64_opt(job, "run_id") ?? 0
+    let workflow = read_str_opt(job, "workflow_name") ?? "CI"
+    let job_name = read_str_opt(job, "name") ?? "job"
+    let status = read_str_opt(job, "status") ?? action.clone()
+    let conclusion = read_str_opt(job, "conclusion") ?? ""
+    let runner_name = read_str_opt(job, "runner_name") ?? ""
+    let started_at_s = parse_rfc3339_utc(read_str_opt(job, "started_at") ?? "")
+    let completed_at_s = parse_rfc3339_utc(read_str_opt(job, "completed_at") ?? "")
+
+    let labels: Vec<str> = []
+    if (try job.field("labels")) is .Ok(arr_c) {
+        for i in 0..64u64 {
+            let elem = arr_c.index(i) catch { _ => break }
+            if (try elem.as_str()) is .Ok(s) {
+                labels.push(s)
+            }
+        }
+    }
+
+    WorkflowJobEvent {
+        action,
+        repo,
+        github_job_id,
+        run_id,
+        workflow,
+        job_name,
+        status,
+        conclusion,
+        runner_name,
+        started_at_s,
+        completed_at_s,
+        labels,
+    }
+}
+
+/// Parses ISO-8601 UTC timestamps (`YYYY-MM-DDTHH:MM:SSZ`) from GitHub webhooks into Unix epoch seconds.
+pub fn parse_rfc3339_utc(s: str) -> i64 {
+    if s.len() < 19 { return 0 }
+    let yr_v: view str = s[0..4]
+    let mo_v: view str = s[5..7]
+    let dy_v: view str = s[8..10]
+    let hr_v: view str = s[11..13]
+    let mn_v: view str = s[14..16]
+    let sc_v: view str = s[17..19]
+    let yr = (std.num.parse_u64(yr_v.to_owned()) ?? 0).to_i64()
+    let mo = std.num.parse_u64(mo_v.to_owned()) ?? 0
+    let dy = std.num.parse_u64(dy_v.to_owned()) ?? 0
+    let hr = (std.num.parse_u64(hr_v.to_owned()) ?? 0).to_i64()
+    let mn = (std.num.parse_u64(mn_v.to_owned()) ?? 0).to_i64()
+    let sc = (std.num.parse_u64(sc_v.to_owned()) ?? 0).to_i64()
+    if yr < 2000 || mo == 0 || mo > 12 || dy == 0 || dy > 31 { return 0 }
+    core.epoch_from_utc_date(yr, mo, dy) + hr * 3600 + mn * 60 + sc
+}
+
+priv fn read_str_field(c: std.json.Cursor, name: str) -> str fails { Error } {
+    let f = c.field(name) catch {
+        _ => fail Error.Parse { detail: "missing string field: $name" }
+    }
+    f.as_str() catch {
+        _ => fail Error.Parse { detail: "invalid string field: $name" }
+    }
+}
+
+priv fn read_str_opt(c: std.json.Cursor, name: str) -> Option<str> {
+    c.opt_str(name) catch { _ => .None }
+}
+
+priv fn read_i64_field(c: std.json.Cursor, name: str) -> i64 fails { Error } {
+    let f = c.field(name) catch {
+        _ => fail Error.Parse { detail: "missing int field: $name" }
+    }
+    let u = f.as_u64() catch {
+        _ => fail Error.Parse { detail: "invalid int field: $name" }
+    }
+    u.to_i64()
+}
+
+priv fn read_i64_opt(c: std.json.Cursor, name: str) -> Option<i64> {
+    c.opt_i64(name) catch { _ => .None }
+}

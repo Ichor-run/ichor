@@ -1,0 +1,117 @@
+namespace providers
+
+pub enum Error {
+    Config { detail: str }
+    Http { status: u32, detail: str }
+    Parse { detail: str }
+    Store { detail: str }
+}
+
+pub struct CloudCredentials {
+    pub azure_tenant_id: str = ""
+    pub azure_client_id: str = ""
+    pub azure_client_secret: str = ""
+    pub azure_subscription_id: str = ""
+    pub azure_resource_group: str = "ichor-rg"
+    pub azure_vmss_id: str = ""
+    pub azure_subnet_id: str = ""
+    pub azure_gallery_image_id: str = ""
+    pub azure_ssh_public_key: str = ""
+    pub aws_access_key_id: str = ""
+    pub aws_secret_access_key: str = ""
+    pub aws_region: str = "us-east-1"
+    pub aws_subnet_id: str = ""
+    pub aws_security_group_id: str = ""
+    pub aws_ami_id: str = ""
+    pub portal_public_url: str = "http://localhost:8080"
+    pub cache_token: str = ""
+}
+
+pub struct LaunchSpec {
+    pub runner_id: str
+    pub runner_name: str
+    pub pool: core.RunnerPool
+    pub jit_config: str
+    pub cache_url: str
+    pub cache_token: str
+    pub job_id: i64
+    pub repo: str
+    pub workflow: str
+}
+
+@derive(std.Json)
+pub struct LaunchResult {
+    pub external_id: str
+    pub target_note: str
+}
+
+/// Builds the ephemeral cloud-init script injected into Azure customData or AWS UserData.
+/// Runs the GitHub runner as non-root user `ichor`, installs a job-started cache hook,
+/// sends periodic runner heartbeats, and powers off cleanly on exit.
+pub fn build_cloud_init_script(spec: LaunchSpec) -> str {
+    """
+#!/usr/bin/env bash
+set -euo pipefail
+
+if ! id -u ichor >/dev/null 2>&1; then
+  useradd -m -s /bin/bash ichor
+  usermod -aG docker ichor || true
+fi
+
+if [ ! -x /opt/actions-runner/run.sh ]; then
+  mkdir -p /opt/actions-runner
+  curl -fsSL https://github.com/actions/runner/releases/download/v2.323.0/actions-runner-linux-x64-2.323.0.tar.gz | tar xz -C /opt/actions-runner
+fi
+chown -R ichor:ichor /opt/actions-runner
+
+cat >/opt/actions-runner/ichor-cache-hook.sh <<'HOOK'
+#!/usr/bin/env bash
+echo "ACTIONS_CACHE_URL=${spec.cache_url}" >> "$$GITHUB_ENV"
+echo "ACTIONS_RESULTS_URL=${spec.cache_url}" >> "$$GITHUB_ENV"
+echo "ACTIONS_CACHE_SERVICE_V2=true" >> "$$GITHUB_ENV"
+HOOK
+chmod +x /opt/actions-runner/ichor-cache-hook.sh
+chown ichor:ichor /opt/actions-runner/ichor-cache-hook.sh
+
+(
+  while true; do
+    curl -fsS -X POST "${spec.cache_url}/api/runners/${spec.runner_id}/heartbeat" >/dev/null 2>&1 || true
+    sleep 45
+  done
+) &
+HB_PID=$$!
+
+cleanup() {
+  kill "$$HB_PID" 2>/dev/null || true
+  curl -fsS -X POST "${spec.cache_url}/api/runners/${spec.runner_id}/finished" >/dev/null 2>&1 || true
+  shutdown -h now || poweroff -f || true
+}
+trap cleanup EXIT
+
+su - ichor -c "cd /opt/actions-runner && export ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/actions-runner/ichor-cache-hook.sh ACTIONS_CACHE_URL='${spec.cache_url}' ACTIONS_RESULTS_URL='${spec.cache_url}' ACTIONS_CACHE_SERVICE_V2=true ICHOR_RUNNER_ID='${spec.runner_id}' && ./run.sh --jitconfig '${spec.jit_config}'"
+"""
+}
+
+/// URL-encodes a string per RFC 3986 (used by AWS Query API, SigV4, and Azure SAS).
+pub fn url_encode(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let hex_v = std.bytes.of_str("0123456789ABCDEF")
+    let hex = hex_v.view_of()
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 3)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let unreserved = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            let v = b.to_u64()
+            out.push_byte('%')
+            out.push_byte(hex[(v >> 4) & 15])
+            out.push_byte(hex[v & 15])
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}

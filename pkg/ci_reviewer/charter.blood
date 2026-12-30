@@ -1,0 +1,195 @@
+namespace ci_reviewer
+
+priv const MAX_SUMMARY_BYTES: u64 = 1024
+priv const MAX_TEST_NAME_BYTES: u64 = 256
+priv const MAX_ERROR_TAIL_BYTES: u64 = 4096
+priv const MAX_DIFF_EXCERPT_BYTES: u64 = 6144
+priv const MAX_COMMIT_LINE_BYTES: u64 = 240
+priv const MAX_COMMIT_COUNT: u64 = 12
+
+pub fn allowed_root_cause_kinds() -> Vec<str> {
+    ["product_bug", "bad_test", "flake", "infra", "spec_conflict", "test_bloat"]
+}
+
+pub fn allowed_proposed_actions() -> Vec<str> {
+    ["fix_cr", "delete_test", "quarantine", "policy_change", "spec_clarify"]
+}
+
+pub fn anti_overtesting_system_prompt() -> str {
+    """
+You are Ichor's Dedicated AI CI Reviewer. You are strictly read-only and proposal-only: you cannot merge changes, modify protected refs, or alter CI checks without human approval.
+
+Charter:
+- Never invent impossible, speculative, or synthetic failure criteria.
+- Prefer fixing the real root cause or deleting/simplifying brittle, flaky, or overfitted tests over adding mocks, sleeps, retries, or extra synthetic assertions.
+- Never propose skipping, xfailing, or weakening critical invariant checks (auth, RBAC, billing, migrations) without explicit evidence that the test itself is invalid.
+- Keep diffs minimal and focused strictly on the observed failure or bloat.
+
+Output format:
+Respond with ONLY a single JSON object (no surrounding prose) matching these exact fields:
+{
+  "diagnosis_md": "concise markdown root-cause brief",
+  "root_cause_kind": "product_bug|bad_test|flake|infra|spec_conflict|test_bloat",
+  "proposed_action": "fix_cr|delete_test|quarantine|policy_change|spec_clarify",
+  "patch_diff": "unified diff string or empty string",
+  "confidence_pct": 0
+}
+confidence_pct must be an integer from 0 to 100.
+"""
+}
+
+pub fn build_review_user_prompt(req: ReviewRequest) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("Trigger: ")
+    out.push_str(cap_head_utf8(req.trigger_kind, 64))
+    out.push_str("\nRepo: ")
+    out.push_str(cap_head_utf8(req.repo_slug, 256))
+    out.push_str("\nRef: ")
+    out.push_str(cap_head_utf8(req.ref_id, 256))
+    out.push_str("\n\nTask:\n")
+
+    match req.trigger_kind {
+        "cross_branch_outbreak" => {
+            out.push_str("Investigate this cross-branch failure outbreak spanning ")
+            out.push_i64(req.branch_count)
+            out.push_str(" branches. Determine whether it is a real intermittent product bug, an infrastructure issue, or a flaky/brittle test. Trace the likely onset commit and propose a minimal fix_cr, quarantine, or delete_test.\n")
+        }
+        "needs_spec_fix" => {
+            out.push_str("Evaluate this needs-spec-fix escalation. Decide whether the failing test asserts impossible or stale criteria (delete_test or spec_clarify) or whether the production implementation violates a real contract (fix_cr).\n")
+        }
+        "test_bloat" => {
+            let ratio_whole = req.test_to_prod_ratio_x10 / 10
+            let ratio_rem = req.test_to_prod_ratio_x10 % 10
+            let ratio_abs = if ratio_rem < 0 { -ratio_rem } else { ratio_rem }
+            out.push_str("Audit this change for test bloat and overtesting. Test-to-production ratio: ")
+            out.push_i64(ratio_whole)
+            out.push_byte('.')
+            out.push_i64(ratio_abs)
+            out.push_str("x. Mock/stub count: ")
+            out.push_i64(req.mock_count)
+            out.push_str(". Identify tautological, mock-heavy, or implementation-mirroring tests and propose concrete trim/delete edits (delete_test or policy_change) instead of adding more assertions.\n")
+        }
+        "bisect_or_canary" => {
+            out.push_str("Analyze this merge-queue bisect ejection or nightly clean-room canary disagreement. Trace the exact regression or missing static dependency edge and propose a minimal fix_cr or policy_change.\n")
+        }
+        _ => {
+            out.push_str("Investigate this CI incident and propose the smallest safe remediation matching the anti-overtesting charter.\n")
+        }
+    }
+
+    if !req.failing_test.is_empty() {
+        out.push_str("\nFailing test: ")
+        out.push_str(cap_head_utf8(req.failing_test, MAX_TEST_NAME_BYTES))
+        out.push_byte('\n')
+    }
+    if !req.summary.is_empty() {
+        out.push_str("\nSummary:\n")
+        out.push_str(cap_head_utf8(req.summary, MAX_SUMMARY_BYTES))
+        out.push_byte('\n')
+    }
+    if !req.recent_commits.is_empty() {
+        out.push_str("\nRecent commits:\n")
+        let n = if req.recent_commits.len() < MAX_COMMIT_COUNT { req.recent_commits.len() } else { MAX_COMMIT_COUNT }
+        for i in 0..n {
+            out.push_str("- ")
+            out.push_str(cap_head_utf8(req.recent_commits[i], MAX_COMMIT_LINE_BYTES))
+            out.push_byte('\n')
+        }
+    }
+    if !req.error_tail.is_empty() {
+        out.push_str("\nError log tail:\n")
+        out.push_str(cap_tail_utf8(req.error_tail, MAX_ERROR_TAIL_BYTES))
+        out.push_byte('\n')
+    }
+    if !req.diff_excerpt.is_empty() {
+        out.push_str("\nDiff excerpt:\n")
+        out.push_str(cap_head_utf8(req.diff_excerpt, MAX_DIFF_EXCERPT_BYTES))
+        out.push_byte('\n')
+    }
+
+    out.push_str("\nReturn strictly valid JSON only.")
+    out.to_str() ?? ""
+}
+
+pub fn enforce_reviewer_authority(action: str, has_human_approval: bool) -> ReviewerRoleCheck {
+    match action {
+        "propose_cr" => ReviewerRoleCheck {
+            allowed: true,
+            reason: "draft remedy CR proposal permitted for reviewer token",
+        },
+        "propose_policy" => ReviewerRoleCheck {
+            allowed: true,
+            reason: "pending policy change proposal permitted for reviewer token",
+        },
+        "propose_delete_test" => ReviewerRoleCheck {
+            allowed: true,
+            reason: "pending test deletion proposal permitted for reviewer token",
+        },
+        "read_repo" => ReviewerRoleCheck {
+            allowed: true,
+            reason: "read-only repository inspection permitted",
+        },
+        "read_ci" => ReviewerRoleCheck {
+            allowed: true,
+            reason: "read-only CI state inspection permitted",
+        },
+        "merge_cr" => ReviewerRoleCheck {
+            allowed: false,
+            reason: "reviewer token is proposal-only and cannot merge CRs directly",
+        },
+        "push_protected" => ReviewerRoleCheck {
+            allowed: false,
+            reason: "reviewer token is proposal-only and cannot push to protected refs",
+        },
+        "weaken_check" | "delete_check" | "delete_test" | "apply_policy" => {
+            if has_human_approval {
+                ReviewerRoleCheck {
+                    allowed: true,
+                    reason: "human approval verified for check or test mutation",
+                }
+            } else {
+                ReviewerRoleCheck {
+                    allowed: false,
+                    reason: "human approval required before weakening or deleting checks or tests",
+                }
+            }
+        }
+        _ => ReviewerRoleCheck {
+            allowed: false,
+            reason: "unrecognized reviewer action denied by default",
+        },
+    }
+}
+
+priv fn cap_head_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let end = s.floor_char_boundary(max_bytes)
+    let v: view str = s[0..end]
+    let out = v.to_owned()
+    out.push("...[truncated]")
+    out
+}
+
+priv fn cap_tail_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let raw_start = s.len() - max_bytes
+    let start = ceil_char_boundary(s, raw_start)
+    let v: view str = s[start..s.len()]
+    let out = std.bytes.Bytes.with_capacity(v.len() + 16)
+    out.push_str("...[truncated]\n")
+    out.push_str(v)
+    out.to_str() ?? ""
+}
+
+priv fn ceil_char_boundary(s: str, idx: u64) -> u64 {
+    let n = s.len()
+    loop (i: u64 = idx) {
+        if i >= n { return n }
+        if s.is_char_boundary(i) { return i }
+        continue(i + 1)
+    }
+}

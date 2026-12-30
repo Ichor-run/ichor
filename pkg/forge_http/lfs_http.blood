@@ -1,0 +1,67 @@
+namespace forge_http
+
+@derive(std.Json)
+priv struct LfsBatch {
+    operation: str
+    objects: Vec<forge.LfsBatchObject>
+}
+
+priv fn pending_size(cfg: GitHttpConfig, repo: forge.Repo, auth: GitAuthContext, oid: str) -> str {
+    let id: i64 = 0
+    if auth.token is .Some(token) { id = token.id }
+    "${cfg.storage.lfs_dir}/tmp/${repo.id}-$id-$oid.size"
+}
+
+pub fn handle_lfs_batch(mut store: forge.ForgeStore, cfg: GitHttpConfig, owner: str, repo_raw: str, auth_hdr: str, body_str: str)
+    -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    let request = std.json.decode<LfsBatch>(body_str) ?? return http.Response.status(400)
+    if request.operation != "upload" && request.operation != "download" { return http.Response.status(400) }
+    let (repo, auth) = resolve(mut store, cfg, owner, repo_raw, auth_hdr, request.operation == "upload") catch {
+        Denied { status } => return denied(status, true)
+    }
+    let json = forge.handle_lfs_batch_json(mut store, cfg.storage, repo, cfg.public_base_url, auth_hdr, request.operation, request.objects) catch {
+        forge.Error.Invalid { .. } => return http.Response.status(400)
+        forge.Error.Db { .. } | forge.Error.Git { .. } | forge.Error.Io { .. } => return http.Response.status(500)
+    }
+    if request.operation == "upload" {
+        for obj in request.objects {
+            if !forge.valid_oid(obj.oid) || obj.size < 0 { continue }
+            let known = store.get_lfs_object(obj.oid) ?? return http.Response.status(500)
+            if known.is_some() { continue }
+            std.sys.Fs.make_dir_all("${cfg.storage.lfs_dir}/tmp") ?? return http.Response.status(500)
+            std.sys.Fs.write_atomic(pending_size(cfg, repo, auth, obj.oid), "${obj.size}") ?? return http.Response.status(500)
+        }
+    }
+    http.Response.text(200, move json).with_content_type("application/vnd.git-lfs+json").with_header("Cache-Control", "no-store")
+}
+
+pub fn handle_lfs_upload(mut store: forge.ForgeStore, cfg: GitHttpConfig, owner: str, repo_raw: str, oid: str, auth_hdr: str, body_bytes: [u8])
+    -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    let (repo, auth) = resolve(mut store, cfg, owner, repo_raw, auth_hdr, true) catch {
+        Denied { status } => return denied(status, true)
+    }
+    if !forge.valid_oid(oid) { return http.Response.status(422) }
+    let pending = pending_size(cfg, repo, auth, oid)
+    let expected = body_bytes.len().to_i64()
+    if (std.sys.Fs.exists(pending) ?? return http.Response.status(500)) {
+        let size = std.sys.Fs.read_text(pending) ?? return http.Response.status(500)
+        expected = std.num.parse_i64(size) ?? return http.Response.status(500)
+    }
+    forge.lfs_put_object(mut store, cfg.storage, repo.id, oid, expected, body_bytes) catch {
+        forge.Error.Invalid { .. } => return http.Response.status(422)
+        forge.Error.Db { .. } | forge.Error.Git { .. } | forge.Error.Io { .. } => return http.Response.status(500)
+    }
+    let _ = try std.sys.Fs.remove(pending)
+    http.Response.empty(200)
+}
+
+pub fn handle_lfs_download(mut store: forge.ForgeStore, cfg: GitHttpConfig, owner: str, repo_raw: str, oid: str, auth_hdr: str)
+    -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    let (repo, _) = resolve(mut store, cfg, owner, repo_raw, auth_hdr, false) catch {
+        Denied { status } => return denied(status, true)
+    }
+    let file = forge.lfs_get_object_path(mut store, cfg.storage, repo.id, oid) ?? return http.Response.status(500)
+    let .Some(path) = file else { return http.Response.status(404) }
+    let data = std.sys.Fs.read(path) ?? return http.Response.status(500)
+    http.Response.bytes(200, move data)
+}

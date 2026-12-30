@@ -1,0 +1,6 @@
+namespace ci_exec
+
+priv fn digest(data: str) -> str needs { netffi.RawNet } {
+    let bytes = std.bytes.of_str(data)
+    netffi.sha256_hex(bytes) ?? netffi.hex_encode(std.crypto.sha256(bytes))
+}

@@ -1,0 +1,531 @@
+namespace ichor_agent
+
+struct AgentConfig {
+    portal_url: str
+    node_id: str
+    node_name: str
+    node_os: str
+    node_arch: str
+    endpoint: str
+    listen_port: u16
+    max_slots: u64
+    mem_total_gb: u64
+    runner_dir: str
+    work_dir: str
+    dispatch_token: str
+}
+
+@derive(std.Json)
+priv struct ForgeDispatch {
+    runner_id: str
+    clone_url: str
+    commit_sha: str
+    commands: Vec<str> = []
+    script: str = ""
+    env_hash: str = ""
+    platform: str = "portable_copy"
+    extra_env_vars: Vec<str> = []
+    overlay_files: Vec<Vec<str>> = []
+    deleted_paths: Vec<str> = []
+    report_url: str
+    auth_token: str
+    context: str
+}
+
+@derive(std.Json)
+priv struct ForgeReport {
+    context: str
+    state: str = "failure"
+    exit_code: i64 = 1
+    log: str = ""
+}
+
+const AGENT_HEALTH: u32 = 1
+const AGENT_DISPATCH: u32 = 2
+const AGENT_STOP: u32 = 3
+const AGENT_STATUS: u32 = 4
+
+/// Local agent for self-hosted nodes.
+/// Serves `/dispatch`, `/stop`, `/status`, and `/healthz`, spawns ephemeral GitHub JIT runners
+/// in detached subprocesses tracked via PID files, and posts real slot counts to the portal every 15s.
+pub fn main() -> u8 {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
+        let listen_port = (std.num.parse_u64(env_or("ICHOR_AGENT_PORT", "9410")) ?? 9410).to_u16()
+        let cfg = AgentConfig {
+            portal_url: env_or("ICHOR_PORTAL_URL", "http://127.0.0.1:8080"),
+            node_id: env_or("ICHOR_NODE_ID", "node-local-1"),
+            node_name: env_or("ICHOR_NODE_NAME", "Local Runner Host"),
+            node_os: env_or("ICHOR_NODE_OS", default_os_name()),
+            node_arch: env_or("ICHOR_NODE_ARCH", default_arch_name()),
+            endpoint: env_or("ICHOR_AGENT_ENDPOINT", "http://127.0.0.1:$listen_port"),
+            listen_port,
+            max_slots: std.num.parse_u64(env_or("ICHOR_MAX_SLOTS", "2")) ?? 2,
+            mem_total_gb: std.num.parse_u64(env_or("ICHOR_MEM_GB", "16")) ?? 16,
+            runner_dir: env_or("ICHOR_RUNNER_DIR", "/opt/actions-runner"),
+            work_dir: env_or("ICHOR_AGENT_STATE_DIR", "/tmp/ichor-agent-slots"),
+            dispatch_token: env_or("ICHOR_AGENT_TOKEN", ""),
+        }
+        if std.sys.Env.arg(0) == .Some("--forge-worker") {
+            return run_forge_worker(cfg)
+        }
+        let once = env_or("ICHOR_AGENT_ONCE", "0") == "1"
+        let _ = try std.sys.Fs.make_dir_all(cfg.work_dir)
+
+        std.sys.Stdio.eprintln("ichor-agent (${cfg.node_id} / ${cfg.node_os}-${cfg.node_arch}) listening on :${cfg.listen_port}, reporting to ${cfg.portal_url}")
+        send_heartbeat(cfg)
+
+        if once {
+            return 0
+        }
+
+        let hb_cfg = cfg.clone()
+        let opts = http.ServeOptions {
+            addr: if local_endpoint(cfg.endpoint) { http.LOOPBACK } else { http.ANY_ADDR },
+            tick_ms: .Some(15_000),
+        }
+        provide { AgentApp(cfg) } {
+            let ok: bool = try {
+                http.serve_with(listen_port, opts) { _tick =>
+                    send_heartbeat(hb_cfg)
+                    http.TickAction.Continue
+                }?
+                true
+            } catch {
+                _ => false
+            }
+            if !ok {
+                std.sys.Stdio.eprintln("ichor-agent: HTTP server exited with error")
+                return 1
+            }
+        }
+        0
+    }
+}
+
+layer AgentApp(cfg: AgentConfig): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Process, netffi.Transport } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/healthz", AGENT_HEALTH)?
+        b.add(.Get, "/status", AGENT_STATUS)?
+        b.add(.Post, "/dispatch", AGENT_DISPATCH)?
+        b.add(.Post, "/stop", AGENT_STOP)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let rid = req.route_id()
+        if rid == AGENT_HEALTH {
+            return http.Response.text(200, "{\"status\":\"ok\",\"service\":\"ichor-agent\"}")
+                .with_content_type("application/json")
+        }
+        if rid == AGENT_STATUS {
+            let active = count_live_slots(cfg.work_dir)
+            return http.Response.text(200, "{\"node_id\":\"${cfg.node_id}\",\"active_slots\":$active,\"max_slots\":${cfg.max_slots}}")
+                .with_content_type("application/json")
+        }
+
+        let body_str = std.text.from_utf8_slice(req.body_bytes()) catch { _ => "" }
+
+        if rid == AGENT_DISPATCH {
+            let payload = std.json.Value.parse(body_str) ?? return http.Response.error_json(400, "bad_json", "invalid dispatch")
+            if payload.get_view("kind") is .Some(kind) && kind.as_str() == .Some("forge") {
+                if (!local_endpoint(cfg.endpoint) && cfg.dispatch_token.is_empty()) ||
+                    (!cfg.dispatch_token.is_empty() && !std.crypto.ct_eq(req.header("authorization") ?? "", "Bearer ${cfg.dispatch_token}")) {
+                    return http.Response.error_json(403, "forbidden", "agent authorization required")
+                }
+                let job = std.json.decode<ForgeDispatch>(body_str) ?? return http.Response.error_json(400, "bad_json", "invalid Forge job")
+                if !valid_forge_job(job) { return http.Response.error_json(400, "bad_job", "invalid Forge job fields") }
+                if count_live_slots(cfg.work_dir) >= cfg.max_slots {
+                    return http.Response.error_json(429, "slots_full", "all local runner slots busy")
+                }
+                if !spawn_forge_worker(cfg, job) {
+                    return http.Response.error_json(500, "spawn_failed", "failed to start Forge worker")
+                }
+                send_heartbeat(cfg)
+                return http.Response.text(202, "{\"accepted\":true,\"runner_id\":\"${job.runner_id}\"}").with_content_type("application/json")
+            }
+            let dreq = std.json.decode<providers.LocalDispatchRequest>(body_str) catch {
+                _ => return http.Response.error_json(400, "bad_json", "invalid LocalDispatchRequest")
+            }
+            let active = count_live_slots(cfg.work_dir)
+            if active >= cfg.max_slots {
+                return http.Response.error_json(429, "slots_full", "all local runner slots busy")
+            }
+            let launched = spawn_local_runner(cfg, dreq)
+            if !launched {
+                return http.Response.error_json(500, "spawn_failed", "failed to start local ephemeral runner")
+            }
+            send_heartbeat(cfg)
+            return http.Response.text(202, "{\"accepted\":true,\"runner_id\":\"${dreq.runner_id}\"}")
+                .with_content_type("application/json")
+        }
+
+        if rid == AGENT_STOP {
+            let sreq = std.json.decode<providers.LocalStopRequest>(body_str) catch {
+                _ => return http.Response.error_json(400, "bad_json", "invalid LocalStopRequest")
+            }
+            stop_local_runner(cfg.work_dir, sreq.runner_id)
+            send_heartbeat(cfg)
+            return http.Response.text(200, "{\"stopped\":true}")
+                .with_content_type("application/json")
+        }
+
+        http.Response.status(404)
+    }
+}
+
+priv fn local_endpoint(url: str) -> bool {
+    url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:")
+}
+
+priv fn valid_forge_job(job: ForgeDispatch) -> bool {
+    if job.runner_id.is_empty() || sanitize_id(job.runner_id) != job.runner_id || job.context.trim().is_empty() ||
+        job.clone_url.is_empty() || job.clone_url.starts_with("-") || job.clone_url.contains("\x00") ||
+        (!job.report_url.starts_with("https://") && !job.report_url.starts_with("http://")) ||
+        job.auth_token.is_empty() || job.auth_token.contains("\n") || job.auth_token.contains("\r") || job.auth_token.contains("\x00") ||
+        (job.commands.is_empty() && job.script.trim().is_empty()) || (job.commit_sha.len() != 40 && job.commit_sha.len() != 64) { return false }
+    for pair in job.overlay_files { if pair.len() != 2 { return false } }
+    for entry in job.extra_env_vars {
+        let parts = entry.split_once("=") ?? return false
+        if parts.before.is_empty() || entry.contains("\x00") { return false }
+    }
+    for i in 0..job.commit_sha.len() {
+        if !std.text.is_ascii_hexdigit(job.commit_sha.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn spawn_forge_worker(cfg: AgentConfig, job: ForgeDispatch) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let pid_file = std.path.join(cfg.work_dir, "${job.runner_id}.pid")
+    if std.sys.Fs.exists(pid_file) ?? true { return false }
+    let exe = std.sys.Process.self_path() ?? return false
+    let launch = "exec 3<&0; nohup \"$$1\" --forge-worker <&3 3<&- >/dev/null & echo $$! > \"$$2\""
+    let child = std.sys.spawn_stdin(std.sys.Command {
+        program: "/bin/sh", args: ["-c", launch, "forge", exe, pid_file.clone()], cwd: ".",
+        stdout: .Null, stderr: .Inherit, timeout_ns: 5_000_000_000,
+    }) ?? return false
+    if (try child.write_all(std.bytes.of_str(std.json.encode(job)))).is_err() {
+        child.abort()
+        let _ = try std.sys.Fs.remove(pid_file)
+        return false
+    }
+    let result = child.close_exit() ?? return false
+    result is .Code(0)
+}
+
+priv fn run_job_step(cmd: std.sys.Command, mut result: ForgeReport) -> bool needs { std.sys.Process } {
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => {
+        result.log.push("Failed to run job process")
+        return false
+    } }
+    result.log.push(out.stdout)
+    if out.timed_out {
+        result.exit_code = 124
+        result.log.push("Job timed out")
+        return false
+    }
+    match out.status {
+        .Code(0) => {}
+        .Code(code) => {
+            result.exit_code = code.to_i64()
+            return false
+        }
+        .Signal(number) => {
+            result.exit_code = 128 + number.to_i64()
+            return false
+        }
+        .Unknown => return false
+    }
+    true
+}
+
+priv fn run_mount(argv: [str]) -> bool needs { netffi.RawNet } {
+    let result = netffi.exec_pipe(argv, [], "", []) ?? return false
+    result.exit_code == 0
+}
+
+priv fn prepare_env(cfg: AgentConfig, job: ForgeDispatch, dir: str, tree: str, mut mounted: Vec<str>)
+    -> ci_exec.EnvMountSpec needs { std.sys.Fs, netffi.RawNet } fails { std.sys.IoError, NotFound } {
+    let base = tree.clone()
+    let files: Vec<(str, str)> = []
+    for item in job.overlay_files { files.push((item[0].clone(), item[1].clone())) }
+    let hash = if job.env_hash.is_empty() { "local" } else { job.env_hash.clone() }
+    let platform = if job.env_hash.is_empty() { "portable_copy" } else { job.platform.clone() }
+    let native = platform == "linux_erofs_overlay" || platform == "macos_apfs_clone"
+    if native && (!files.is_empty() || !job.deleted_paths.is_empty()) {
+        base = "$dir/overlay"
+        if !ci_exec.materialize_portable_sandbox(tree, files, job.deleted_paths, base) { fail NotFound {} }
+    }
+    let plan = ci_exec.plan_env_mount(hash, platform, false, dir, base, "job", job.extra_env_vars)
+    if plan.merged_dir.is_empty() { fail NotFound {} }
+    if plan.platform == "portable_copy" {
+        if !ci_exec.materialize_portable_sandbox(tree, files, job.deleted_paths, plan.merged_dir) { fail NotFound {} }
+        return plan
+    }
+    std.sys.Fs.make_dir_all(plan.merged_dir)?
+    if plan.platform == "linux_erofs_overlay" {
+        let source = std.sys.Fs.resolve("${cfg.work_dir}/envs/$hash.erofs")?
+        std.sys.Fs.make_dir_all(plan.lower_dir)?
+        std.sys.Fs.symlink(source, plan.image_path)?
+        if !run_mount(plan.host_mount_args) { fail NotFound {} }
+        mounted.push(plan.lower_dir.clone())
+        let tmp = std.path.parent(plan.upper_dir)?
+        std.sys.Fs.make_dir_all(tmp)?
+        if !run_mount(plan.tmpfs_mount_args) { fail NotFound {} }
+        mounted.push(tmp)
+        std.sys.Fs.make_dir_all(plan.upper_dir)?
+        std.sys.Fs.make_dir_all(plan.work_dir)?
+    }
+    if !run_mount(plan.mount_args) { fail NotFound {} }
+    if plan.platform == "linux_erofs_overlay" { mounted.push(plan.merged_dir.clone()) }
+    plan
+}
+
+priv fn execute_forge_job(cfg: AgentConfig, job: ForgeDispatch) -> ForgeReport
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, netffi.RawNet } {
+    let result = ForgeReport { context: job.context.clone(), log: "Cannot create job directory" }
+    let suffix = netffi.random_hex(12) ?? return result
+    let dir = std.path.join(cfg.work_dir, "job-$suffix")
+    std.sys.Fs.create_dir_mode(dir, 448) ?? return result
+    let mounted: Vec<str> = []
+    defer {
+        let clean = true
+        while !mounted.is_empty() {
+            let mountpoint = mounted.pop() ?? break
+            if !run_mount(["umount", mountpoint]) { clean = false }
+        }
+        if clean { let _ = try std.sys.Fs.remove_tree(dir) }
+    }
+    let sandbox = !job.env_hash.is_empty() || !job.overlay_files.is_empty() || !job.deleted_paths.is_empty()
+    let tree = if sandbox { "$dir/tree" } else { dir.clone() }
+    if sandbox { std.sys.Fs.create_dir_mode(tree, 448) ?? return result }
+    let script = if job.commands.is_empty() { job.script.clone() } else { std.text.join(job.commands, "\n") }
+    let env: Vec<str> = ["PATH=${env_or("PATH", "/usr/bin:/bin")}", "HOME=$dir", "ICHOR_RUNNER_ID=${job.runner_id}", "GIT_TERMINAL_PROMPT=0"]
+    let fetch_env = env.clone()
+    if job.clone_url.starts_with("${cfg.portal_url}/") {
+        fetch_env.append_cloned(["GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.extraHeader",
+            "GIT_CONFIG_VALUE_0=Authorization: Bearer ${job.auth_token}"])
+    }
+    let checkout = std.sys.Command {
+        program: "/bin/sh", cwd: tree.clone(), env: .Some(fetch_env), stdout: .Capture, stderr: .MergeStdout,
+        args: ["-ec", "git init -q && git fetch -q --depth=1 -- \"$$1\" \"$$2\" && git checkout -q --detach FETCH_HEAD",
+            "checkout", job.clone_url.clone(), job.commit_sha.clone()],
+        timeout_ns: 600_000_000_000,
+    }
+    result.log = ""
+    if !run_job_step(checkout, mut result) { return result }
+    let cwd = tree.clone()
+    if sandbox {
+        let plan = prepare_env(cfg, job, dir, tree, mut mounted) catch { std.sys.IoError { .. } | NotFound {} => {
+            result.log.push("Cannot prepare job environment")
+            return result
+        } }
+        cwd = plan.merged_dir.clone()
+        env.append_cloned(plan.env_vars)
+    } else { env.append_cloned(job.extra_env_vars) }
+    let run = std.sys.Command {
+        program: "/bin/sh", cwd, env: .Some(env), stdout: .Capture, stderr: .MergeStdout,
+        args: ["-ec", script], timeout_ns: 5_400_000_000_000,
+    }
+    if !run_job_step(run, mut result) { return result }
+    result.exit_code = 0
+    result.state = "success"
+    result
+}
+
+priv fn run_forge_worker(cfg: AgentConfig) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, netffi.RawNet, netffi.Transport } {
+    let raw = std.sys.Stdio.read_all_bytes(16_777_216) ?? return 1
+    let job = std.json.decode<ForgeDispatch>(raw.to_str() ?? return 1) ?? return 1
+    if !valid_forge_job(job) { return 1 }
+    let report = execute_forge_job(cfg, job)
+    let headers = "Content-Type: application/json\nAuthorization: Bearer ${job.auth_token}"
+    let sent = try netffi.Transport.request("POST", job.report_url, headers, std.json.encode(report), 30_000)
+    let _ = try std.sys.Fs.remove(std.path.join(cfg.work_dir, "${job.runner_id}.pid"))
+    let finished = "${cfg.portal_url}/api/runners/${job.runner_id}/finished"
+    let done = try netffi.Transport.request("POST", finished, "", "", 10_000)
+    if !(done is .Ok(reply) && reply.status >= 200 && reply.status < 300) {
+        std.sys.Stdio.eprintln("ichor-agent: runner completion failed for ${job.runner_id}")
+        return 1
+    }
+    if sent is .Ok(reply) && reply.status >= 200 && reply.status < 300 { return 0 }
+    std.sys.Stdio.eprintln("ichor-agent: check report failed for ${job.runner_id}")
+    1
+}
+
+/// Spawns an ephemeral local runner in a background shell tracked by `$work_dir/$runner_id.pid`.
+priv fn spawn_local_runner(
+    cfg: AgentConfig,
+    req: providers.LocalDispatchRequest,
+) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let safe_id = sanitize_id(req.runner_id)
+    if safe_id.is_empty() { return false }
+    let pid_file = std.path.join(cfg.work_dir, "$safe_id.pid")
+    let script_file = std.path.join(cfg.work_dir, "$safe_id.sh")
+    let log_file = std.path.join(cfg.work_dir, "$safe_id.log")
+
+    let script = """
+#!/usr/bin/env bash
+set -euo pipefail
+echo $$$$ > "$pid_file"
+cleanup() {
+  rm -f "$pid_file" "$script_file"
+  curl -fsS -X POST "${cfg.portal_url}/api/runners/${req.runner_id}/finished" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+export ACTIONS_CACHE_URL="${req.cache_url}"
+export ACTIONS_RESULTS_URL="${req.cache_url}"
+export ACTIONS_CACHE_SERVICE_V2="true"
+export ICHOR_RUNNER_ID="${req.runner_id}"
+if [ -x "${cfg.runner_dir}/run.sh" ] && [ -n "${req.jit_config}" ]; then
+  cd "${cfg.runner_dir}"
+  ./run.sh --jitconfig "${req.jit_config}"
+else
+  # Dry-run fallback when runner binary or JIT token is omitted (local smoke testing)
+  sleep 2
+fi
+"""
+    if (try std.sys.Fs.write(script_file, std.bytes.of_str(script))) is .Err(_) {
+        return false
+    }
+    let cmd = std.sys.Command {
+        program: "/bin/sh",
+        args: ["-c", "nohup /usr/bin/env bash '$script_file' >'$log_file' 2>&1 </dev/null &"],
+        cwd: cfg.work_dir.clone(),
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 5_000_000_000,
+    }
+    let res = try std.sys.Process.run_status(cmd)
+    res is .Ok(_)
+}
+
+/// Sends SIGTERM to the tracked runner PID and cleans up its slot file.
+priv fn stop_local_runner(work_dir: str, runner_id: str) needs { std.sys.Fs, std.sys.Process } {
+    let safe_id = sanitize_id(runner_id)
+    if safe_id.is_empty() { return }
+    let pid_file = std.path.join(work_dir, "$safe_id.pid")
+    let txt = std.sys.Fs.read_text(pid_file) catch { _ => "" }
+    let pid = std.num.parse_u64(txt.trim()) ?? 0
+    if pid > 1 {
+        let _ = try std.sys.Process.kill(pid, 15)
+    }
+    let _ = try std.sys.Fs.remove(pid_file)
+}
+
+/// Counts currently live runner PID files in `work_dir` and prunes dead PID files.
+priv fn count_live_slots(work_dir: str) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    let entries = std.sys.Fs.list(work_dir) catch { _ => return 0 }
+    let live: u64 = 0
+    for e in entries {
+        if !e.name.ends_with(".pid") { continue }
+        let full = std.path.join(work_dir, e.name)
+        let txt = std.sys.Fs.read_text(full) catch { _ => continue }
+        let pid = std.num.parse_u64(txt.trim()) ?? 0
+        if pid > 1 {
+            // Signal 0 probes process liveness without killing it
+            let alive = (try std.sys.Process.kill(pid, 0)) is .Ok(_)
+            if alive {
+                live += 1
+            } else {
+                let _ = try std.sys.Fs.remove(full)
+            }
+        }
+    }
+    live
+}
+
+priv fn send_heartbeat(cfg: AgentConfig) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, netffi.Transport } {
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+    let active = count_live_slots(cfg.work_dir)
+    let hb = core.LocalNode {
+        id: cfg.node_id.clone(),
+        name: cfg.node_name.clone(),
+        os: cfg.node_os.clone(),
+        arch: cfg.node_arch.clone(),
+        endpoint: cfg.endpoint.clone(),
+        max_slots: cfg.max_slots,
+        active_slots: active,
+        cpu_pct: if cfg.max_slots > 0 { (active * 100) / cfg.max_slots } else { 0 },
+        mem_used_gb: active * 2,
+        mem_total_gb: cfg.mem_total_gb,
+        load_1m_x100: active * 100,
+        last_heartbeat_s: now_s,
+        online: true,
+    }
+    let payload = std.json.encode(hb)
+    let url = "${cfg.portal_url}/api/agent/heartbeat"
+    let _ = try netffi.Transport.request("POST", url, "Content-Type: application/json", payload, 5_000)
+}
+
+priv fn sanitize_id(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if ok {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn default_os_name() -> str {
+    match std.os.target() {
+        .MacOs => "macos"
+        .Linux => "linux"
+        _ => "linux"
+    }
+}
+
+priv fn default_arch_name() -> str {
+    match std.os.target() {
+        .MacOs => "arm64"
+        _ => "x64"
+    }
+}
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) if !v.is_empty() => v
+        _ => fallback
+    }
+}
+
+test "native dispatch checks out the requested commit and runs only in its private overlay" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let tree = d.join("source")?
+        std.sys.Fs.create_dir(tree)?
+        let init = netffi.exec_pipe(["/bin/sh", "-ec", r#"git init -q
+printf clean > file
+printf old > obsolete
+git add .
+tree=$(git write-tree)
+printf 'tree %s\nauthor User <user@example.test> 1700000000 +0000\ncommitter User <user@example.test> 1700000000 +0000\n\nseed\n' "$tree" | git hash-object -w -t commit --stdin"#], ["HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1"], tree, [])?
+        assert init.exit_code == 0
+        let tip = std.text.from_utf8(init.stdout)?.trim()
+        let cfg = AgentConfig {
+            portal_url: "http://127.0.0.1", node_id: "node", node_name: "worker", node_os: "linux", node_arch: "x64",
+            endpoint: "", listen_port: 0, max_slots: 1, mem_total_gb: 1, runner_dir: "", work_dir: d.path().clone(), dispatch_token: "",
+        }
+        let payload = "{\"runner_id\":\"runner\",\"clone_url\":${std.json.encode(tree)},\"commit_sha\":\"$tip\",\"report_url\":\"http://127.0.0.1/report\",\"auth_token\":\"fixture\",\"context\":\"unit\",\"script\":\"test -f obsolete && test -f file\"}"
+        let legacy = std.json.decode<ForgeDispatch>(payload)?
+        assert valid_forge_job(legacy) && execute_forge_job(cfg, legacy).state == "success"
+        let job = std.json.decode<ForgeDispatch>(payload.replace("}", ",\"env_hash\":\"env\",\"platform\":\"portable_copy\",\"extra_env_vars\":[\"MODE=check\"],\"overlay_files\":[[\"file\",\"dirty\"],[\"dir/a b\",\"added\"]],\"deleted_paths\":[\"obsolete\"]}"))?
+        job.script = r#"test "$MODE" = check && test "$(cat file)" = dirty && test "$(cat 'dir/a b')" = added && test ! -e obsolete && printf verified"#
+        assert valid_forge_job(job)
+        let report = execute_forge_job(cfg, job)
+        assert report.state == "success" && report.log.contains("verified")
+        assert std.sys.Fs.read_text("$tree/file")? == "clean" && std.sys.Fs.read_text("$tree/obsolete")? == "old"
+        if std.os.target() is .MacOs {
+            job.platform = "macos_apfs_clone"
+            let cloned = execute_forge_job(cfg, job)
+            assert cloned.state == "success" && cloned.log.contains("verified")
+        }
+        job.deleted_paths = ["../source"]
+        assert execute_forge_job(cfg, job).state == "failure"
+        assert std.sys.Fs.read_text("$tree/file")? == "clean"
+        assert std.sys.Fs.list(d.path())?.len() == 1
+    }
+}

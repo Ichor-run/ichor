@@ -1,0 +1,542 @@
+namespace core
+
+@derive(Copy, Eq, std.Json)
+pub enum ProviderKind {
+    Local
+    Azure
+    Aws
+}
+
+pub fn ProviderKind.as_str(k: ProviderKind) -> str {
+    match k {
+        .Local => "local"
+        .Azure => "azure"
+        .Aws => "aws"
+    }
+}
+
+pub fn parse_provider_kind(s: str) -> ProviderKind {
+    match s {
+        "azure" => .Azure
+        "aws" => .Aws
+        _ => .Local
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum RoutingMode {
+    Economy
+    Balanced
+    Performance
+}
+
+pub fn RoutingMode.as_str(m: RoutingMode) -> str {
+    match m {
+        .Economy => "economy"
+        .Balanced => "balanced"
+        .Performance => "performance"
+    }
+}
+
+pub fn parse_routing_mode(s: str) -> RoutingMode {
+    match s {
+        "economy" => .Economy
+        "performance" => .Performance
+        _ => .Balanced
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum RunnerState {
+    Queued
+    Provisioning
+    Booting
+    Running
+    Draining
+    Terminated
+    Failed
+}
+
+pub fn RunnerState.as_str(s: RunnerState) -> str {
+    match s {
+        .Queued => "queued"
+        .Provisioning => "provisioning"
+        .Booting => "booting"
+        .Running => "running"
+        .Draining => "draining"
+        .Terminated => "terminated"
+        .Failed => "failed"
+    }
+}
+
+pub fn parse_runner_state(s: str) -> RunnerState {
+    match s {
+        "queued" => .Queued
+        "provisioning" => .Provisioning
+        "booting" => .Booting
+        "running" => .Running
+        "draining" => .Draining
+        "terminated" => .Terminated
+        _ => .Failed
+    }
+}
+
+pub fn RunnerState.is_active(s: RunnerState) -> bool {
+    s is .Queued | .Provisioning | .Booting | .Running | .Draining
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum ImageTarget {
+    LocalDocker
+    AzureGallery
+    AwsAmi
+    MacTart
+}
+
+pub fn ImageTarget.as_str(t: ImageTarget) -> str {
+    match t {
+        .LocalDocker => "local_docker"
+        .AzureGallery => "azure_gallery"
+        .AwsAmi => "aws_ami"
+        .MacTart => "mac_tart"
+    }
+}
+
+pub fn parse_image_target(s: str) -> ImageTarget {
+    match s {
+        "azure_gallery" => .AzureGallery
+        "aws_ami" => .AwsAmi
+        "mac_tart" => .MacTart
+        _ => .LocalDocker
+    }
+}
+
+@derive(std.Json)
+pub struct RunnerPool {
+    pub id: str
+    pub name: str
+    pub provider: ProviderKind
+    pub os: str
+    pub arch: str
+    pub cloud_region: str
+    pub instance_type: str
+    pub vcpu: u64
+    pub ram_gb: u64
+    pub hourly_usd_micros: u64
+    pub spot: bool
+    pub max_concurrency: u64
+    pub priority: u64
+    pub labels: str
+    pub enabled: bool
+    pub active_count: u64 = 0
+}
+
+@derive(std.Json)
+pub struct LocalNode {
+    pub id: str
+    pub name: str
+    pub os: str
+    pub arch: str
+    pub endpoint: str
+    pub max_slots: u64
+    pub active_slots: u64
+    pub cpu_pct: u64
+    pub mem_used_gb: u64
+    pub mem_total_gb: u64
+    pub load_1m_x100: u64
+    pub last_heartbeat_s: i64
+    pub online: bool
+}
+
+@derive(std.Json)
+pub struct RunnerInstance {
+    pub id: str
+    pub pool_id: str
+    pub provider: ProviderKind
+    pub cloud_region: str = ""
+    pub external_id: str
+    pub name: str
+    pub instance_type: str
+    pub state: RunnerState
+    pub github_job_id: i64
+    pub repo: str
+    pub workflow: str
+    pub created_at_s: i64
+    pub started_at_s: i64
+    pub finished_at_s: i64
+    pub last_heartbeat_s: i64
+    pub hourly_usd_micros: u64
+    pub billed_usd_micros: u64
+    pub spot_evicted: bool
+    pub simulated: bool = false
+}
+
+@derive(std.Json)
+pub struct JobRequest {
+    pub github_job_id: i64
+    pub run_id: i64
+    pub repo: str
+    pub workflow: str
+    pub job_name: str
+    pub labels: Vec<str>
+    pub queued_at_s: i64
+}
+
+@derive(std.Json)
+pub struct JobRecord {
+    pub github_job_id: i64
+    pub run_id: i64
+    pub repo: str
+    pub workflow: str
+    pub job_name: str
+    pub labels_csv: str
+    pub status: str
+    pub pool_id: str
+    pub runner_id: str
+    pub queued_at_s: i64
+    pub started_at_s: i64
+    pub completed_at_s: i64
+    pub cost_usd_micros: u64
+}
+
+@derive(std.Json)
+pub struct PolicyConfig {
+    pub mode: RoutingMode
+    pub local_max_concurrent: u64
+    pub mac_max_concurrent: u64
+    pub daily_budget_cents: u64
+    pub monthly_budget_cents: u64
+    pub idle_reap_secs: u64
+    pub boot_timeout_secs: u64
+    pub max_job_secs: u64 = 5400
+    pub azure_region: str
+    pub aws_region: str
+    pub allow_ondemand_fallback: bool
+    pub cache_max_gb: u64
+    pub cache_ttl_days: u64
+}
+
+pub fn default_policy() -> PolicyConfig {
+    PolicyConfig {
+        mode: .Balanced,
+        local_max_concurrent: 6,
+        mac_max_concurrent: 2,
+        daily_budget_cents: 1500,
+        monthly_budget_cents: 15000,
+        idle_reap_secs: 90,
+        boot_timeout_secs: 180,
+        max_job_secs: 5400,
+        azure_region: "eastus2",
+        aws_region: "us-east-1",
+        allow_ondemand_fallback: true,
+        cache_max_gb: 200,
+        cache_ttl_days: 14,
+    }
+}
+
+@derive(std.Json)
+pub struct CacheEntry {
+    pub id: i64
+    pub repo: str
+    pub cache_key: str
+    pub version: str
+    pub scope: str
+    pub backend: str
+    pub object_path: str
+    pub size_bytes: u64
+    pub hit_count: u64
+    pub created_at_s: i64
+    pub last_hit_at_s: i64
+}
+
+@derive(std.Json)
+pub struct ImageBuild {
+    pub id: str
+    pub target: ImageTarget
+    pub name: str
+    pub tag: str
+    pub status: str
+    pub artifact_ref: str
+    pub active: bool
+    pub started_at_s: i64
+    pub finished_at_s: i64
+    pub log_tail: str
+}
+
+@derive(std.Json)
+pub struct CostSummary {
+    pub active_local_runners: u64
+    pub active_azure_runners: u64
+    pub active_aws_runners: u64
+    pub current_burn_usd_micros_per_hr: u64
+    pub today_spend_usd_micros: u64
+    pub mtd_spend_usd_micros: u64
+    pub daily_budget_cents: u64
+    pub monthly_budget_cents: u64
+    pub budget_exceeded: bool
+    pub total_cache_bytes: u64
+    pub total_cache_hits: u64
+    pub total_cache_entries: u64
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum AllocationTarget {
+    GithubHosted
+    Ichor
+}
+
+pub fn AllocationTarget.as_str(t: AllocationTarget) -> str {
+    match t {
+        .GithubHosted => "github_hosted"
+        .Ichor => "ichor"
+    }
+}
+
+pub fn parse_allocation_target(s: str) -> AllocationTarget {
+    match s {
+        "github_hosted" => .GithubHosted
+        _ => .Ichor
+    }
+}
+
+@derive(std.Json)
+pub struct GithubPlanConfig {
+    pub plan_name: str
+    pub included_linux_min: u64
+    pub included_credit_cents: u64
+    pub reserve_pct: u64
+    pub linux_rate_micros_per_min: u64
+    pub windows_rate_micros_per_min: u64
+    pub macos_rate_micros_per_min: u64
+    pub auto_spill_to_ichor: bool
+}
+
+pub fn default_github_plan() -> GithubPlanConfig {
+    GithubPlanConfig {
+        plan_name: "GitHub Team",
+        included_linux_min: 3000,
+        included_credit_cents: 1800,
+        reserve_pct: 85,
+        linux_rate_micros_per_min: 6_000,
+        windows_rate_micros_per_min: 10_000,
+        macos_rate_micros_per_min: 62_000,
+        auto_spill_to_ichor: true,
+    }
+}
+
+@derive(std.Json)
+pub struct AllocationRule {
+    pub id: str
+    pub name: str
+    pub repo_pattern: str
+    pub workflow_pattern: str
+    pub job_pattern: str
+    pub os_filter: str
+    pub max_monthly_runs: u64
+    pub target: AllocationTarget
+    pub runs_on_label: str
+    pub priority: u64
+    pub enabled: bool
+    pub notes: str
+}
+
+@derive(std.Json)
+pub struct GithubUsageRecord {
+    pub github_job_id: i64
+    pub repo: str
+    pub workflow: str
+    pub job_name: str
+    pub runner_os: str
+    pub runner_label: str
+    pub billed_minutes: u64
+    pub cost_usd_micros: u64
+    pub completed_at_s: i64
+}
+
+@derive(std.Json)
+pub struct GithubAllowanceSummary {
+    pub plan: GithubPlanConfig
+    pub mtd_linux_min: u64
+    pub mtd_windows_min: u64
+    pub mtd_macos_min: u64
+    pub mtd_total_min: u64
+    pub mtd_used_usd_micros: u64
+    pub included_usd_micros: u64
+    pub remaining_usd_micros: u64
+    pub used_pct: u64
+    pub reserve_reached: bool
+    pub overage_usd_micros: u64
+}
+
+@derive(std.Json)
+pub struct WorkflowMixRow {
+    pub repo: str
+    pub workflow: str
+    pub os: str
+    pub mtd_runs: u64
+    pub mtd_minutes: u64
+    pub current_host: str
+    pub est_github_usd_micros: u64
+    pub est_ichor_usd_micros: u64
+    pub recommended_target: AllocationTarget
+    pub recommendation_reason: str
+}
+
+@derive(std.Json)
+pub struct DashboardSnapshot {
+    pub policy: PolicyConfig
+    pub costs: CostSummary
+    pub pools: Vec<RunnerPool>
+    pub nodes: Vec<LocalNode>
+    pub runners: Vec<RunnerInstance>
+    pub jobs: Vec<JobRecord>
+    pub caches: Vec<CacheEntry>
+    pub images: Vec<ImageBuild>
+    pub github_allowance: GithubAllowanceSummary
+    pub allocation_rules: Vec<AllocationRule>
+    pub github_usage: Vec<GithubUsageRecord>
+    pub workflow_mix: Vec<WorkflowMixRow>
+}
+
+pub enum StoreError {
+    Db { detail: str }
+    NotFound { entity: str }
+}
+
+@derive(Copy, Eq)
+pub struct UtcDateTime {
+    pub year: i64
+    pub month: u64
+    pub day: u64
+    pub hour: u64
+    pub minute: u64
+    pub second: u64
+}
+
+/// Converts Unix epoch seconds (UTC) into Gregorian calendar components (Howard Hinnant algorithm).
+pub fn utc_from_epoch(epoch_s: i64) -> UtcDateTime {
+    let clamped = if epoch_s < 0 { 0i64 } else { epoch_s }
+    let days = clamped / 86_400
+    let secs_of_day = (clamped % 86_400).to_u64()
+
+    let z = days + 719_468
+    let era = if z >= 0 { z / 146_097 } else { (z - 146_096) / 146_097 }
+    let doe = (z - era * 146_097).to_u64()
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let y = yoe.to_i64() + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+
+    UtcDateTime {
+        year,
+        month: m,
+        day: d,
+        hour: secs_of_day / 3600,
+        minute: (secs_of_day % 3600) / 60,
+        second: secs_of_day % 60,
+    }
+}
+
+/// Converts a UTC Gregorian date (year, month, day) at 00:00:00 UTC back to Unix epoch seconds.
+pub fn epoch_from_utc_date(year: i64, month: u64, day: u64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = (y - era * 400).to_u64()
+    let m_adj = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * m_adj + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146_097 + doe.to_i64() - 719_468
+    days * 86_400
+}
+
+pub fn utc_day_start_s(epoch_s: i64) -> i64 {
+    if epoch_s <= 0 { return 0 }
+    (epoch_s / 86_400) * 86_400
+}
+
+pub fn utc_month_start_s(epoch_s: i64) -> i64 {
+    let dt = utc_from_epoch(epoch_s)
+    epoch_from_utc_date(dt.year, dt.month, 1)
+}
+
+/// Formats UTC epoch seconds as AWS SigV4 `YYYYMMDDTHHMMSSZ`.
+pub fn utc_amz_date(epoch_s: i64) -> str {
+    let dt = utc_from_epoch(epoch_s)
+    "${pad4(dt.year)}${pad2(dt.month)}${pad2(dt.day)}T${pad2(dt.hour)}${pad2(dt.minute)}${pad2(dt.second)}Z"
+}
+
+/// Formats UTC epoch seconds as AWS SigV4 `YYYYMMDD`.
+pub fn utc_date_stamp(epoch_s: i64) -> str {
+    let dt = utc_from_epoch(epoch_s)
+    "${pad4(dt.year)}${pad2(dt.month)}${pad2(dt.day)}"
+}
+
+/// Formats UTC epoch seconds as ISO-8601 `YYYY-MM-DDTHH:MM:SSZ` (for Azure Blob SAS).
+pub fn utc_iso8601(epoch_s: i64) -> str {
+    let dt = utc_from_epoch(epoch_s)
+    "${pad4(dt.year)}-${pad2(dt.month)}-${pad2(dt.day)}T${pad2(dt.hour)}:${pad2(dt.minute)}:${pad2(dt.second)}Z"
+}
+
+/// Formats USD micros (1_000_000 = $1.00) as "$X.XX".
+pub fn format_usd_2(micros: u64) -> str {
+    let cents = (micros + 5000) / 10000
+    let dollars = cents / 100
+    let rem = cents % 100
+    let pad = if rem < 10 { "0" } else { "" }
+    "$$${dollars}.${pad}${rem}"
+}
+
+pub fn format_usd_4(micros: u64) -> str {
+    let ten_thousandths = (micros + 50) / 100
+    let dollars = ten_thousandths / 10000
+    let rem = ten_thousandths % 10000
+    let pad = if rem < 10 {
+        "000"
+    } else if rem < 100 {
+        "00"
+    } else if rem < 1000 {
+        "0"
+    } else {
+        ""
+    }
+    "$$${dollars}.${pad}${rem}"
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    let gb = 1_073_741_824u64
+    let mb = 1_048_576u64
+    let kb = 1_024u64
+    if bytes >= gb {
+        let tenths = (bytes * 10) / gb
+        let whole = tenths / 10
+        let frac = tenths % 10
+        "$whole.$frac GB"
+    } else if bytes >= mb {
+        let whole = bytes / mb
+        "$whole MB"
+    } else if bytes >= kb {
+        let whole = bytes / kb
+        "$whole KB"
+    } else {
+        "$bytes B"
+    }
+}
+
+priv fn pad2(v: u64) -> str {
+    if v < 10 { "0$v" } else { "$v" }
+}
+
+priv fn pad4(v: i64) -> str {
+    if v < 10 {
+        "000$v"
+    } else if v < 100 {
+        "00$v"
+    } else if v < 1000 {
+        "0$v"
+    } else {
+        "$v"
+    }
+}

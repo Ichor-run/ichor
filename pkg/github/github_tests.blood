@@ -1,0 +1,92 @@
+namespace github
+
+layer FakeRs256: netffi.Rs256 {
+    fn sign(pem: str, message: [u8]) -> Vec<u8> fails { netffi.Error } {
+        let _ = pem.len()
+        let out: Vec<u8> = Vec.with_capacity(32)
+        let digest = std.crypto.sha256(message)
+        for i in 0..32u64 {
+            out.push(digest[i])
+        }
+        out
+    }
+
+    fn verify(pem: str, message: [u8], sig: [u8]) -> bool fails { netffi.Error } {
+        let _ = (pem.len(), message.len(), sig.len())
+        true
+    }
+}
+
+layer FakeGithubTransport: netffi.Transport {
+    fn request(
+        method: str,
+        url: str,
+        headers_nl: str,
+        body: str,
+        timeout_ms: u64,
+    ) -> netffi.HttpReply fails { netffi.Error } {
+        let _ = (method.len(), headers_nl.len(), body.len(), timeout_ms)
+        if url.contains("/access_tokens") {
+            return netffi.HttpReply {
+                status: 201,
+                body: "{\"token\":\"ghs_fake_install_token_123\"}",
+                headers: "",
+            }
+        }
+        if url.contains("/generate-jitconfig") {
+            return netffi.HttpReply {
+                status: 201,
+                body: "{\"runner\":{\"id\":4242,\"name\":\"br-az-1\"},\"encoded_jit_config\":\"Z2hfaml0X2NvbmZpZw==\"}",
+                headers: "",
+            }
+        }
+        netffi.HttpReply { status: 204, body: "", headers: "" }
+    }
+}
+
+test "github app jwt rs256 signs and exchanges installation token and jitconfig" {
+    provide { FakeRs256, FakeGithubTransport } {
+        let pem = "-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----"
+        let jwt = sign_app_jwt("123456", pem, 1_700_000_000)?
+        let parts = jwt.split(".")
+        assert parts.len() == 3
+
+        let cfg = AppConfig {
+            app_id: "123456",
+            installation_id: "987654",
+            private_key_pem: pem,
+            webhook_secret: "whsec_test",
+            org: "acme-org",
+        }
+        let tok = fetch_installation_token(cfg, 1_700_000_000)?
+        assert tok == "ghs_fake_install_token_123"
+
+        let jit = generate_jit_config(cfg, tok, "br-az-1", 1, ["self-hosted", "linux", "ci-heavy"])?
+        assert jit.runner_id == 4242
+        assert jit.encoded_jit_config == "Z2hfaml0X2NvbmZpZw=="
+    }
+}
+
+test "webhook hmac verification and workflow_job parsing" {
+    let payload = """
+{"action":"queued","repository":{"full_name":"acme-org/acme-app"},"workflow_job":{"id":555111,"run_id":888222,"workflow_name":"CI","name":"backend-shard-2","status":"queued","labels":["self-hosted","linux","ci-heavy"]}}
+"""
+    let secret = "super-secret-key"
+    let sec_b = std.bytes.of_str(secret)
+    let pay_b = std.bytes.of_str(payload)
+    let mac = std.crypto.HmacSha256.new(sec_b.view_of())
+    mac.update(pay_b.view_of())
+    let sig = "sha256=${netffi.hex_encode(mac.finish())}"
+
+    assert verify_webhook_signature(secret, pay_b.view_of(), sig)
+    assert !verify_webhook_signature(secret, pay_b.view_of(), "sha256=deadbeef")
+
+    let ev = parse_workflow_job_event(payload)?
+    assert ev.action == "queued"
+    assert ev.repo == "acme-org/acme-app"
+    assert ev.github_job_id == 555111
+    assert ev.run_id == 888222
+    assert ev.job_name == "backend-shard-2"
+    assert ev.labels.len() == 3
+    assert ev.labels[2] == "ci-heavy"
+}

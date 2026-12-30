@@ -1,0 +1,183 @@
+namespace ichor
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, netffi.RawNet, netffi.TransportLive, netffi.Rs256Live } {
+        let port = std.num.parse_u64(env_or("PORT", "8080")) ?? 8080
+        let db_path = env_or("ICHOR_DB", "./ichor.db")
+        let cache_dir = env_or("ICHOR_CACHE_DIR", "./ichor-cache")
+        let images_dir = env_or("ICHOR_IMAGES_DIR", "./ichor-images")
+        let public_url = env_or("ICHOR_PUBLIC_URL", "http://localhost:$port")
+
+        let root = env_or("ICHOR_DATA_DIR", "./ichor-data")
+        let secret = netffi.random_hex(32) ?? return 1
+        let reviewer = portal.reviewer_defaults() ?? {
+            std.sys.Stdio.eprintln("ichor: invalid reviewer dollar cap")
+            return 1
+        }
+        let cfg = portal.PortalConfig {
+            reviewer,
+            loopback: env_or("ICHOR_LOOPBACK", "0") == "1",
+            forge_storage: forge.ForgeStorageConfig {
+                repos_dir: "$root/repos", lfs_dir: "$root/lfs", hooks_dir: "$root/hooks", logs_dir: "$root/logs",
+            },
+            session_id: netffi.random_hex(32) ?? return 1,
+            admin_token: env_or("ICHOR_ADMIN_TOKEN", ""),
+            oidc_issuer: env_or("ICHOR_OIDC_ISSUER", ""),
+            oidc_client_id: env_or("ICHOR_OIDC_CLIENT_ID", ""),
+            oidc_client_secret: env_or("ICHOR_OIDC_CLIENT_SECRET", ""),
+            oidc_display_name: env_or("ICHOR_OIDC_DISPLAY_NAME", "SSO"),
+            admins: env_or("ICHOR_ADMINS", ""),
+            session_secret: env_or("ICHOR_SESSION_SECRET", ""),
+            default_owner: env_or("ICHOR_DEFAULT_OWNER", "ichor"),
+            github_token: env_or("GITHUB_TOKEN", ""),
+            hook_secret: secret.clone(),
+            db_path: db_path.clone(),
+            cache_dir: cache_dir.clone(),
+            images_work_dir: images_dir,
+            public_url: public_url.clone(),
+            cache_token: env_or("ICHOR_CACHE_TOKEN", ""),
+            agent_token: env_or("ICHOR_AGENT_TOKEN", ""),
+            cache_storage: cache.BlobStorageConfig {
+                portal_base_url: public_url.clone(),
+                local_cache_dir: cache_dir,
+                azure_account: env_or("AZURE_STORAGE_ACCOUNT", ""),
+                azure_account_key_b64: env_or("AZURE_STORAGE_KEY", ""),
+                azure_container: env_or("AZURE_STORAGE_CONTAINER", "ichor-cache"),
+            },
+            github_cfg: github.AppConfig {
+                app_id: env_or("GITHUB_APP_ID", ""),
+                installation_id: env_or("GITHUB_INSTALLATION_ID", ""),
+                private_key_pem: env_or("GITHUB_PRIVATE_KEY_PEM", ""),
+                webhook_secret: env_or("GITHUB_WEBHOOK_SECRET", ""),
+                org: env_or("GITHUB_ORG", ""),
+            },
+            cloud_creds: providers.CloudCredentials {
+                azure_tenant_id: env_or("AZURE_TENANT_ID", ""),
+                azure_client_id: env_or("AZURE_CLIENT_ID", ""),
+                azure_client_secret: env_or("AZURE_CLIENT_SECRET", ""),
+                azure_subscription_id: env_or("AZURE_SUBSCRIPTION_ID", ""),
+                azure_resource_group: env_or("AZURE_RESOURCE_GROUP", "ichor-rg"),
+                azure_vmss_id: env_or("AZURE_VMSS_ID", ""),
+                azure_subnet_id: env_or("AZURE_SUBNET_ID", ""),
+                azure_gallery_image_id: env_or("AZURE_GALLERY_IMAGE_ID", ""),
+                azure_ssh_public_key: env_or("AZURE_SSH_PUBLIC_KEY", ""),
+                aws_access_key_id: env_or("AWS_ACCESS_KEY_ID", ""),
+                aws_secret_access_key: env_or("AWS_SECRET_ACCESS_KEY", ""),
+                aws_region: env_or("AWS_REGION", "us-east-1"),
+                aws_subnet_id: env_or("AWS_SUBNET_ID", ""),
+                aws_security_group_id: env_or("AWS_SECURITY_GROUP_ID", ""),
+                aws_ami_id: env_or("AWS_AMI_ID", ""),
+                portal_public_url: public_url,
+                cache_token: env_or("ICHOR_CACHE_TOKEN", ""),
+            },
+            enable_image_runner: env_or("ICHOR_ENABLE_IMAGE_RUNNER", "0") == "1",
+        }
+
+        // Run schema migrations and default seeding ONCE at startup
+        let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+        let init_res = try init_database(db_path, now_s)
+        if init_res is .Err(_) {
+            std.sys.Stdio.eprintln("ichor: failed to initialize SQLite database")
+            return 1
+        }
+
+        if !init_forge(cfg) {
+            std.sys.Stdio.eprintln("ichor: cannot initialize forge storage or hooks")
+            return 1
+        }
+        let ready = std.sync.Channel.new<http.ServerHandle>(1)
+        defer ready.close_drain(|move handle: http.ServerHandle| { handle.release() })
+        let rc: u8 = scope {
+            let hooks = fork {
+                let _: Option<()> = try serve_hooks(db_path, secret, ready)
+            }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move hooks) }
+            if (try ready.recv()) is .Ok(handle) {
+                defer handle.release()
+                defer handle.shutdown()
+                serve_portal(cfg, port.to_u16(), handle)
+            } else {
+                std.sys.Stdio.eprintln("ichor: cannot bind loopback hooks")
+                1u8
+            }
+        }
+        rc
+    }
+}
+
+priv fn init_forge(cfg: portal.PortalConfig) -> bool needs { std.sys.Fs, std.sys.Stdio, netffi.RawNet } {
+    let storage = cfg.forge_storage
+    for dir in [storage.repos_dir.clone(), storage.lfs_dir.clone(), storage.logs_dir.clone()] {
+        if (try std.sys.Fs.make_dir_all(dir)).is_err() { return false }
+    }
+    let store = forge.ForgeStore.open_and_migrate(cfg.db_path) ?? return false
+    defer store.close()
+    if !forge_http.install_global_hooks(storage.hooks_dir) || !portal.init_ci(cfg) { return false }
+    for repo in store.list_repos() ?? return false {
+        if !forge_http.install_proc_receive_hook(storage.hooks_dir, repo.disk_path) {
+            std.sys.Stdio.eprintln("ichor: warning: skipped proc-receive hook install for ${repo.owner}/${repo.name} (${repo.disk_path})")
+        }
+    }
+    true
+}
+
+priv fn serve_hooks(db: str, secret: str, ready: std.sync.Channel<http.ServerHandle>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, netffi.RawNet } fails { std.sys.IoError, http.RouteConflict } {
+    defer ready.close()
+    let (server, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port: 0 })?
+    defer handle.release()
+    match ready.try_send(handle.share()) {
+        .Ok(_) => ()
+        .Err(e) => {
+            match move e {
+                .Full { item } | .Closed { item } => item.release()
+            }
+            server.close()
+            return
+        }
+    }
+    provide { portal.HookApp(db.clone(), secret.clone()), http.Exchange.FromApp, http.Ticker.None,
+        http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        server.run()?
+    }
+}
+
+priv fn serve_portal(settings: portal.PortalConfig, port: u16, handle: http.ServerHandle) -> u8
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, netffi.RawNet, netffi.Transport, netffi.Rs256 } {
+    let cfg = settings.clone()
+    cfg.internal_hook_url = "http://127.0.0.1:${handle.port()}"
+    let host = if cfg.loopback { "127.0.0.1" } else { "0.0.0.0" }
+    std.sys.Stdio.eprintln("ichor control plane listening on $host:$port (db: ${cfg.db_path})")
+    let opts = http.ServeOptions {
+        addr: if cfg.loopback { http.LOOPBACK } else { http.ANY_ADDR },
+        config: http.Config { max_body: 268_435_456, idle_ms: 600_000, write_ms: 600_000 },
+        tick_ms: .Some(5_000),
+    }
+    provide { portal.PortalApp(cfg.clone()) } {
+        let result: Option<()> = try http.serve_with(port, opts) { tick_num =>
+            if handle.is_done() { http.TickAction.Stop } else {
+                let live = portal.effective_portal_config(cfg)
+                if !live.settings_unavailable { portal.run_control_tick(live, tick_num) }
+                http.TickAction.Continue
+            }
+        }
+        if result.is_none() {
+            std.sys.Stdio.eprintln("ichor: HTTP server exited with error")
+            return 1
+        }
+    }
+    0
+}
+
+priv fn init_database(path: str, now_s: i64) needs { std.sys.Fs } fails { core.StoreError } {
+    let store = core.Store.open_and_migrate(path)?
+    defer store.close()
+    store.seed_defaults(now_s)?
+}
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) if !v.is_empty() => v
+        _ => fallback
+    }
+}

@@ -1,0 +1,200 @@
+namespace forge_cr
+
+@derive(std.Json)
+pub struct CrUpsertInput {
+    pub repo_id: str
+    pub head_branch: str
+    pub base_branch: str = ""
+    pub title: str = ""
+    pub body: str = ""
+    pub change_id: str = ""
+    pub stack_parent_number: i64 = 0
+    pub author_kind: str = "human"
+    pub author_label: str = ""
+    pub author_token_id: i64 = 0
+    pub agent_run_id: str = ""
+}
+
+@derive(std.Json)
+pub struct InlineCommentInput {
+    pub path: str = ""
+    pub side: str = ""
+    pub line_num: i64 = 0
+    pub hunk_id: str = ""
+    pub body: str = ""
+    pub parent_id: i64 = 0
+    pub resolve: bool = false
+}
+
+@derive(std.Json)
+pub struct AtomicReviewInput {
+    pub rev_num: i64
+    pub verdict_state: str = "comment"
+    pub label: str = "Code-Review"
+    pub score_bps: i64 = 0
+    pub actor_kind: str = "human"
+    pub actor_label: str = ""
+    pub author_token_id: i64 = 0
+    pub body: str = ""
+    pub comments: Vec<InlineCommentInput> = []
+}
+
+priv fn new_revision(repo: forge.Repo, cr: forge.ChangeRequest, tip: forge.CommitInfo) -> forge.CrRevision needs { std.sys.Clock, netffi.RawNet } fails { forge.Error } {
+    let base = branch_sha(repo, cr.base_branch)?
+    let common = git_exec(repo, ["merge-base", base.clone(), tip.sha.clone()], "")?
+    let from = if common.exit_code == 1 { base.clone() } else { git_output(common)?.trim() }
+    let stats = git_text(repo, ["diff", "--numstat", "--no-ext-diff", "--no-textconv", from.clone(), tip.sha.clone(), "--"], "")?
+    let rev = forge.CrRevision {
+        cr_id: cr.id, rev_num: cr.current_rev, commit_sha: tip.sha.clone(), base_sha: from,
+        message: tip.message.clone(), created_at: now_seconds(),
+    }
+    for line in stats.lines() {
+        let cols = line.split("\t")
+        if cols.len() < 3 { continue }
+        rev.files_changed += 1
+        rev.insertions += std.num.parse_i64(cols[0]) ?? 0
+        rev.deletions += std.num.parse_i64(cols[1]) ?? 0
+    }
+    rev
+}
+
+priv fn stack_parent(mut store: forge.ForgeStore, repo: forge.Repo, cr_id: i64, number: i64) -> i64 needs { std.sys.Fs } fails { forge.Error } {
+    if number == 0 { return 0 }
+    let .Some(parent) = store.get_cr_by_number(repo.id, number)? else {
+        fail forge.Error.Invalid { detail: "unknown stack parent" }
+    }
+    let seen: Vec<i64> = [cr_id]
+    let id = parent.id
+    while id != 0 {
+        if seen.contains(id) { fail forge.Error.Invalid { detail: "cyclic stack" } }
+        seen.push(id)
+        id = repo_cr(mut store, repo, id)?.stack_parent_id
+    }
+    parent.id
+}
+
+pub fn upsert_cr(mut store: forge.ForgeStore, repo: forge.Repo, inp: CrUpsertInput) -> (forge.ChangeRequest, forge.CrRevision) needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { forge.Error } {
+    if inp.repo_id != repo.id { fail forge.Error.Invalid { detail: "repository mismatch" } }
+    let sha = branch_sha(repo, inp.head_branch)?
+    let commits = forge.list_commits(repo.disk_path, sha, 1)?
+    if commits.is_empty() { fail forge.Error.Git { detail: "missing commit" } }
+    let tip = commits[0]
+    let key = if inp.change_id.is_empty() { tip.change_id.clone() } else { inp.change_id.clone() }
+    store.begin()?
+    errdefer { let _ = try store.rollback() }
+    let current = store.get_cr_by_change_id(repo.id, key)?
+    let next: i64 = 1
+    if current.is_none() {
+        for row in store.list_crs(repo.id)? {
+            next = std.num.max(next, row.number + 1)
+            if row.state == "open" && row.head_branch == inp.head_branch {
+                current = .Some(row.clone())
+                break
+            }
+        }
+    }
+    let now = now_seconds()
+    let cr = current ?? forge.ChangeRequest {
+        repo_id: repo.id.clone(), number: next, change_id: if key.is_empty() { random_id()? } else { key.clone() },
+        author_kind: inp.author_kind.clone(), author_label: inp.author_label.clone(),
+        author_token_id: inp.author_token_id, agent_run_id: inp.agent_run_id.clone(), created_at: now,
+    }
+    cr.title = inp.title.clone()
+    cr.body = inp.body.clone()
+    cr.head_branch = inp.head_branch.clone()
+    cr.base_branch = if inp.base_branch.is_empty() { repo.default_branch.clone() } else { inp.base_branch.clone() }
+    cr.stack_parent_id = stack_parent(mut store, repo, cr.id, inp.stack_parent_number)?
+    cr.updated_at = now
+    if cr.id == 0 {
+        cr.id = store.create_cr(cr)?
+    } else {
+        let prev = revision(mut store, cr.id, cr.current_rev)?
+        if prev.commit_sha == sha {
+            store.update_cr(cr)?
+            store.commit()?
+            return (cr, prev)
+        }
+        if cr.state != "open" { fail forge.Error.Invalid { detail: "change request is not open" } }
+        cr.current_rev += 1
+        store.update_cr(cr)?
+    }
+    let rev = new_revision(repo, cr, tip)?
+    rev.id = store.create_revision(rev)?
+    store.commit()?
+    (cr, rev)
+}
+
+pub fn submit_atomic_review(mut store: forge.ForgeStore, cr_id: i64, inp: AtomicReviewInput) -> forge.CrVerdict needs { std.sys.Fs, std.sys.Clock } fails { forge.Error } {
+    store.begin()?
+    errdefer { let _ = try store.rollback() }
+    let now = now_seconds()
+    let verdict = forge.CrVerdict {
+        cr_id, rev_num: inp.rev_num, state: inp.verdict_state.clone(), label: inp.label.clone(),
+        score_bps: inp.score_bps, actor_kind: inp.actor_kind.clone(), actor_label: inp.actor_label.clone(),
+        author_token_id: inp.author_token_id, summary: inp.body.clone(), created_at: now,
+    }
+    verdict.id = store.create_verdict(verdict)?
+    if !inp.body.is_empty() {
+        let _ = store.create_comment(forge.CrComment {
+            cr_id, rev_num: inp.rev_num, body: inp.body.clone(), actor_kind: inp.actor_kind.clone(),
+            actor_label: inp.actor_label.clone(), created_at: now,
+        })?
+    }
+    for item in inp.comments {
+        if item.parent_id != 0 {
+            let .Some(parent) = store.get_comment(item.parent_id)? else {
+                fail forge.Error.Invalid { detail: "unknown parent comment" }
+            }
+            if parent.cr_id != cr_id { fail forge.Error.Invalid { detail: "parent belongs to another request" } }
+            if item.resolve {
+                parent.resolved = true
+                store.update_comment(parent)?
+            }
+        }
+        let _ = store.create_comment(forge.CrComment {
+            cr_id, rev_num: inp.rev_num, parent_id: item.parent_id, path: item.path.clone(),
+            side: item.side.clone(), line_num: item.line_num, hunk_id: item.hunk_id.clone(),
+            body: item.body.clone(), actor_kind: inp.actor_kind.clone(), actor_label: inp.actor_label.clone(),
+            resolved: item.resolve, created_at: now,
+        })?
+    }
+    store.commit()?
+    verdict
+}
+
+pub fn list_triage_crs(mut store: forge.ForgeStore, filter_state: str, repo_filter: str) -> Vec<forge.ChangeRequest> needs { std.sys.Fs } fails { forge.Error } {
+    let results: Vec<forge.ChangeRequest> = []
+    for repo in store.list_repos()? {
+        if !repo_filter.is_empty() && repo_filter != "all" && repo_filter != repo.id { continue }
+        for cr in store.list_crs(repo.id)? {
+            if filter_state.is_empty() || filter_state == "all" || cr.state == filter_state { results.push(cr.clone()) }
+        }
+    }
+    results
+}
+
+pub fn flag_cr_needs_spec_fix(mut store: forge.ForgeStore, cr_id: i64, actor_kind: str, actor_label: str, reason: str) -> forge.ChangeRequest
+    needs { std.sys.Fs, std.sys.Clock } fails { forge.Error } {
+    if actor_kind != "agent" && actor_kind != "human" { fail forge.Error.Invalid { detail: "invalid actor kind" } }
+    if reason.trim().is_empty() || actor_label.trim().is_empty() { fail forge.Error.Invalid { detail: "actor and reason required" } }
+    store.begin()?
+    errdefer { let _ = try store.rollback() }
+    let .Some(cr) = store.get_cr(cr_id)? else { fail forge.Error.Invalid { detail: "unknown change request" } }
+    if cr.state != "open" { fail forge.Error.Invalid { detail: "change request is not open" } }
+    cr.state = "needs_spec_fix"
+    cr.updated_at = now_seconds()
+    store.update_cr(cr)?
+    if store.get_queue_entry(cr.id)? is .Some(row) && row.state == "queued" {
+        eject(mut store, mut row, reason)?
+    }
+    let _ = store.create_comment(forge.CrComment {
+        cr_id, rev_num: cr.current_rev, actor_label: actor_label.clone(), actor_kind: actor_kind.clone(),
+        body: reason.trim(), created_at: cr.updated_at,
+    })?
+    let _ = store.create_audit_event(forge.AuditEvent {
+        repo_id: cr.repo_id.clone(), actor_label: actor_label.clone(), action: "cr.needs_spec_fix", target: "$cr_id",
+        meta_json: "{\"revision\":${cr.current_rev},\"reason\":${std.json.encode(reason)}}", created_at: cr.updated_at,
+    })?
+    store.commit()?
+    cr
+}

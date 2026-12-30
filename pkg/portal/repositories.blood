@@ -1,0 +1,190 @@
+namespace portal
+
+priv fn age_text(now: i64, at: i64) -> str {
+    if at <= 0 { return "" }
+    if at >= now { return "just now" }
+    "${format_duration((now - at).to_u64())} ago"
+}
+
+priv fn agent_branch(name: str) -> bool {
+    name.starts_with("t3/") || name.starts_with("agent/") || name.starts_with("agents/") || name.starts_with("codex/")
+}
+
+priv fn repo_card(mut s: forge.ForgeStore, repo: forge.Repo, branches: Vec<forge.BranchInfo>, url: str, now: i64)
+    -> RepoCardView needs { std.sys.Fs } fails { forge.Error } {
+    let card = RepoCardView {
+        id: repo.id.clone(), owner: repo.owner.clone(), name: repo.name.clone(), description: repo.description.clone(),
+        visibility: repo.visibility.clone(), default_branch: repo.default_branch.clone(), mirror_url: repo.mirror_url.clone(),
+        mirror_mode: repo.mirror_mode.clone(), disable_github_actions: repo.disable_github_actions,
+        branch_count: branches.len().to_i64(), agent_branch_count: 0, open_cr_count: 0, queued_cr_count: 0,
+        lfs_count: 0, lfs_bytes: 0, updated_ago: age_text(now, repo.updated_at), clone_url: "$url/${repo.owner}/${repo.name}.git",
+    }
+    for b in branches { if agent_branch(b.name) { card.agent_branch_count += 1 } }
+    for cr in s.list_crs(repo.id)? { if cr.state == "open" { card.open_cr_count += 1 } }
+    for row in s.list_queue(repo.id)? {
+        if row.state == "queued" || row.state == "testing" { card.queued_cr_count += 1 }
+    }
+    for obj in s.list_repo_lfs_objects(repo.id)? {
+        card.lfs_count += 1
+        card.lfs_bytes += obj.size_bytes
+    }
+    card
+}
+
+priv fn repo_cards(mut s: forge.ForgeStore, repos: Vec<forge.Repo>, url: str, now: i64)
+    -> Vec<RepoCardView> needs { std.sys.Fs, netffi.RawNet } {
+    let cards: Vec<RepoCardView> = []
+    for repo in repos {
+        let branches = forge.list_branches(repo.disk_path) ?? []
+        let card = repo_card(mut s, repo, branches, url, now) ?? continue
+        cards.push(card)
+    }
+    cards
+}
+
+priv fn repository_detail(mut s: forge.ForgeStore, repo: forge.Repo, badges: RailBadges, url: str, guest: bool,
+    q: Map<str, str>, now: i64, kind: str, flash: str) -> http.Response needs { std.sys.Fs, netffi.RawNet } fails { forge.Error } {
+    let tab = form_get(q, "tab", "code")
+    if guest && (tab == "settings" || tab == "crs") { tab = "code" }
+    let git_ref = form_get(q, "ref", repo.default_branch)
+    let path = form_get(q, "path", "")
+    let refs = forge.list_branches(repo.disk_path)?
+    let card = repo_card(mut s, repo, refs, url, now)?
+    let branches: Vec<BranchRowView> = []
+    for b in refs {
+        branches.push(BranchRowView { name: b.name.clone(), sha: b.sha.clone(), is_default: b.is_default, is_agent: agent_branch(b.name) })
+    }
+    let tree: Vec<TreeRowView> = []
+    let commits: Vec<CommitRowView> = []
+    let crs: Vec<CrRowView> = []
+    let blob: Option<str> = .None
+    let readme = ""
+    if tab == "commits" {
+        for c in forge.list_commits(repo.disk_path, git_ref, 50)? {
+            commits.push(CommitRowView { sha: c.sha.clone(), short_sha: c.sha[0..8].clone(), change_id: c.change_id.clone(),
+                summary: c.subject.clone(), author: c.author_name.clone(), age: age_text(now, c.timestamp) })
+        }
+    } else if tab == "crs" {
+        for cr in s.list_crs(repo.id)? { crs.push(load_cr_row(mut s, repo, cr, cr.current_rev, now)?) }
+    } else if tab == "code" {
+        if !path.is_empty() { blob = forge.read_blob(repo.disk_path, git_ref, path)? }
+        if blob.is_none() {
+            let entries = forge.list_tree(repo.disk_path, git_ref, path) ?? return http.Response.status(404)
+            for item in entries {
+                tree.push(TreeRowView { name: item.name.clone(), kind: item.kind.clone(), size_bytes: item.size,
+                    path: if path.is_empty() { item.name.clone() } else { "$path/${item.name}" } })
+            }
+            if path.is_empty() { readme = forge.read_readme(repo.disk_path, git_ref)? ?? "" }
+        }
+    } else if tab != "settings" && tab != "branches" {
+        return http.Response.status(404)
+    }
+    html_response(render_repo_detail_page(badges, card, tab, git_ref, path, tree, blob ?? "", readme, commits, branches, crs, guest, kind, flash))
+}
+
+priv fn edit_repository(mut s: forge.ForgeStore, cfg: PortalConfig, actor_label: str, rid: u32, owner: str, name: str, form: Map<str, str>)
+    -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, netffi.RawNet, netffi.Transport } fails { forge.Error } {
+    let creating = rid == ROUTE_REPO_CREATE || rid == ROUTE_REPO_IMPORT
+    let source = form_get(form, "source_url", "").trim()
+    let remote = if rid == ROUTE_REPO_IMPORT { source.clone() } else { form_get(form, "mirror_url", "").trim() }
+    let target = if creating { form_get(form, "name", "").trim() } else { name.clone() }
+    if rid == ROUTE_REPO_IMPORT {
+        if source.is_empty() { return banner(cfg, "/repos", "err", "Enter a GitHub address.") }
+        if target.is_empty() {
+            let parts = source.split("/")
+            let last = parts.pop() ?? ""
+            target = last.strip_suffix(".git") ?? last.clone()
+        }
+    }
+    let root = "/repos/$owner/$target"
+    let input = forge_api.RepoInput { owner: .Some(owner.clone()), name: .Some(target.clone()) }
+    if creating || rid == ROUTE_VISIBILITY { input.visibility = .Some(form_get(form, "visibility", "private")) }
+    if rid != ROUTE_VISIBILITY {
+        input.description = .Some(form_get(form, "description", ""))
+        input.default_branch = .Some(form_get(form, "default_branch", "main"))
+        input.mirror_mode = .Some(form_get(form, "mirror_mode", "none"))
+        input.mirror_url = .Some(remote)
+        input.disable_github_actions = .Some(form_get(form, "disable_github_actions", "") == "1")
+    }
+    let response = forge_api.operator_repo_change(mut s, cfg.forge_storage, input, creating, actor_label)
+    if response.status >= 400 { return banner(cfg, "/repos", "err", "Check the repository name, branch and mirror settings.") }
+    if creating {
+        let .Some(repo) = s.get_repo(owner, target)? else { return http.Response.status(500) }
+        if !forge_http.install_proc_receive_hook(cfg.forge_storage.hooks_dir, repo.disk_path) {
+            return banner(cfg, root, "err", "Repository created, but push gate installation failed.")
+        }
+        if rid != ROUTE_REPO_IMPORT { return banner(cfg, root, "ok", "Repository created.") }
+        let imported = forge_ci.import_from_github(repo.disk_path, source, cfg.github_token)
+        if !imported.ok { return banner(cfg, root, "err", "Repository created, import failed. ${imported.message}") }
+        let (count, reason) = forge_api.import_lfs_objects(mut s, cfg.forge_storage, repo, source, cfg.github_token)
+        if !reason.is_empty() { return banner(cfg, root, "err", "LFS import failed after $count objects, $reason") }
+        if count > 0 { return banner(cfg, root, "ok", "Repository created. Imported $count LFS objects.") }
+    }
+    banner(cfg, root, "ok", if creating { "Repository created." } else { "Repository updated." })
+}
+
+priv fn delete_repository(mut s: forge.ForgeStore, storage: forge.ForgeStorageConfig, repo: forge.Repo)
+    needs { std.sys.Fs } fails { forge.Error } {
+    let id = repo.id
+    if id.len() != 32 || !forge.valid_slug(id) { fail forge.Error.Invalid { detail: "Invalid repository ID." } }
+    let shard = "${storage.repos_dir}/${id[0..2]}"
+    let disk = "$shard/$id.git"
+    if disk != repo.disk_path { fail forge.Error.Invalid { detail: "Invalid repository path." } }
+    for dir in [storage.repos_dir.clone(), shard, disk.clone(), "$disk/objects"] {
+        let info = std.sys.Fs.lstat(dir) catch { _ => fail forge.Error.Io { detail: "Missing repository directory." } }
+        if !(info.kind is .Dir) { fail forge.Error.Invalid { detail: "Invalid repository directory." } }
+    }
+    s.begin()?
+    errdefer { let _ = try s.rollback() }
+    s.delete_repo(id)?
+    let removed = "$disk.deleting"
+    std.sys.Fs.rename(disk, removed) catch { _ => fail forge.Error.Io { detail: "Cannot move repository directory." } }
+    s.commit() catch { err => {
+        let _ = try std.sys.Fs.rename(removed, disk)
+        fail err
+    } }
+    std.sys.Fs.remove_tree(removed) catch { _ => fail forge.Error.Io { detail: "Cannot remove repository directory." } }
+}
+
+priv fn forge_page(mut s: forge.ForgeStore, cfg: PortalConfig, req: http.Request, user: SessionUser, badges: RailBadges,
+    repos: Vec<forge.Repo>, query: Map<str, str>, form: Map<str, str>, now: i64, kind: str, flash: str)
+    -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, netffi.RawNet, netffi.Transport } fails { forge.Error } {
+    let rid = req.route_id()
+    if rid == ROUTE_REPOS {
+        return html_response(render_repos_page(badges, repo_cards(mut s, repos, cfg.public_url, now), cfg.public_url, kind, flash))
+    }
+    if rid == ROUTE_REPO_CREATE || rid == ROUTE_REPO_IMPORT {
+        return edit_repository(mut s, cfg, user.username, rid, form_get(form, "owner", cfg.default_owner), "", form)?
+    }
+    if rid == ROUTE_TOKENS || rid == ROUTE_MINT || rid == ROUTE_REVOKE {
+        return tokens_page(mut s, cfg, rid, badges, repos, form, now, kind, flash)?
+    }
+    if rid == ROUTE_TRIAGE { return triage_page(mut s, badges, repos, form_get(query, "state", "all"), now, kind, flash)? }
+    let owner = req.param(0) ?? ""
+    let name = req.param(1) ?? ""
+    let num = std.num.parse_i64(req.param(2) ?? "") ?? 0
+    if rid == ROUTE_APPROVE {
+        let slug = form_get(form, "repo_slug", "").split("/")
+        if slug.len() != 2 { return http.Response.status(400) }
+        owner = slug[0].clone()
+        name = slug[1].clone()
+        num = form_i64(form, "number", 0)
+    }
+    let .Some(repo) = s.get_repo(owner, name)? else { return http.Response.status(404) }
+    if !user.authenticated && repo.visibility != "public" { return login_required(cfg, req) }
+    let guest = !user.authenticated || form_get(query, "anon", "") == "1"
+    if guest && (repo.visibility != "public" || rid != ROUTE_REPO) { return http.Response.status(404) }
+    if rid == ROUTE_REPO { return repository_detail(mut s, repo, badges, cfg.public_url, guest, query, now, kind, flash)? }
+    if rid == ROUTE_REPO_DELETE {
+        delete_repository(mut s, cfg.forge_storage, repo)?
+        return banner(cfg, "/repos", "ok", "Repository $owner/$name deleted.")
+    }
+    if rid == ROUTE_MIRROR {
+        let result = forge_api.sync_repo_mirror_with_storage(mut s, cfg.forge_storage, repo, cfg.github_token)
+        return banner(cfg, "/repos/$owner/$name", if result.ok { "ok" } else { "err" }, result.message)
+    }
+    if rid == ROUTE_VISIBILITY || rid == ROUTE_SETTINGS { return edit_repository(mut s, cfg, user.username, rid, owner, name, form)? }
+    let .Some(cr) = s.get_cr_by_number(repo.id, num)? else { return http.Response.status(404) }
+    if rid == ROUTE_CHANGE { return change_page(mut s, repo, cr, badges, cfg.public_url, query, now, kind, flash)? }
+    change_action(mut s, cfg, repo, cr, rid, form, now, user.username)?
+}

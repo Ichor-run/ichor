@@ -1,0 +1,88 @@
+namespace portal
+
+priv fn form_i64(form: Map<str, str>, key: str, fallback: i64) -> i64 {
+    std.num.parse_i64(form_get(form, key, "")) ?? fallback
+}
+
+const INVALID_MONEY: str = "Invalid dollar amount: use up to 2 decimals."
+
+priv fn money(form: Map<str, str>, key: str, legacy: str, precision: u64, fallback: u64) -> Option<u64> {
+    let dollars = form.contains(key)
+    if !dollars && !form.contains(legacy) { return .Some(fallback) }
+    let raw = form_get(form, if dollars { key } else { legacy }, "")
+    let parts = raw.split(".")
+    if raw.is_empty() || parts[0].is_empty() || parts.len() > 2 { return .None }
+    let fraction = if parts.len() == 2 { parts[1].clone() } else { "" }
+    if parts.len() == 2 && (!dollars || fraction.is_empty() || fraction.len() > precision) { return .None }
+    for part in parts {
+        for i in 0..part.len() {
+            if part.byte(i) < '0' || part.byte(i) > '9' { return .None }
+        }
+    }
+    while dollars && fraction.len() < precision { fraction.push("0") }
+    let amount = std.num.parse_u64("${parts[0]}$fraction") ?? return .None
+    if amount > 1_000_000_000_000 { .None } else { .Some(amount) }
+}
+
+priv fn month_day_pct(now_s: i64) -> i64 {
+    let date = std.time.civil_from_days(now_s / 86400)
+    date.day.to_i64() * 100 / std.time.days_in_month(date.year, date.month).to_i64()
+}
+
+priv fn banner(cfg: PortalConfig, url: str, kind: str, message: str) -> http.Response {
+    let payload = "$kind|$message"
+    let encoded = std.enc.base64_str(std.bytes.of_str(payload), .UrlNoPad)
+    let value = "$encoded.${signature(cfg, payload)}"
+    redirect_see_other(url).with_header("Set-Cookie", cookie_header(cfg, "ichor_flash", value, 60))
+}
+
+priv fn read_flash(cfg: PortalConfig, req: http.Request) -> Option<(str, str)> {
+    if !(req.method() is .Get) { return .None }
+    let pair = cookie_value(req, "ichor_flash").split_once(".") ?? return .None
+    if pair.after.len() != 64 { return .None }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(pair.before), .UrlNoPad) ?? return .None
+    let payload = std.text.from_utf8(bytes) ?? return .None
+    if !std.crypto.ct_eq(pair.after, signature(cfg, payload)) { return .None }
+    let parts = payload.split_once("|") ?? return .None
+    .Some((parts.before, parts.after))
+}
+
+priv fn test_route(mut store: core.Store, snap: core.DashboardSnapshot, form: Map<str, str>, now_s: i64)
+    -> RouteTestResultView needs { std.sys.Fs } {
+    let req = core.FlowRouteRequest {
+        repo: form_get(form, "test_repo", form_get(form, "repo", "")),
+        workflow: form_get(form, "test_workflow", form_get(form, "workflow", "CI")),
+        job_name: form_get(form, "test_job", form_get(form, "job_name", "")),
+        os: form_get(form, "test_os", form_get(form, "os", "linux")),
+        estimated_min: std.num.clamp(form_u64(form, "test_min", form_u64(form, "estimated_min", 5)), 1, 1000000),
+    }
+    let runs = store.count_mtd_flow_runs(req.repo, req.workflow, now_s) ?? 0
+    let pools = core.effective_pools_for_nodes(snap.pools, snap.nodes)
+    let dec = core.evaluate_flow_allocation(req, snap.github_allowance, snap.allocation_rules, runs, snap.policy, snap.costs, pools)
+    let trace: Vec<RuleTraceStep> = []
+    let done = false
+    for rule in snap.allocation_rules {
+        let matched = rule.id == dec.matched_rule_id
+        let reason = if matched { "First rule matching this job." } else if done { "An earlier rule matched." }
+            else { core.rule_skip_reason(rule, req, runs) }
+        trace.push(RuleTraceStep { rule_id: rule.id.clone(), rule_name: rule.name.clone(),
+            priority: rule.priority.to_i64(), enabled: rule.enabled, matched, reason })
+        if matched { done = true }
+    }
+    let labels: Vec<str> = if dec.target is .Ichor { split_csv(dec.runs_on_label) } else { ["self-hosted", req.os.clone()] }
+    let job = core.parse_job_requirements(labels, req.job_name)
+    if dec.target is .Ichor && !has_online_pool(pools, job) { dec.reason = NO_ONLINE_POOL }
+    let price = "no eligible pool"
+    if core.choose_pool(job, snap.policy, snap.costs, pools) is .Selected { pool_id, .. } {
+        if find_pool_by_id(pools, pool_id) is .Some(pool) {
+            price = "$$${rate_dollars(pool.hourly_usd_micros * req.estimated_min / 60)}"
+        }
+    }
+    let github_price = core.github_rate_for_os(snap.github_allowance.plan, req.os) * req.estimated_min
+    RouteTestResultView {
+        has_result: true, repo: req.repo, workflow: req.workflow, job: req.job_name, os: req.os,
+        minutes: req.estimated_min.to_i64(), target: if dec.target is .Ichor { "ichor" } else { "github_hosted" },
+        runner_label: dec.runs_on_label, summary: dec.reason, cost_ichor_text: price,
+        cost_github_text: "$$${rate_dollars(github_price)}", trace,
+    }
+}
