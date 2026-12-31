@@ -1,0 +1,630 @@
+namespace ichor_hub
+
+priv const SESSION_TTL: i64 = 2592000
+priv const AUTH_TTL: i64 = 600
+priv const PENDING_TTL: i64 = 900
+
+priv fn controls(value: str) -> bool {
+    for i in 0..value.len() {
+        if value.byte(i) < 32 || value.byte(i) == 127 { return true }
+    }
+    false
+}
+
+priv fn email_enabled(cfg: Config) -> bool {
+    !cfg.ses_access_key.is_empty() && !cfg.ses_secret_key.is_empty() && !cfg.ses_from.is_empty()
+}
+
+priv fn github_enabled(cfg: Config) -> bool {
+    !cfg.github_client_id.is_empty() && !cfg.github_client_secret.is_empty()
+}
+
+priv fn send_ses_code_email(cfg: Config, to_email: str, code: str, now_s: i64) -> bool needs { netffi.Transport } {
+    if !email_enabled(cfg) || controls(to_email) || controls(cfg.ses_from) || controls(cfg.ses_session_token) ||
+        controls(cfg.ses_access_key) || controls(cfg.ses_region) || controls(cfg.ses_endpoint) { return false }
+    let base = if cfg.ses_endpoint.is_empty() { "https://email.${cfg.ses_region}.amazonaws.com" }
+        else { cfg.ses_endpoint.strip_suffix("/") ?? cfg.ses_endpoint.clone() }
+    let url = base.split_once("://") ?? return false
+    let host = url.after
+    if host.is_empty() || host.contains("/") || host.contains("?") || host.contains("#") || host.contains("@") { return false }
+    let subject = std.json.encode("Your ichor.run sign-in code: $code")
+    let text = std.json.encode("Your six-digit ichor.run sign-in code is $code. It expires in 10 minutes. If you did not request this code, you can ignore this email.")
+    let body = """
+{"FromEmailAddress":${std.json.encode(cfg.ses_from)},"Destination":{"ToAddresses":[${std.json.encode(to_email)}]},
+"Content":{"Simple":{"Subject":{"Charset":"UTF-8","Data":$subject},"Body":{"Text":{"Charset":"UTF-8","Data":$text}}}}}
+"""
+    let route = "/v2/email/outbound-emails"
+    let date = core.utc_amz_date(now_s)
+    let auth = providers.sign_aws_sigv4(cfg.ses_access_key, cfg.ses_secret_key, cfg.ses_region, "ses", "POST",
+        host, route, "", body, date, core.utc_date_stamp(now_s), cfg.ses_session_token)
+    let headers = "Host: $host\nX-Amz-Date: $date\nAuthorization: $auth\nContent-Type: application/json\nUser-Agent: Ichor/1.0"
+    if !cfg.ses_session_token.is_empty() { headers.push("\nX-Amz-Security-Token: ${cfg.ses_session_token}") }
+    let reply = netffi.Transport.request("POST", "$base$route", headers, body, 15_000) ?? return false
+    reply.status >= 200 && reply.status < 300
+}
+
+priv fn safe_next(target: str) -> str {
+    if !target.starts_with("/") || target.starts_with("//") || target.contains("\\") || target.contains("|") || controls(target) {
+        return "/account"
+    }
+    target.clone()
+}
+
+priv fn same_origin_post(cfg: Config, req: http.Request) -> bool {
+    if req.header("Sec-Fetch-Site") == .Some("same-origin") { return true }
+    let origin = req.header("Origin") ?? return false
+    let url = cfg.public_url.split_once("://") ?? return false
+    origin == "${url.before}://${url.after.split("/")[0]}"
+}
+
+priv fn client_ip(req: http.Request) -> str {
+    let ip = (req.header("cf-connecting-ip") ?? "").trim()
+    if !ip.is_empty() { return ip }
+    (req.header("x-forwarded-for") ?? "").split(",")[0].trim()
+}
+
+priv fn reserved_handle(h: str) -> bool {
+    match std.text.ascii_lower_str(h) {
+        "v1" | "hub" | "download" | "install" | "api" | "healthz" | "robots.txt" | "favicon.svg" | "og-image.jpg" |
+        "settings" | "onboarding" | "crs" | "repos" | "tokens" | "ci" | "login" | "logout" | "auth" | "pair" |
+        "account" | "admin" | "root" | "support" | "security" | "about" | "pricing" | "docs" | "status" | "www" | "ichor" => true
+        _ => false
+    }
+}
+
+priv fn valid_handle(h: str) -> bool {
+    h.len() >= 2 && h.len() <= 39 && forge.valid_slug(h) && !reserved_handle(h)
+}
+
+priv fn handle_base(source: str) -> str {
+    let value = std.text.ascii_lower_str(source)
+    let out = std.bytes.Bytes.new()
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            (!out.is_empty() && (c == '-' || c == '_' || c == '.')) { out.push_byte(c) }
+        if out.len() == 39 { break }
+    }
+    let base = out.to_str() ?? ""
+    if base.is_empty() { return "user" }
+    if !forge.valid_slug(base) { return base.replace(".", "-") }
+    base
+}
+
+priv fn session_name(cfg: Config) -> str {
+    if cfg.public_url.starts_with("https://") { "__Host-ichor" } else { "ichor_hub_session" }
+}
+
+priv fn oauth_name(cfg: Config) -> str {
+    if cfg.public_url.starts_with("https://") { "__Host-ichor_oauth" } else { "ichor_hub_oauth" }
+}
+
+priv fn signature(cfg: Config, encoded: str) -> str {
+    let mac = std.crypto.HmacSha256.new(std.bytes.of_str(cfg.key))
+    mac.update(std.bytes.of_str(encoded))
+    netffi.hex_encode(mac.finish())
+}
+
+priv fn cookie_header(cfg: Config, payload: str, ttl: i64, oauth: bool) -> str {
+    let name = if oauth { oauth_name(cfg) } else { session_name(cfg) }
+    let secure = if cfg.public_url.starts_with("https://") { "; Secure" } else { "" }
+    let encoded = std.enc.base64_str(std.bytes.of_str(payload), .UrlNoPad)
+    let value = if ttl > 0 { "$encoded.${signature(cfg, encoded)}" } else { "" }
+    "$name=$value; Max-Age=$ttl; HttpOnly; SameSite=Lax; Path=/$secure"
+}
+
+priv fn cookie_fields(cfg: Config, req: http.Request, name: str) -> Vec<str> {
+    for part in (req.header("cookie") ?? "").split(";") {
+        let value = part.trim().strip_prefix("$name=") ?? continue
+        let pair = value.split_once(".") ?? return []
+        if pair.after.len() != 64 || !std.crypto.ct_eq(pair.after, signature(cfg, pair.before)) { return [] }
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(pair.before), .UrlNoPad) ?? return []
+        let payload = std.text.from_utf8(bytes) ?? return []
+        return payload.split("|")
+    }
+    []
+}
+
+priv struct Account {
+    id: str
+    handle: str
+    email: str = ""
+    github_id: i64 = 0
+    version: i64 = 1
+}
+
+priv const ACCOUNT_COLUMNS: str = "SELECT account_id,handle,email,github_id,session_version,disabled_at FROM hub_accounts"
+
+priv fn active_account(rows: bsqlite.RowSet) -> Option<Account> {
+    let .Some(.Null) = rows.cell(0, 5) else { return .None }
+    .Some(Account { id: field(rows, 0), handle: field(rows, 1), email: field(rows, 2), github_id: number(rows, 3), version: number(rows, 4) })
+}
+
+priv fn current_account(mut db: bsqlite.Database, fields: Vec<str>, now: i64) -> Option<Account>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if fields.len() != 5 || fields[0] != "a" || (std.num.parse_i64(fields[4]) ?? 0) <= now { return .None }
+    let rows = db.query_params("$ACCOUNT_COLUMNS WHERE account_id=?", [txt(fields[1])])?
+    let account = active_account(rows) ?? return .None
+    if account.handle != fields[2] || account.version != (std.num.parse_i64(fields[3]) ?? 0) { return .None }
+    .Some(account)
+}
+
+priv fn redirect(location: str) -> http.Response {
+    http.Response.empty(303).with_header("Location", location)
+}
+
+priv fn signed_in(cfg: Config, account: Account, next: str, now: i64) -> http.Response {
+    let payload = "a|${account.id}|${account.handle}|${account.version}|${now + SESSION_TTL}"
+    redirect(safe_next(next)).with_header("Set-Cookie", cookie_header(cfg, payload, SESSION_TTL, false))
+}
+
+priv fn login_page(cfg: Config, next: str, step: str = "email", email: str = "", status: u16 = 200, error: str = "",
+    suggested: str = "") -> http.Response {
+    let view = portal.HubLoginView {
+        step: step.clone(), next: next.clone(), email: email.clone(), error_msg: error.clone(),
+        suggested_handle: suggested.clone(), email_enabled: email_enabled(cfg), github_enabled: github_enabled(cfg),
+    }
+    http.Response.text(status, portal.render_hub_login_page(view)).with_content_type(HTML)
+}
+
+priv fn valid_email(email: str) -> bool {
+    if email.len() > 254 { return false }
+    for c in email.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || std.text.is_whitespace(c) ||
+            c == '|' || c == '<' || c == '>' || c == '"' || c == ',' || c == ';' { return false }
+    }
+    let parts = email.split_once("@") ?? return false
+    !parts.before.is_empty() && !parts.after.contains("@") && parts.after.contains(".") &&
+        !parts.after.starts_with(".") && !parts.after.ends_with(".") && !parts.after.contains("..")
+}
+
+priv fn email_code() -> str needs { netffi.RawNet } fails { netffi.Error } {
+    loop {
+        let n = std.num.parse_u64_radix(netffi.random_hex(3)?, 16) ?? continue
+        if n < 16_000_000 {
+            let padded = "00000${n % 1_000_000}"
+            return padded[padded.len() - 6..padded.len()].clone()
+        }
+    }
+}
+
+priv fn code_digest(email: str, code: str) -> str {
+    netffi.hex_encode(std.crypto.sha256(std.bytes.of_str("$email:$code")))
+}
+
+priv fn request_code(cfg: Config, mut db: bsqlite.Database, email: str, next: str, now: i64) -> http.Response
+    needs { std.sys.Fs, netffi.RawNet, netffi.Transport } fails { bsqlite.Error, netffi.Error } {
+    if !email_enabled(cfg) { return login_page(cfg, next, "email", email, 503, "Email sign-in is not configured.") }
+    let code = email_code()?
+    let reserved = db.exec_params("""
+INSERT INTO hub_login_codes(email,code_hash,attempts,created_at,expires_at) VALUES(?,'',0,?,?)
+ON CONFLICT(email) DO UPDATE SET code_hash='',attempts=0,created_at=excluded.created_at,expires_at=excluded.expires_at
+WHERE hub_login_codes.created_at<=?
+""", [txt(email), num(now), num(now + AUTH_TTL), num(now - 60)])?
+    if reserved == 0 {
+        return login_page(cfg, next, "code", email, 429, "Please wait a minute before requesting another code.")
+    }
+    if !send_ses_code_email(cfg, email, code, now) {
+        let _ = db.exec_params("UPDATE hub_login_codes SET code_hash='',attempts=5 WHERE email=? AND created_at=? AND code_hash=''",
+            [txt(email), num(now)])?
+        return login_page(cfg, next, "email", email, 503, "We could not send your code. Please try again.")
+    }
+    let _ = db.exec_params("UPDATE hub_login_codes SET code_hash=? WHERE email=? AND created_at=? AND code_hash=''",
+        [txt(code_digest(email, code)), txt(email), num(now)])?
+    login_page(cfg, next, "code", email)
+}
+
+priv fn verify_code(cfg: Config, mut db: bsqlite.Database, email: str, code: str, next: str, now: i64) -> http.Response
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let invalid = "That code is incorrect or expired. Try again or request a new code."
+    if code.len() != 6 { return login_page(cfg, next, "code", email, 400, invalid) }
+    for i in 0..6u64 {
+        if code.byte(i) < '0' || code.byte(i) > '9' { return login_page(cfg, next, "code", email, 400, invalid) }
+    }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try db.exec("ROLLBACK") }
+    let row = db.query_params("SELECT code_hash FROM hub_login_codes WHERE email=? AND expires_at>? AND attempts<5 AND code_hash<>''",
+        [txt(email), num(now)])?
+    if row.is_empty() || !std.crypto.ct_eq(field(row, 0), code_digest(email, code)) {
+        if !row.is_empty() {
+            let _ = db.exec_params("UPDATE hub_login_codes SET code_hash=CASE WHEN attempts=4 THEN '' ELSE code_hash END,attempts=attempts+1 WHERE email=?", [txt(email)])?
+        }
+        let _ = db.exec("COMMIT")?
+        return login_page(cfg, next, "code", email, 400, invalid)
+    }
+    let _ = db.exec_params("UPDATE hub_login_codes SET code_hash='',attempts=5 WHERE email=?", [txt(email)])?
+    let rows = db.query_params("$ACCOUNT_COLUMNS WHERE email=?", [txt(email)])?
+    let _ = db.exec("COMMIT")?
+    if !rows.is_empty() {
+        let account = active_account(rows) ?? return login_page(cfg, next, "email", "", 403, "This account is disabled.")
+        return signed_in(cfg, account, next, now)
+    }
+    let payload = "p|$email|${now + PENDING_TTL}"
+    login_page(cfg, next, "handle", email, 200, "", handle_base(email.split("@")[0]))
+        .with_header("Set-Cookie", cookie_header(cfg, payload, PENDING_TTL, false))
+}
+
+priv fn handle_taken(mut db: bsqlite.Database, handle: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    !db.query_params("""
+SELECT 1 FROM hub_accounts WHERE handle=?1 COLLATE NOCASE
+UNION ALL SELECT 1 FROM hub_repos WHERE owner=?1 COLLATE NOCASE
+UNION ALL SELECT 1 FROM hub_nodes WHERE owner=?1 COLLATE NOCASE LIMIT 1
+""", [txt(handle)])?.is_empty()
+}
+
+priv fn claim_handle(cfg: Config, mut db: bsqlite.Database, email: str, handle: str, next: str, now: i64) -> http.Response
+    needs { std.sys.Fs, netffi.RawNet } fails { bsqlite.Error, netffi.Error } {
+    if email.is_empty() { return login_page(cfg, next, "email", "", 403, "Verify your email again to continue.") }
+    if !valid_handle(handle) {
+        return login_page(cfg, next, "handle", email, 400, "Choose an available handle with 2 to 39 characters.", handle)
+    }
+    let id = netffi.random_hex(16)?
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try db.exec("ROLLBACK") }
+    let created = if handle_taken(mut db, handle)? { 0 } else {
+        db.exec_params("INSERT OR IGNORE INTO hub_accounts(account_id,email,handle,session_version,created_at) VALUES(?,?,?,1,?)",
+            [txt(id), txt(email), txt(handle), num(now)])?
+    }
+    let _ = db.exec("COMMIT")?
+    if created == 0 { return login_page(cfg, next, "handle", email, 409, "That handle is already taken.", handle) }
+    signed_in(cfg, Account { id, handle: handle.clone() }, next, now)
+}
+
+priv fn begin_github(cfg: Config, next: str, now: i64) -> http.Response needs { netffi.RawNet } fails { netffi.Error } {
+    if !github_enabled(cfg) { return login_page(cfg, next, "email", "", 503, "GitHub sign-in is not configured.") }
+    let state = netffi.random_hex(16)?
+    let verifier = netffi.random_hex(32)?
+    let challenge = netffi.base64url_encode(std.crypto.sha256(std.bytes.of_str(verifier)))
+    let payload = "$state|$verifier|${now + AUTH_TTL}|$next"
+    let callback = providers.url_encode("${cfg.public_url}/auth/github/callback")
+    let url = "${cfg.github_auth_url}/login/oauth/authorize?client_id=${providers.url_encode(cfg.github_client_id)}&redirect_uri=$callback&state=$state&code_challenge=$challenge&code_challenge_method=S256"
+    http.Response.empty(302).with_header("Location", url).with_header("Set-Cookie", cookie_header(cfg, payload, AUTH_TTL, true))
+}
+
+@derive(std.Json)
+priv struct GithubToken {
+    access_token: str
+}
+
+@derive(std.Json)
+priv struct GithubUser {
+    id: i64
+    login: str
+}
+
+priv fn github_user(cfg: Config, code: str, verifier: str) -> Option<GithubUser> needs { netffi.Transport } {
+    let callback = providers.url_encode("${cfg.public_url}/auth/github/callback")
+    let form = "client_id=${providers.url_encode(cfg.github_client_id)}&client_secret=${providers.url_encode(cfg.github_client_secret)}&code=${providers.url_encode(code)}&redirect_uri=$callback&code_verifier=$verifier"
+    let headers = "Accept: application/json\nUser-Agent: Ichor/1.0"
+    let res = netffi.Transport.request("POST", "${cfg.github_auth_url}/login/oauth/access_token",
+        "$headers\nContent-Type: application/x-www-form-urlencoded", form, 15_000) ?? return .None
+    if res.status != 200 { return .None }
+    let token = std.json.decode<GithubToken>(res.body) ?? return .None
+    if token.access_token.is_empty() || controls(token.access_token) { return .None }
+    let user = netffi.Transport.request("GET", "${cfg.github_api_url}/user",
+        "$headers\nAuthorization: Bearer ${token.access_token}", "", 15_000) ?? return .None
+    if user.status != 200 { return .None }
+    let profile = std.json.decode<GithubUser>(user.body) ?? return .None
+    if profile.id <= 0 || profile.login.is_empty() { return .None }
+    .Some(profile)
+}
+
+priv fn github_account(mut db: bsqlite.Database, user: GithubUser, now: i64) -> Option<Account>
+    needs { std.sys.Fs, netffi.RawNet } fails { bsqlite.Error, netffi.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try db.exec("ROLLBACK") }
+    let rows = db.query_params("$ACCOUNT_COLUMNS WHERE github_id=?", [num(user.id)])?
+    if !rows.is_empty() {
+        let _ = db.exec("COMMIT")?
+        return active_account(rows)
+    }
+    let base = handle_base(user.login)
+    let handle = base.clone()
+    let suffix = 2u64
+    while !valid_handle(handle) || handle_taken(mut db, handle)? {
+        let tail = "-$suffix"
+        let limit = std.num.min(base.len(), 39 - tail.len())
+        handle = "${base[0..limit]}$tail"
+        suffix += 1
+    }
+    let id = netffi.random_hex(16)?
+    let _ = db.exec_params("INSERT INTO hub_accounts(account_id,github_id,handle,created_at) VALUES(?,?,?,?)",
+        [txt(id), num(user.id), txt(handle), num(now)])?
+    let _ = db.exec("COMMIT")?
+    .Some(Account { id, handle, github_id: user.id })
+}
+
+priv fn finish_github(cfg: Config, mut db: bsqlite.Database, req: http.Request, state: str, code: str, now: i64) -> http.Response
+    needs { std.sys.Fs, netffi.Transport, netffi.RawNet } fails { bsqlite.Error, netffi.Error } {
+    let fields = cookie_fields(cfg, req, oauth_name(cfg))
+    if !github_enabled(cfg) || fields.len() != 4 || code.is_empty() || !std.crypto.ct_eq(state, fields[0]) ||
+        (std.num.parse_i64(fields[2]) ?? 0) <= now {
+        return login_page(cfg, "/account", "email", "", 400, "GitHub sign-in expired. Please try again.")
+    }
+    let next = safe_next(fields[3])
+    let user = github_user(cfg, code, fields[1]) ?? return login_page(cfg, next, "email", "", 502, "GitHub sign-in failed. Please try again.")
+    let account = github_account(mut db, user, now)? ?? return login_page(cfg, next, "email", "", 403, "This account is disabled.")
+    signed_in(cfg, account, next, now)
+}
+
+@derive(std.Json)
+priv struct PairInput {
+    token_hash: str
+    label: str = ""
+    machine_class: str = ""
+    node_id: str = ""
+}
+
+@derive(std.Json)
+priv struct PairStarted {
+    code: str
+    verify_url: str
+    expires_in: i64 = AUTH_TTL
+}
+
+@derive(std.Json)
+priv struct PairApproved {
+    status: str = "approved"
+    node_id: str
+    owner: str
+}
+
+priv fn clean_label(value: str, limit: u64) -> str {
+    let result: str = ""
+    let count = 0u64
+    for c in value.chars() {
+        if c < 32 || c == 127 { continue }
+        std.text.push_char(mut result, c)
+        count += 1
+        if count == limit { break }
+    }
+    result.trim()
+}
+
+priv fn pair_code() -> str needs { netffi.RawNet } fails { netffi.Error } {
+    let alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    let bits = std.num.parse_u64_radix(netffi.random_hex(5)?, 16) ?? fail netffi.Error.Crypto { code: -1, detail: "Invalid random bytes" }
+    let code: str = ""
+    for i in 0..8u64 {
+        if i == 4 { code.push("-") }
+        let index = bits % 32
+        code.push(alphabet[index..index + 1])
+        bits = bits / 32
+    }
+    code
+}
+
+priv fn pair_start(cfg: Config, mut db: bsqlite.Database, req: http.Request, now: i64) -> http.Response
+    needs { std.sys.Fs, netffi.RawNet } fails { bsqlite.Error, netffi.Error } {
+    let input = req.json<PairInput>() ?? return http.Response.status(400)
+    if !forge.valid_oid(input.token_hash) || (!input.node_id.is_empty() && !forge.valid_slug(input.node_id)) {
+        return http.Response.status(400)
+    }
+    let label = clean_label(input.label, 80)
+    if label.is_empty() { label = "Ichor machine" }
+    let machine = clean_label(input.machine_class, 60)
+    let _ = db.exec_params("DELETE FROM hub_pairs WHERE expires_at<=?", [num(now)])?
+    let code = pair_code()?
+    let inserted = db.exec_params("""
+INSERT OR IGNORE INTO hub_pairs(code,token_hash,node_id,label,machine_class,requester_ip,expires_at)
+SELECT ?,?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM hub_nodes WHERE token_hash=?)
+""", [txt(code), txt(input.token_hash), txt(input.node_id), txt(label), txt(machine), txt(client_ip(req)), num(now + AUTH_TTL), txt(input.token_hash)])?
+    if inserted == 0 { return http.Response.error_json(409, "pair_conflict", "Please start again with a new node secret.") }
+    http.Response.json(201, PairStarted { verify_url: "${cfg.public_url}/pair?code=$code", code })
+}
+
+priv fn pair_status(mut db: bsqlite.Database, node: Node, req: http.Request, now: i64) -> http.Response
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !node.id.is_empty() {
+        return http.Response.json(200, PairApproved { node_id: node.id.clone(), owner: node.owner.clone() })
+    }
+    let token = req.bearer() ?? return http.Response.status(401)
+    let hash = netffi.hex_encode(std.crypto.sha256(std.bytes.of_str(token)))
+    let rows = db.query_params("SELECT code FROM hub_pairs WHERE token_hash=? AND expires_at>?", [txt(hash), num(now)])?
+    if rows.is_empty() { return http.Response.text(404, r#"{"error":"not_found"}"#).with_content_type("application/json") }
+    http.Response.text(202, r#"{"status":"pending"}"#).with_content_type("application/json")
+}
+
+priv fn pair_page(view: portal.HubPairView) -> http.Response {
+    http.Response.text(200, portal.render_hub_pair_page(view)).with_content_type(HTML)
+}
+
+priv fn pair_machine(mut hub: ichor_sync.HubStore, mut db: bsqlite.Database, account: Account, req: http.Request,
+    form: [(str, str)], now: i64) -> http.Response needs { std.sys.Fs, netffi.RawNet } fails { bsqlite.Error, netffi.Error, forge.Error } {
+    let code = std.text.ascii_upper_str(form_value(form, "code").trim())
+    let view = portal.HubPairView { handle: account.handle.clone(), return_app: form_value(form, "return_app") == "1" }
+    let approve = req.method() is .Post
+    if !approve && code.is_empty() { return pair_page(view) }
+    if approve { let _ = db.exec("BEGIN IMMEDIATE")? }
+    errdefer { if approve { let _ = try db.exec("ROLLBACK") } }
+    let row = db.query_params("SELECT token_hash,node_id,label,machine_class,requester_ip FROM hub_pairs WHERE code=? AND expires_at>?",
+        [txt(code), num(now)])?
+    if row.is_empty() {
+        if approve { let _ = db.exec("ROLLBACK")? }
+        view.error_msg = "Pairing code not found or expired. Start pairing again on your machine."
+        return pair_page(view)
+    }
+    view.code = code.clone()
+    view.label = field(row, 2)
+    view.machine_class = field(row, 3)
+    let ip = field(row, 4)
+    view.same_network = !ip.is_empty() && ip == client_ip(req)
+    if !approve { return pair_page(view) }
+    if !view.same_network && form_value(form, "confirm_remote") != "1" {
+        let _ = db.exec("ROLLBACK")?
+        view.error_msg = "Confirm that you started this pairing request on the other network."
+        return pair_page(view)
+    }
+    let id = field(row, 1)
+    if id.is_empty() || db.exec_params("""
+UPDATE hub_nodes SET token_hash=?,display_name=?,machine_class=?,revoked_at=NULL,share_presence=1,last_seen_at=?
+WHERE node_id=? AND account_id=?
+""", [txt(field(row, 0)), txt(view.label), txt(view.machine_class), num(now), txt(id), txt(account.id)])? == 0 {
+        id = netffi.random_hex(16)?
+        let _ = db.exec_params("""
+INSERT INTO hub_nodes(node_id,owner,display_name,machine_class,token_hash,last_seen_at,uptime_started_at,share_presence,account_id,revoked_at)
+VALUES(?,?,?,?,?,?,?,1,?,NULL)
+""", [txt(id), txt(account.handle), txt(view.label), txt(view.machine_class), txt(field(row, 0)), num(now), num(now), txt(account.id)])?
+    }
+    let _ = db.exec_params("DELETE FROM hub_pairs WHERE code=?", [txt(code)])?
+    let _ = db.exec("COMMIT")?
+    let _ = try ichor_sync.flush_waiting_forks_for_node(mut hub, account.handle, id, now)
+    redirect(if view.return_app { "/account?paired=1" } else { "/account" })
+}
+
+priv fn active_nodes(mut db: bsqlite.Database, account: Account, now: i64) -> Vec<portal.HubAccountNodeRow>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("""
+SELECT node_id,display_name,machine_class,last_seen_at FROM hub_nodes
+WHERE account_id=? AND revoked_at IS NULL ORDER BY last_seen_at DESC,node_id
+""", [txt(account.id)])?
+    let nodes: Vec<portal.HubAccountNodeRow> = []
+    for i in 0..rows.len() {
+        nodes.push(portal.HubAccountNodeRow {
+            node_id: field(rows, 0, i), label: field(rows, 1, i), machine_class: field(rows, 2, i), last_seen: age(now, number(rows, 3, i)),
+        })
+    }
+    nodes
+}
+
+priv fn account_page(mut db: bsqlite.Database, account: Account, paired: bool, now: i64) -> http.Response
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let view = portal.HubAccountView {
+        handle: account.handle.clone(), email: account.email.clone(), github_linked: account.github_id > 0,
+        nodes: active_nodes(mut db, account, now)?,
+    }
+    if paired {
+        view.flash_kind = "ok"
+        view.flash_msg = "Machine paired! You can return to Ichor."
+    }
+    let forks = db.query_params("""
+SELECT source_owner,source_name,target_name,status,created_at FROM hub_fork_intents WHERE target_owner=? ORDER BY created_at DESC,id
+""", [txt(account.handle)])?
+    for i in 0..forks.len() {
+        view.forks.push(portal.HubAccountForkRow {
+            source_slug: "${field(forks, 0, i)}/${field(forks, 1, i)}", target_slug: "${account.handle}/${field(forks, 2, i)}",
+            status: field(forks, 3, i), created_ago: age(now, number(forks, 4, i)),
+        })
+    }
+    http.Response.text(200, portal.render_hub_account_page(view)).with_content_type(HTML)
+}
+
+priv fn fork_page(view: portal.HubForkConfirmView) -> http.Response {
+    http.Response.text(if view.error_msg.is_empty() { 200 } else { 409 }, portal.render_hub_fork_confirm_page(view)).with_content_type(HTML)
+}
+
+priv fn existing_fork(mut db: bsqlite.Database, view: portal.HubForkConfirmView, source: str) -> Option<http.Response>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let row = db.query_params("SELECT fork_of_id FROM hub_repos WHERE owner=? AND name=?",
+        [txt(view.handle), txt(view.default_target_name)])?
+    if row.is_empty() { return .None }
+    if field(row, 0) == source { return .Some(redirect("/${view.handle}/${view.default_target_name}")) }
+    let conflict = view.clone()
+    conflict.error_msg = "That repository name is already taken. Choose a different name."
+    .Some(fork_page(conflict))
+}
+
+priv fn browser_fork(mut hub: ichor_sync.HubStore, mut db: bsqlite.Database, session: Option<Account>, req: http.Request,
+    form: [(str, str)], now: i64) -> http.Response needs { std.sys.Fs, netffi.RawNet } fails { bsqlite.Error, forge.Error } {
+    let owner = req.param(0) ?? ""
+    let name = req.param(1) ?? ""
+    if !forge.valid_slug(owner) || !forge.valid_slug(name) { return http.Response.status(404) }
+    let url = "/hub/$owner/$name/fork"
+    let target = form_value(form, "target_name").trim()
+    if req.method() is .Post && target.is_empty() { return redirect(url) }
+    let account = session ?? return redirect("/login?next=$url")
+    let src = db.query_params("SELECT repo_id FROM hub_repos WHERE owner=? AND name=? AND visibility='public' AND published_seq>0",
+        [txt(owner), txt(name)])?
+    if src.is_empty() { return http.Response.status(404) }
+    let view = portal.HubForkConfirmView {
+        handle: account.handle.clone(), source_owner: owner.clone(), source_name: name.clone(),
+        nodes: active_nodes(mut db, account, now)?, default_target_name: target.clone(),
+    }
+    if req.method() is .Get {
+        view.default_target_name = if account.handle == owner { "$name-fork" } else { name.clone() }
+        return fork_page(view)
+    }
+    if !forge.valid_slug(target) { return http.Response.status(400) }
+    if existing_fork(mut db, view, field(src, 0))? is .Some(response) { return response }
+    if view.nodes.is_empty() {
+        let _ = ichor_sync.create_waiting_fork_intent(mut hub, owner, name, account.handle, target, now) catch {
+            forge.Error.Invalid { detail } if detail == "too many waiting forks" => {
+                view.error_msg = "You have 20 waiting forks. Pair a machine before saving more."
+                return fork_page(view)
+            }
+            _ => ?
+        }
+        return redirect("/account")
+    }
+    let selected = form_value(form, "target_node_id")
+    let id = view.nodes[0].node_id.clone()
+    if !selected.is_empty() {
+        let found = false
+        for node in view.nodes { if node.node_id == selected { found = true } }
+        if !found { return http.Response.status(403) }
+        id = selected
+    }
+    let _ = ichor_sync.create_fork_intent(mut hub, owner, name, account.handle, target, id, now) catch {
+        forge.Error.Db { .. } => {
+            return existing_fork(mut db, view, field(src, 0))? ?? http.Response.status(500)
+        }
+        forge.Error.Invalid { .. } => return http.Response.status(404)
+        _ => ?
+    }
+    redirect("/${account.handle}/$target")
+}
+
+priv fn form_value(form: [(str, str)], key: str) -> str { http.Form.get_cloned(form, key) ?? "" }
+
+priv fn browser(cfg: Config, mut db: bsqlite.Database, req: http.Request, now: i64) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, netffi.RawNet, netffi.Transport } fails { bsqlite.Error, netffi.Error, forge.Error } {
+    let rid = req.route_id()
+    let post = req.method() is .Post
+    if post && !same_origin_post(cfg, req) { return http.Response.status(403) }
+    let query = std.text.from_utf8_slice(req.query()) ?? ""
+    let form = http.Form.parse(if post { std.text.from_utf8_slice(req.body_bytes()) ?? "" } else { query.clone() })
+    let next = safe_next(form_value(form, "next"))
+    if rid == GITHUB { return begin_github(cfg, next, now)? }
+    if rid == CALLBACK {
+        let result = finish_github(cfg, mut db, req, form_value(form, "state"), form_value(form, "code"), now)
+            ?? http.Response.status(500)
+        return result.with_added_header("Set-Cookie", cookie_header(cfg, "", 0, true))
+    }
+    if rid == LOGOUT { return redirect("/").with_header("Set-Cookie", cookie_header(cfg, "", 0, false)) }
+    if rid == EMAIL || rid == VERIFY {
+        let email = std.text.ascii_lower_str(form_value(form, "email"))
+        if !valid_email(email) { return login_page(cfg, next, "email", email, 400, "Enter a valid email address.") }
+        if rid == EMAIL { return request_code(cfg, mut db, email, next, now)? }
+        return verify_code(cfg, mut db, email, form_value(form, "code"), next, now)?
+    }
+    let fields = cookie_fields(cfg, req, session_name(cfg))
+    let session = current_account(mut db, fields, now)?
+    if rid == LOGIN || rid == HANDLE {
+        let email = if fields.len() == 3 && fields[0] == "p" && (std.num.parse_i64(fields[2]) ?? 0) > now {
+            fields[1].clone()
+        } else { "" }
+        if rid == HANDLE { return claim_handle(cfg, mut db, email, std.text.ascii_lower_str(form_value(form, "handle")), next, now)? }
+        if session.is_some() { return redirect(next) }
+        if !email.is_empty() { return login_page(cfg, next, "handle", email, 200, "", handle_base(email.split("@")[0])) }
+        return login_page(cfg, next)
+    }
+    if rid == FORK || rid == FORK_CONFIRM || rid == PAIR || rid == APPROVE_PAIR {
+        let hub = ichor_sync.HubStore.open(cfg.db, cfg.key)?
+        defer hub.close()
+        if rid == FORK || rid == FORK_CONFIRM { return browser_fork(mut hub, mut db, session, req, form, now)? }
+        let back = if query.is_empty() { "/pair" } else { "/pair?$query" }
+        let account = session ?? return redirect("/login?next=${providers.url_encode(back)}")
+        return pair_machine(mut hub, mut db, account, req, form, now)?
+    }
+    let account = session ?? return redirect("/login?next=%2Faccount")
+    if rid == LOGOUT_ALL {
+        let _ = db.exec_params("UPDATE hub_accounts SET session_version=session_version+1 WHERE account_id=?", [txt(account.id)])?
+        return redirect("/login").with_header("Set-Cookie", cookie_header(cfg, "", 0, false))
+    }
+    if rid == REVOKE {
+        let _ = db.exec_params("UPDATE hub_nodes SET revoked_at=? WHERE node_id=? AND account_id=? AND revoked_at IS NULL",
+            [num(now), txt(req.param(0) ?? ""), txt(account.id)])?
+        return redirect("/account")
+    }
+    account_page(mut db, account, form_value(form, "paired") == "1", now)?
+}

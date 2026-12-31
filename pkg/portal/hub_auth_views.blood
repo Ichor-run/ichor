@@ -1,0 +1,365 @@
+namespace portal
+
+const AUTH_CSS: str = """
+html{min-height:100%}h1{font-size:clamp(42px,5.4vw,72px);line-height:1;letter-spacing:-.032em;overflow-wrap:anywhere}h2{font-size:34px;line-height:1.05;letter-spacing:-.02em}h3{overflow-wrap:anywhere}
+.door{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,480px);gap:36px clamp(40px,7vw,104px);align-items:start;padding-top:clamp(40px,8vw,112px)}.door h1 em{display:block;padding-bottom:.08em}.door .lede{margin-top:20px;max-width:42ch}
+.lede,.sub{color:var(--sub)}.sub{font-size:14.5px}
+.card{display:grid;gap:22px;padding:clamp(20px,3vw,34px);border:1px solid var(--edge);border-radius:14px;background:var(--panel)}.card>*,.card form>*{min-width:0}.card p{overflow-wrap:anywhere}.card form{display:grid;gap:18px}.card .btn{width:100%}
+.txt{color:var(--paper);text-decoration:underline;text-underline-offset:4px;text-decoration-color:#ffffff66}.txt:hover{color:var(--gold)}.alone{justify-self:start;padding:10px 0;font-size:14.5px}
+.f{display:grid;gap:8px}.f>span{font-size:14.5px;font-weight:600}.f small{font-size:14px;line-height:1.45;color:var(--sub)}
+.f input,.f select,.pre{width:100%;min-width:0;min-height:52px;padding:0 15px;border:1px solid #ffffff73;border-radius:8px;background:var(--well);color:var(--paper);font:17px/1.3 var(--sans)}.f input:hover,.f select:hover,.pre:hover{border-color:#ffffffa6}.f input::placeholder{color:var(--mute);opacity:1}.f input[aria-invalid],.pre:has([aria-invalid]){border-color:#ff9d8c}
+.f .digits{height:68px;font:500 30px/1 var(--mono);letter-spacing:.3em;font-variant-numeric:tabular-nums}.f .mono{font-family:var(--mono)}
+.f select{appearance:none;-webkit-appearance:none;padding-right:42px;text-overflow:ellipsis;background:var(--well) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8' fill='none' stroke='%23bdbab2' stroke-width='1.6'%3E%3Cpath d='M1 1.5l5 5 5-5'/%3E%3C/svg%3E") no-repeat right 16px center/12px}
+.f>.pre{display:flex;align-items:center;padding-right:0;color:var(--mute);font:17px/1.3 var(--sans)}.pre>span{max-width:55%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.f .pre input{flex:1;width:auto;min-height:50px;padding:0 12px 0 0;border:0;background:none}.pre:focus-within{outline:2px solid var(--gold);outline-offset:4px}.pre input:focus-visible{outline:0}
+.or{display:flex;align-items:center;gap:14px;font-size:14px;color:var(--mute)}.or::before,.or::after{content:"";flex:1;height:1px;background:var(--line)}
+.msg{padding:13px 16px;border:1px solid var(--edge);border-radius:8px;background:#1b1914;font-size:15px;line-height:1.45;overflow-wrap:anywhere}.msg.ok{border-color:#6ed39a80;background:#0f1f16;color:#b5edcb}.msg.bad{border-color:#ff9d8c99;background:#2a1411;color:#ffc4b8}.msg.warn{border-color:#ffce7899;background:#2a1f0b;color:var(--hi)}
+.token{padding:20px 12px;border:1px solid var(--edge);border-radius:10px;background:var(--well);color:var(--hi);text-align:center;font:500 clamp(26px,7vw,38px)/1.15 var(--mono);letter-spacing:.06em;overflow-wrap:anywhere}
+.badge,.pill{display:inline-flex;align-items:center;gap:8px;min-height:28px;padding:0 12px;border:1px solid var(--edge);border-radius:99px;font-size:13.5px;font-weight:550;white-space:nowrap;color:var(--sub)}.badge{justify-self:start}.badge.ok,.pill.ok{border-color:#6ed39a80;color:var(--ok)}.pill.warn{border-color:#ffce7880;color:var(--gold)}.pill.bad{border-color:#ff9d8c99;color:#ffb3a4}.badge::before,.pill::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+.facts2{border-top:1px solid var(--line);margin:0}.facts2 div{display:flex;justify-content:space-between;gap:20px;padding:11px 0;border-bottom:1px solid var(--line)}.facts2 dt{color:var(--sub)}.facts2 dd{margin:0;min-width:0;text-align:right;overflow-wrap:anywhere}.facts2 a{display:block;margin:-11px 0;padding:11px 0}
+.tick{display:flex;gap:12px;align-items:center;min-height:44px;cursor:pointer}.tick input{flex:none;width:22px;height:22px;margin:0;accent-color:var(--gold)}
+.self{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:24px 40px;padding-top:clamp(36px,6vw,80px)}.self>div:first-child{min-width:0;max-width:100%}.self .id{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;margin-top:16px;color:var(--sub);overflow-wrap:anywhere}.self .acts{display:flex;flex-wrap:wrap;gap:10px}
+.flash{margin-top:28px}.part{display:grid;grid-template-columns:minmax(0,300px) minmax(0,1fr);gap:20px clamp(32px,6vw,88px);margin-top:clamp(40px,5vw,64px);padding-top:26px;border-top:1px solid var(--line)}.part .sub{margin-top:10px}.part header .btn{margin-top:18px}
+.rows>li{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 24px;padding:20px 0;border-bottom:1px solid var(--line)}.rows>li:first-child{padding-top:0}.rows>li:last-child{border:0}.rows>li>div{flex:1 1 220px;min-width:0}.rows .sub{margin-top:4px;overflow-wrap:anywhere}.rows h3 a{display:block;padding:6px 0}.rows h3 a:hover{color:var(--gold)}
+.ask summary{list-style:none;cursor:pointer}.ask summary::-webkit-details-marker{display:none}.ask[open]{flex:1 1 100%}.ask form{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px 20px;margin-top:12px;padding:16px;border:1px solid #ff9d8c66;border-radius:10px;background:#1d110f}.ask form p{flex:1 1 240px;min-width:0;font-size:15px;overflow-wrap:anywhere}.btn.del{border-color:#ff9d8c99;color:#ffc4b8;background:#2a1411}.btn.del:hover{border-color:#ffb3a4;background:#3a1b17}
+.ways2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.ways2>li{display:grid;gap:14px;align-content:start;padding:22px;border:1px solid var(--edge);border-radius:12px;background:var(--panel)}.ways2+p{margin-top:18px}
+@media (max-width:900px){.door{grid-template-columns:minmax(0,1fr)}.door .card{max-width:560px}.part{grid-template-columns:minmax(0,1fr)}}
+@media (max-width:560px){.ways2{grid-template-columns:minmax(0,1fr)}.self .acts,.self .acts form{width:100%}.self .acts .btn{width:100%}.top li a{padding:12px 8px}}
+"""
+
+/// The ichor.run sign-in page. `step` is `email`, `code` or `handle`. `next` is a local path the
+/// server has already checked.
+pub struct HubLoginView {
+    pub step: str = "email"
+    pub email: str = ""
+    pub next: str = "/account"
+    pub github_enabled: bool = false
+    pub email_enabled: bool = true
+    pub error_msg: str = ""
+    pub notice_msg: str = ""
+    pub suggested_handle: str = ""
+}
+
+/// A machine asking to pair. An empty `code` shows the form to type one. `same_network` is true
+/// only when the request came from the address the browser is on.
+pub struct HubPairView {
+    pub handle: str = ""
+    pub code: str = ""
+    pub label: str = ""
+    pub machine_class: str = ""
+    pub same_network: bool = false
+    pub return_app: bool = false
+    pub error_msg: str = ""
+}
+
+/// A paired machine. One that is not `active` is left off every page.
+pub struct HubAccountNodeRow {
+    pub node_id: str = ""
+    pub label: str = ""
+    pub machine_class: str = ""
+    pub last_seen: str = ""
+    pub active: bool = true
+}
+
+/// `status` is `waiting`, `pending`, `applied` or `conflict`. Slugs are `owner/name`.
+pub struct HubAccountForkRow {
+    pub source_slug: str = ""
+    pub target_slug: str = ""
+    pub status: str = ""
+    pub created_ago: str = ""
+}
+
+/// `flash_kind` is `ok` or `err`.
+pub struct HubAccountView {
+    pub handle: str = ""
+    pub email: str = ""
+    pub github_linked: bool = false
+    pub nodes: Vec<HubAccountNodeRow> = []
+    pub forks: Vec<HubAccountForkRow> = []
+    pub flash_kind: str = ""
+    pub flash_msg: str = ""
+}
+
+pub struct HubForkConfirmView {
+    pub handle: str = ""
+    pub source_owner: str = ""
+    pub source_name: str = ""
+    pub default_target_name: str = ""
+    pub nodes: Vec<HubAccountNodeRow> = []
+    pub error_msg: str = ""
+}
+
+/// Route `GET /login`: an email, then the code sent to it, then a handle on the first visit.
+pub fn render_hub_login_page(v: HubLoginView) -> str {
+    let b = std.bytes.Bytes.with_capacity(65_536)
+    let next = url_part(v.next, false)
+    let invalid = invalid_attrs(v.error_msg)
+    match v.step {
+        "code" => {
+            open_auth(mut b, "Check your email", false)
+            open_door(mut b, "Check your", "email.", "Type the code here to finish signing in. Keep this page open.")
+            auth_notes(mut b, v.error_msg, v.notice_msg)
+            b.push_str("<p>We sent a 6-digit code to ")
+            escape_into(mut b, v.email)
+            b.push_str(". It expires in 10 minutes.</p><form method=\"post\" action=\"/login/verify\">")
+            hidden(mut b, "email", v.email)
+            hidden(mut b, "next", v.next)
+            b.push_str("<label class=\"f\"><span>Sign-in code</span><input class=\"digits\" name=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" pattern=\"[0-9]{6}\" maxlength=\"6\" required placeholder=\"123456\" title=\"6 digits\" autofocus$invalid></label><button class=\"btn main\">Verify and sign in</button></form><a class=\"txt alone\" href=\"/login?next=$next\">Use a different email</a>")
+        }
+        "handle" => {
+            open_auth(mut b, "Pick your handle", false)
+            open_door(mut b, "Pick your", "handle.", "Your public repos and forks live under this name.")
+            auth_notes(mut b, v.error_msg, v.notice_msg)
+            b.push_str("<form method=\"post\" action=\"/login/handle\">")
+            hidden(mut b, "next", v.next)
+            b.push_str("<label class=\"f\"><span>Handle</span><input name=\"handle\" required maxlength=\"39\" pattern=\"[A-Za-z0-9][A-Za-z0-9._\\-]*\" title=\"Letters, numbers, dots, dashes and underscores\" autocomplete=\"username\" autocapitalize=\"none\" spellcheck=\"false\" autofocus$invalid value=\"")
+            escape_into(mut b, v.suggested_handle)
+            b.push_str("\"><small>Your public ichor.run namespace (for example ichor.run/yourname/repo).</small></label><button class=\"btn main\">Claim handle</button></form>")
+        }
+        _ => {
+            open_auth(mut b, "Sign in", false)
+            open_door(mut b, "Sign in to", "ichor.run.", "Pair your machines, publish repos and send forks home from any browser. No password to remember.")
+            auth_notes(mut b, v.error_msg, v.notice_msg)
+            if v.email_enabled {
+                b.push_str("<form method=\"post\" action=\"/login/email\">")
+                hidden(mut b, "next", v.next)
+                b.push_str("<label class=\"f\"><span>Email</span><input type=\"email\" name=\"email\" autocomplete=\"email\" required placeholder=\"you@example.com\" autofocus$invalid value=\"")
+                escape_into(mut b, v.email)
+                b.push_str("\"><small>New here? The same code creates your account.</small></label><button class=\"btn main\">Send sign-in code</button></form>")
+            }
+            if v.email_enabled && v.github_enabled { b.push_str("<p class=\"or\">or</p>") }
+            if v.github_enabled { b.push_str("<a class=\"btn\" href=\"/auth/github?next=$next\">Continue with GitHub</a>") }
+            if !v.email_enabled && !v.github_enabled { b.push_str("<p class=\"msg warn\">Sign-in is not configured on this hub yet.</p>") }
+        }
+    }
+    b.push_str("</div></section>")
+    close_auth(mut b)
+}
+
+/// Route `GET /pair`: type a code, or approve the machine that is showing it. A request from
+/// another network needs one more explicit yes.
+pub fn render_hub_pair_page(v: HubPairView) -> str {
+    let b = std.bytes.Bytes.with_capacity(65_536)
+    if v.code.is_empty() {
+        open_auth(mut b, "Pair a machine", true)
+        open_door(mut b, "Pair a", "machine.", "Start pairing in the Ichor app, or run ichor pair in a terminal. It shows a code to type here.")
+        auth_notes(mut b, v.error_msg, "")
+        b.push_str("<form method=\"get\" action=\"/pair\">")
+        if v.return_app { hidden(mut b, "return_app", "1") }
+        b.push_str("<label class=\"f\"><span>Pairing code</span><input class=\"mono\" name=\"code\" placeholder=\"ABCD-EFGH\" required autocomplete=\"off\" autocapitalize=\"characters\" spellcheck=\"false\" autofocus${invalid_attrs(v.error_msg)}></label><button class=\"btn main\">Continue</button></form>")
+        signed_in_as(mut b, v.handle)
+    } else {
+        open_auth(mut b, "Approve this machine", true)
+        open_door(mut b, "Approve", "this machine?", "It will be able to publish your repos and receive your forks. Check that it shows the same code.")
+        auth_notes(mut b, v.error_msg, "")
+        b.push_str("<p class=\"token\">")
+        escape_into(mut b, v.code)
+        b.push_str("</p><dl class=\"facts2\"><div><dt>Machine</dt><dd>")
+        escape_into(mut b, if v.label.is_empty() { "Unnamed machine" } else { v.label })
+        b.push_str("</dd></div>")
+        if !v.machine_class.is_empty() {
+            b.push_str("<div><dt>Type</dt><dd>")
+            escape_into(mut b, machine_text(v.machine_class))
+            b.push_str("</dd></div>")
+        }
+        b.push_str("<div><dt>Account</dt><dd>@")
+        escape_into(mut b, v.handle)
+        b.push_str("</dd></div></dl>")
+        b.push_str(if v.same_network { "<p class=\"badge ok\">Requested from this network</p>" } else { "<p class=\"msg warn\">Requested from a different network. Only approve if you just started pairing on that machine.</p>" })
+        b.push_str("<form method=\"post\" action=\"/pair\">")
+        hidden(mut b, "code", v.code)
+        hidden(mut b, "return_app", if v.return_app { "1" } else { "0" })
+        if !v.same_network { b.push_str("<label class=\"tick\"><input type=\"checkbox\" name=\"confirm_remote\" value=\"1\" required><span>I started this pairing request myself</span></label>") }
+        b.push_str("<button class=\"btn main\">Approve machine</button></form><p class=\"sub\">${if v.return_app { "Approving takes you back to the Ichor app. " } else { "" }}Not yours? Close this page and nothing is paired.</p>")
+    }
+    b.push_str("</div></section>")
+    close_auth(mut b)
+}
+
+/// Route `GET /account`: who is signed in, their machines and where their forks are.
+pub fn render_hub_account_page(v: HubAccountView) -> str {
+    let b = std.bytes.Bytes.with_capacity(98_304)
+    let nodes = active_nodes(v.nodes)
+    open_auth(mut b, "Account", true)
+    b.push_str("<div class=\"wrap\">")
+    if !v.flash_msg.is_empty() {
+        b.push_str("<div class=\"flash\">")
+        if v.flash_kind == "err" { auth_notes(mut b, v.flash_msg, "") } else { auth_notes(mut b, "", v.flash_msg) }
+        b.push_str("</div>")
+    }
+    b.push_str("<div class=\"self\"><div><h1>@")
+    escape_into(mut b, v.handle)
+    b.push_str("</h1><p class=\"id\">")
+    if !v.email.is_empty() {
+        b.push_str("<span>")
+        escape_into(mut b, v.email)
+        b.push_str("</span>")
+    }
+    if v.github_linked { b.push_str("<span class=\"badge ok\">GitHub linked</span>") }
+    b.push_str("</p></div><div class=\"acts\"><form method=\"post\" action=\"/logout\"><button class=\"btn\">Sign out</button></form><form method=\"post\" action=\"/account/logout-all\"><button class=\"btn\">Sign out all browsers</button></form></div></div>")
+
+    b.push_str("<section class=\"part\" aria-labelledby=\"machines\"><header><h2 id=\"machines\">Machines</h2><p class=\"sub\">They publish your repos and receive your forks.</p>")
+    if !nodes.is_empty() { b.push_str("<a class=\"btn\" href=\"/pair\">Pair another machine</a>") }
+    b.push_str("</header><div>")
+    if nodes.is_empty() {
+        b.push_str("<ul class=\"ways2\"><li><h3>On a Mac</h3><p class=\"sub\">Install the app, then choose Pair with ichor.run.</p><a class=\"btn main\" href=\"/download/Ichor.dmg\">Download Ichor.dmg</a></li><li><h3>On Linux</h3><p class=\"sub\">Run this where Ichor is installed.</p><code class=\"cmd\" tabindex=\"0\" aria-label=\"Pairing command\">ichor pair</code></li></ul><p class=\"sub\">Already have a code? <a class=\"txt\" href=\"/pair\">Enter your pairing code</a></p>")
+    } else {
+        b.push_str("<ul class=\"rows\">")
+        for n in nodes { machine_row(mut b, n) }
+        b.push_str("</ul>")
+    }
+    b.push_str("</div></section><section class=\"part\" aria-labelledby=\"forks\"><header><h2 id=\"forks\">Forks</h2><p class=\"sub\">Your public copies, delivered to your machines.</p></header><div>")
+    if v.forks.is_empty() {
+        b.push_str("<p class=\"sub\">No forks yet. Open any public repo and choose Fork to my Ichor.</p>")
+    } else {
+        b.push_str("<ul class=\"rows\">")
+        for f in v.forks { fork_row(mut b, f) }
+        b.push_str("</ul>")
+    }
+    b.push_str("</div></section></div>")
+    close_auth(mut b)
+}
+
+/// Route `GET /hub/<owner>/<repo>/fork`: name the copy and pick where it lands. Without a paired
+/// machine the fork is saved and waits for the first one.
+pub fn render_hub_fork_confirm_page(v: HubForkConfirmView) -> str {
+    let b = std.bytes.Bytes.with_capacity(65_536)
+    let nodes = active_nodes(v.nodes)
+    let slug = "${url_part(v.source_owner, false)}/${url_part(v.source_name, false)}"
+    open_auth(mut b, "Fork ${v.source_owner}/${v.source_name}", true)
+    open_door(mut b, "Fork it to", "your Ichor.", "You get your own copy, with its full history, on a machine you control.")
+    auth_notes(mut b, v.error_msg, "")
+    b.push_str("<dl class=\"facts2\"><div><dt>From</dt><dd><a class=\"txt\" href=\"/$slug\">")
+    escape_into(mut b, "${v.source_owner}/${v.source_name}")
+    b.push_str("</a></dd></div></dl><form method=\"post\" action=\"/hub/$slug/fork\"><label class=\"f\"><span>To</span><span class=\"pre\"><span>")
+    escape_into(mut b, v.handle)
+    b.push_str("</span>/<input name=\"target_name\" aria-label=\"Name of your copy\" required maxlength=\"100\" pattern=\"[A-Za-z0-9._\\-]+\" title=\"Letters, numbers, dots, dashes and underscores\" autocomplete=\"off\" autocapitalize=\"none\" spellcheck=\"false\"${invalid_attrs(v.error_msg)} value=\"")
+    escape_into(mut b, if v.default_target_name.is_empty() { v.source_name } else { v.default_target_name })
+    b.push_str("\"></span></label>")
+    if nodes.is_empty() {
+        b.push_str("<p class=\"msg warn\">No machine paired yet. We will save this fork and deliver it automatically when you pair a Mac or Linux node.</p>")
+    } else if nodes.len() == 1 {
+        hidden(mut b, "target_node_id", nodes[0].node_id)
+        b.push_str("<p>Delivers to ")
+        escape_into(mut b, node_label(nodes[0]))
+        b.push_str("</p>")
+    } else {
+        b.push_str("<label class=\"f\"><span>Deliver to</span><select name=\"target_node_id\" required>")
+        for n in nodes {
+            b.push_str("<option value=\"")
+            escape_into(mut b, n.node_id)
+            b.push_str("\">")
+            escape_into(mut b, node_label(n))
+            b.push_str("</option>")
+        }
+        b.push_str("</select></label>")
+    }
+    b.push_str("<p class=\"msg\">This fork will be public on ichor.run. Automated checks stay off on forks until you enable them on your machine.</p><button class=\"btn main\">${if nodes.is_empty() { "Save fork for my first machine" } else { "Create fork" }}</button></form>")
+    signed_in_as(mut b, v.handle)
+    b.push_str("</div></section>")
+    close_auth(mut b)
+}
+
+priv fn open_auth(mut b: std.bytes.Bytes, title: str, signed_in: bool) {
+    b.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>")
+    escape_into(mut b, title)
+    b.push_str(" - ichor.run</title><meta name=\"robots\" content=\"noindex\"><meta name=\"theme-color\" content=\"#0a0a0a\">")
+    b.push_str(ICON)
+    site_style(mut b, AUTH_CSS)
+    b.push_str("</head><body>")
+    site_brand(mut b)
+    b.push_str(if signed_in { "<ul><li><a href=\"/pair\">Pair a machine</a></li><li><a href=\"/account\">Account</a></li></ul>" } else { "<ul><li><a href=\"https://github.com/Ichor-run/ichor\">GitHub</a></li></ul>" })
+    b.push_str("</header><main id=\"main\">")
+}
+
+priv fn close_auth(mut b: std.bytes.Bytes) -> str {
+    b.push_str("</main><footer class=\"wrap\"><p>ichor.run, written in Blood. MIT license.</p><ul><li><a href=\"/\">Home</a></li><li><a href=\"/install\">Install script</a></li></ul></footer>")
+    close_page(mut b)
+}
+
+/// The heading on one side, and an open card for the form on the other.
+priv fn open_door(mut b: std.bytes.Bytes, start: str, end: str, lede: str) {
+    b.push_str("<section class=\"wrap door\"><div><h1>$start <em>$end</em></h1><p class=\"lede\">$lede</p></div><div class=\"card\">")
+}
+
+priv fn auth_notes(mut b: std.bytes.Bytes, error: str, notice: str) {
+    if !error.is_empty() {
+        b.push_str("<p class=\"msg bad\" id=\"problem\" role=\"alert\">")
+        escape_into(mut b, error)
+        b.push_str("</p>")
+    }
+    if !notice.is_empty() {
+        b.push_str("<p class=\"msg ok\" role=\"status\">")
+        escape_into(mut b, notice)
+        b.push_str("</p>")
+    }
+}
+
+/// Ties the field to the message `auth_notes` wrote.
+priv fn invalid_attrs(error: str) -> str {
+    if error.is_empty() { "" } else { " aria-invalid=\"true\" aria-describedby=\"problem\"" }
+}
+
+priv fn signed_in_as(mut b: std.bytes.Bytes, handle: str) {
+    b.push_str("<p class=\"sub\">Signed in as @")
+    escape_into(mut b, handle)
+    b.push_str("</p>")
+}
+
+priv fn active_nodes(all: Vec<HubAccountNodeRow>) -> Vec<HubAccountNodeRow> {
+    let live: Vec<HubAccountNodeRow> = []
+    for n in all {
+        if n.active { live.push(n.clone()) }
+    }
+    live
+}
+
+priv fn machine_text(class: str) -> str {
+    match class {
+        "mac-mini" => "Mac mini"
+        "mac-studio" => "Mac Studio"
+        "macbook" => "MacBook"
+        "linux" => "Linux"
+        _ => class.clone()
+    }
+}
+
+priv fn node_label(n: HubAccountNodeRow) -> str {
+    if !n.label.is_empty() { return n.label.clone() }
+    if n.machine_class.is_empty() { "Unnamed machine" } else { machine_text(n.machine_class) }
+}
+
+priv fn machine_row(mut b: std.bytes.Bytes, n: HubAccountNodeRow) {
+    let name = node_label(n)
+    let seen = if n.last_seen.is_empty() { "Not seen yet" } else { "Last seen ${n.last_seen}" }
+    b.push_str("<li><div><h3>")
+    escape_into(mut b, name)
+    b.push_str("</h3><p class=\"sub\">")
+    escape_into(mut b, if n.machine_class.is_empty() { seen } else { "${machine_text(n.machine_class)}. $seen" })
+    b.push_str("</p></div><details class=\"ask\"><summary class=\"btn\" aria-label=\"Revoke ")
+    escape_into(mut b, name)
+    b.push_str("\">Revoke</summary><form method=\"post\" action=\"/account/nodes/${url_part(n.node_id, false)}/revoke\"><p>It stops syncing with ichor.run until you pair it again. Its own repos stay on it.</p><button class=\"btn del\">Revoke</button></form></details></li>")
+}
+
+/// A waiting fork has no page of its own yet, so its name is not a link.
+priv fn fork_row(mut b: std.bytes.Bytes, f: HubAccountForkRow) {
+    let state = match f.status {
+        "waiting" => ("warn", "Waiting", "Will land automatically when you pair your first machine")
+        "pending" => ("warn", "Pending", "Lands when your machine is next online")
+        "applied" => ("ok", "Applied", "On your machine")
+        "conflict" => ("bad", "Conflict", "Your machine already has a different repo with this name")
+        _ => ("", "Unknown", "Status not reported")
+    }
+    b.push_str("<li><div><h3>")
+    if f.status == "waiting" {
+        escape_into(mut b, f.target_slug)
+    } else {
+        b.push_str("<a href=\"/${url_part(f.target_slug, true)}\">")
+        escape_into(mut b, f.target_slug)
+        b.push_str("</a>")
+    }
+    b.push_str("</h3><p class=\"sub\">Forked from <a class=\"txt\" href=\"/${url_part(f.source_slug, true)}\">")
+    escape_into(mut b, f.source_slug)
+    b.push_str("</a>")
+    if !f.created_ago.is_empty() { escape_into(mut b, ", ${f.created_ago}") }
+    b.push_str("</p><p class=\"sub\">${state.2}</p></div><span class=\"pill ${state.0}\">${state.1}</span></li>")
+}

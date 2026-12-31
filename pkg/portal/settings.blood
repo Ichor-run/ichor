@@ -52,6 +52,7 @@ priv struct PortalSettings {
     ichor_cloud_url: str = ""
     ichor_hub_url: str = ""
     ichor_hub_node_id: str = ""
+    ichor_hub_owner: str = ""
     runtime_saved: bool = false
     enable_image_runner: bool = false
 }
@@ -110,12 +111,13 @@ pub fn effective_portal_config(cfg: PortalConfig) -> PortalConfig needs { std.sy
         live.oidc_client_id = s.oidc_client_id.clone()
         live.oidc_display_name = s.oidc_display_name.clone()
         live.admins = s.admins.clone()
-        live.default_owner = s.default_owner.clone()
     }
+    if !s.default_owner.is_empty() { live.default_owner = s.default_owner.clone() }
     if !s.machine_mode.is_empty() { live.machine_mode = s.machine_mode.clone() }
     if !s.ichor_cloud_url.is_empty() { live.cloud_creds.ichor_cloud_url = s.ichor_cloud_url.clone() }
     if !s.ichor_hub_url.is_empty() { live.ichor_hub_url = s.ichor_hub_url.clone() }
     if !s.ichor_hub_node_id.is_empty() { live.ichor_hub_node_id = s.ichor_hub_node_id.clone() }
+    if !s.ichor_hub_owner.is_empty() { live.ichor_hub_owner = s.ichor_hub_owner.clone() }
     apply_secret(mut live.ichor_hub_node_token, keys, "ichor_hub_node_token")
     apply_secret(mut live.cloud_creds.ichor_cloud_api_key, keys, "ichor_cloud_api_key")
     if s.runtime_saved { live.enable_image_runner = s.enable_image_runner }
@@ -252,6 +254,7 @@ priv fn update_section(mut s: PortalSettings, rid: u32, form: Map<str, str>, cfg
             s.ichor_cloud_url = form_get(form, "ichor_cloud_url", s.ichor_cloud_url).trim()
             s.ichor_hub_url = form_get(form, "ichor_hub_url", s.ichor_hub_url).trim()
             s.ichor_hub_node_id = form_get(form, "ichor_hub_node_id", s.ichor_hub_node_id).trim()
+            if s.ichor_hub_url != cfg.ichor_hub_url || s.ichor_hub_node_id != cfg.ichor_hub_node_id { s.ichor_hub_owner = "" }
             if !valid_issuer(s.ichor_cloud_url) || !valid_issuer(s.ichor_hub_url) {
                 return .Err("Enter valid cloud and hub URLs.")
             }

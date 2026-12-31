@@ -130,6 +130,12 @@ Admins configure GitHub, Azure, AWS, OIDC SSO, admin usernames, default reposito
 - **Token rotation:** Rotating a cache or agent token generates a fresh 64-character secret shown once on that response.
 - **Lockout protection:** When using OIDC SSO without `ICHOR_ADMIN_TOKEN`, Ichor prevents removing your own username from Admins or disabling SSO.
 
+### ichor-hub sign-in
+
+Set `ICHOR_HUB_PUBLIC_URL` to the browser origin (default `https://ichor.run`). Email sign-in sends a six-digit code through AWS SES v2. Set `ICHOR_SES_ACCESS_KEY_ID`, `ICHOR_SES_SECRET_ACCESS_KEY`, `ICHOR_SES_REGION` (default `us-east-1`) and a verified `ICHOR_SES_FROM` (default `Ichor <auth@ichor.run>`). Temporary credentials also use `ICHOR_SES_SESSION_TOKEN`. The credentials and region fall back to `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` and `AWS_REGION`.
+
+For optional GitHub sign-in, set `ICHOR_GITHUB_CLIENT_ID` and `ICHOR_GITHUB_CLIENT_SECRET`. Register `/auth/github/callback` on the public origin as the callback URL. The endpoint overrides are `ICHOR_SES_ENDPOINT`, `ICHOR_GITHUB_AUTH_URL` and `ICHOR_GITHUB_API_URL`.
+
 ## Hosting Repositories & Agent Pushes
 
 Ichor requires Git with reftable support, Git LFS on clients, `curl`, `awk`, and `zlib`. At startup, the server installs receive hooks that communicate over an ephemeral loopback listener (only expose the main HTTP port). Maximum HTTP request body size is 256 MiB.

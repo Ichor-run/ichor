@@ -126,7 +126,9 @@ priv fn validate_base(mut s: HubStore, p: sync_protocol.PublishProposal, now_s: 
     let row = query(mut s.db, """
 SELECT r.current_epoch,r.lease_until,r.published_seq,r.published_root,r.manifest_json
 FROM hub_repos r JOIN hub_nodes n ON n.node_id=r.home_node_id AND n.owner=r.owner
+LEFT JOIN hub_accounts a ON a.account_id=n.account_id
 WHERE r.repo_id=? AND r.owner=? AND r.name=? AND r.visibility=? AND r.home_node_id=?
+AND n.revoked_at IS NULL AND (a.account_id IS NULL OR a.disabled_at IS NULL)
 """, [txt(m.repo_id), txt(m.owner), txt(m.name), txt(m.visibility), txt(l.node_id)])?
     if row.is_empty() || number(row, 0) != l.epoch || number(row, 1) != l.expires_at { fail invalid("stale lease") }
     if m.seq <= 0 || m.seq - 1 != number(row, 2) || m.base_root != field(row, 3) { fail invalid("stale base") }
@@ -138,9 +140,11 @@ WHERE r.repo_id=? AND r.owner=? AND r.name=? AND r.visibility=? AND r.home_node_
 
 priv fn check_quota(mut s: HubStore, m: sync_protocol.SnapshotManifest, objects: CheckedObjects, now_s: i64) needs { std.sys.Fs } fails { forge.Error } {
     let q = query(mut s.db, "SELECT max_file_bytes,max_repo_bytes,max_lfs_bytes,sync_per_minute,bucket,sync_count FROM hub_account_quotas WHERE owner=?", [txt(m.owner)])?
+    if q.is_empty() { fail invalid("account quota exceeded") }
     let count = if number(q, 4) == now_s / 60 { number(q, 5) } else { 0 }
+    if count >= number(q, 3) { fail invalid("sync rate exceeded") }
     let used = query(mut s.db, "SELECT SUM(lfs_bytes) FROM hub_repos WHERE owner=? AND repo_id<>?", [txt(m.owner), txt(m.repo_id)])?
-    if q.is_empty() || count >= number(q, 3) || objects.largest > number(q, 0) ||
+    if objects.largest > number(q, 0) ||
         objects.git_bytes > number(q, 1) || objects.lfs_bytes > number(q, 1) - objects.git_bytes ||
         objects.lfs_bytes > number(q, 2) - number(used, 0) { fail invalid("account quota exceeded") }
     let _ = write(mut s.db, "UPDATE hub_account_quotas SET bucket=?,sync_count=? WHERE owner=?", [num(now_s / 60), num(count + 1), txt(m.owner)])?

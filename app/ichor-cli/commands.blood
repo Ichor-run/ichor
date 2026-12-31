@@ -120,6 +120,13 @@ struct PairPayload {
 }
 
 @derive(std.Json)
+priv struct PairChallenge {
+    code: str
+    verify_url: str
+    expires_in: i64
+}
+
+@derive(std.Json)
 struct PairDoc {
     ok: bool
     hub_url: str
@@ -214,7 +221,7 @@ pub enum CliCmd {
     Push { cr: bool, title: str, remote: str, json: bool }
     Sync { repo: str, now: bool, json: bool }
     Fork { repo: str, hub: str, json: bool }
-    Pair { hub_url: str, token: str, json: bool }
+    Pair { hub_url: str, token: str, label: str, json: bool }
     AgentAdd { client: str, repo: str, json: bool }
     GitSetup { apply: bool, json: bool }
 }
@@ -408,7 +415,9 @@ pub fn render_help(json_mode: bool) -> str {
         "  sync [<owner>/<repo>] [--now] [--json]  Show sync status or trigger immediate publish",
         "  fork <owner>/<repo> [--hub <url>] [--json]",
         "                                          Fork a repository on ichor.run to this node",
-        "  pair <hub-url> <token> [--json]         Link local node with ichor.run",
+        "  pair [--hub <url>] [--label <name>] [--json]",
+        "                                          Approve this node in a browser",
+        "  pair <hub-url> <token> [--json]         Link with an approved node token",
         "  agent add <claude|codex|t3> [--repo <owner>/<repo>] [--json]",
         "                                          Mint an ich_agt_* token and print MCP config",
         "  git-setup [--apply] [--json]            Configure git insteadOf for https://ichor.run/",
@@ -623,17 +632,28 @@ priv fn parse_fork(args: [str], json: bool) -> Result<CliCmd, str> {
 }
 
 priv fn parse_pair(args: [str], json: bool) -> Result<CliCmd, str> {
-    let pos: Vec<str> = []
-    for a in args {
-        if a.starts_with("-") { return .Err("unknown flag for pair: $a") }
-        pos.push(a.clone())
+    if !args.is_empty() && !args[0].starts_with("-") {
+        if args.len() != 2 { return .Err("pair requires <hub-url> <token> or --hub <url>") }
+        let hub_url = validate_base_url(args[0]) ?? return .Err("invalid hub URL")
+        let token = validate_token(args[1]) ?? return .Err("invalid pairing token")
+        return .Ok(CliCmd.Pair { hub_url, token, label: "", json })
     }
-    if pos.len() != 2 {
-        return .Err("pair requires <hub-url> <token>")
+    let hub_url = ""
+    let label = "Ichor CLI"
+    loop (i: u64 = 0) {
+        if i >= args.len() { break }
+        let flag = args[i]
+        if i + 1 >= args.len() || args[i + 1].starts_with("-") { return .Err("$flag requires a value") }
+        let value = args[i + 1].trim()
+        if flag == "--hub" {
+            hub_url = validate_base_url(value) ?? return .Err("invalid --hub URL")
+        } else if flag == "--label" {
+            if value.is_empty() || has_ctl(value) { return .Err("invalid pairing label") }
+            label = value
+        } else { return .Err("unknown flag for pair: $flag") }
+        continue(i + 2)
     }
-    let hub_url = validate_base_url(pos[0]) ?? return .Err("invalid hub URL: ${pos[0]}")
-    let token = validate_token(pos[1]) ?? return .Err("invalid pairing token")
-    .Ok(CliCmd.Pair { hub_url, token, json })
+    .Ok(CliCmd.Pair { hub_url, token: "", label, json })
 }
 
 priv fn parse_agent(args: [str], json: bool) -> Result<CliCmd, str> {
@@ -748,14 +768,12 @@ priv fn read_hub_url(flag_url: str) -> Result<str, str> needs { std.sys.Env, std
     .Ok(DEFAULT_HUB_URL)
 }
 
-priv fn read_hub_token() -> str needs { std.sys.Env, std.sys.Fs } {
+priv fn read_hub_token(hub_url: str) -> str needs { std.sys.Env, std.sys.Fs } {
     if env_non_empty("ICHOR_HUB_TOKEN") is .Some(t) {
-        return t
+        return validate_token(t) ?? ""
     }
-    if read_hub_config() is .Some(cfg) {
-        if !cfg.token.trim().is_empty() {
-            return cfg.token.trim().clone()
-        }
+    if read_hub_config() is .Some(cfg) && validate_base_url(cfg.hub_url) == .Some(hub_url.clone()) {
+        return validate_token(cfg.token) ?? ""
     }
     ""
 }
@@ -1124,21 +1142,39 @@ priv fn cmd_sync(repo_slug: str, now: bool, json: bool) -> CliOutput needs { std
     ok_out("sync status:\n$body")
 }
 
+priv fn server_origin(base: str) -> str {
+    let authority = std.text.ascii_lower_str(base.split("/")[2])
+    if base.starts_with("https://") { return "https://${authority.strip_suffix(":443") ?? authority.clone()}" }
+    "http://${authority.strip_suffix(":80") ?? authority.clone()}"
+}
+
 priv fn cmd_fork(repo_slug: str, hub_flag: str, json: bool) -> CliOutput needs { std.sys.Env, std.sys.Fs, netffi.Transport } {
     let parsed = validate_repo_slug(repo_slug) ?? return err_out(json, EXIT_USAGE, "invalid repo slug: $repo_slug")
     let hub_url = match read_hub_url(hub_flag) {
         .Ok(u) => u
         .Err(e) => return err_out(json, EXIT_USAGE, e)
     }
-    let token = read_hub_token()
-    let payload = std.json.encode(RepoPayload { owner: parsed.owner.clone(), name: parsed.name.clone(), repo: parsed.slug.clone() })
-    let url = "$hub_url/hub/${parsed.slug}/fork"
-    let reply = match http_call("POST", url, token, payload, HTTP_TIMEOUT_MS) {
-        .Ok(r) => r
-        .Err(e) => return err_out(json, EXIT_ERR, "fork request failed: $e")
+    let token = read_hub_token(hub_url)
+    let admin = read_local_token()
+    let pair_hint = "Run ichor pair --hub $hub_url to request forks from this hub."
+    let reply = if token.is_empty() {
+        let .Ok(local) = read_local_url() else { return err_out(json, EXIT_USAGE, "invalid local URL") }
+        if server_origin(local) == server_origin(hub_url) { return err_out(json, EXIT_ERR, pair_hint) }
+        let body = "{\"hub_url\":${std.json.encode(hub_url)},\"fork\":${std.json.encode(parsed.slug)}}"
+        let .Ok(queued) = http_call("POST", "$local/api/sync/poll-hub", admin, body, HTTP_TIMEOUT_MS)
+            else { return err_out(json, EXIT_ERR, pair_hint) }
+        if queued.status != 202 { return err_out(json, EXIT_ERR, "Local fork request failed (HTTP ${queued.status}). $pair_hint") }
+        queued
+    } else {
+        if token == admin { return err_out(json, EXIT_ERR, pair_hint) }
+        let url = "$hub_url/hub/${parsed.slug}/fork"
+        match http_call("POST", url, token, "{}", HTTP_TIMEOUT_MS) {
+            .Ok(r) => r
+            .Err(e) => return err_out(json, EXIT_ERR, "fork request failed: $e")
+        }
     }
     if !is_2xx(reply.status) {
-        return err_out(json, EXIT_ERR, "POST $url failed (HTTP ${reply.status})")
+        return err_out(json, EXIT_ERR, "Fork request failed (HTTP ${reply.status}).")
     }
     if json {
         if !reply.body.trim().is_empty() { return ok_out(reply.body) }
@@ -1153,25 +1189,83 @@ priv fn cmd_fork(repo_slug: str, hub_flag: str, json: bool) -> CliOutput needs {
     ok_out("fork requested for ${parsed.slug} from $hub_url (HTTP ${reply.status})")
 }
 
-priv fn cmd_pair(hub_url: str, token: str, json: bool) -> CliOutput needs { std.sys.Env, std.sys.Fs, netffi.Transport } {
-    let valid_hub = validate_base_url(hub_url) ?? return err_out(json, EXIT_USAGE, "invalid hub URL: $hub_url")
-    let valid_tok = validate_token(token) ?? return err_out(json, EXIT_USAGE, "invalid pairing token")
+priv fn browser_pair(hub: str, label: str, json: bool) -> Result<str, str>
+    needs { std.sys.Env, std.sys.Clock, std.sys.Stdio, netffi.RawNet, netffi.Transport } {
+    let token = "ichn_${netffi.random_hex(32) ?? return .Err("Could not generate a node token.")}"
+    let os = match std.os.target() { .MacOs => "macos", .Linux => "linux", _ => "windows" }
+    let arch = match std.os.host_arch() { .Some(.Aarch64) => "arm64", .Some(.X86_64) => "x86_64", _ => "unknown" }
+    let fields: Map<str, str> = Map.new()
+    fields.insert("token_hash", netffi.hex_encode(std.crypto.sha256(std.bytes.of_str(token))))
+    fields.insert("label", label.clone())
+    fields.insert("machine_class", "$os $arch")
+    fields.insert("node_id", "")
+    let response = http_call("POST", "$hub/v1/hub/pair/start", "", std.json.encode(fields), HTTP_TIMEOUT_MS)?
+    if response.status != 201 { return .Err("Could not start pairing (HTTP ${response.status}).") }
+    let invalid = "Invalid hub pairing response."
+    let challenge = std.json.decode<PairChallenge>(response.body) ?? return .Err(invalid)
+    let code = challenge.code
+    let url = challenge.verify_url
+    if code.len() != 9 || code.byte(4) != '-' || challenge.expires_in < 1 || challenge.expires_in > 600 ||
+        validate_base_url(url.strip_suffix("/pair?code=$code") ?? return .Err(invalid)).is_none() { return .Err(invalid) }
+    for i in 0..code.len() {
+        if i != 4 && !std.text.is_ascii_alnum(code.byte(i)) { return .Err(invalid) }
+    }
+    std.sys.Stdio.eprintln(if json { std.json.encode(challenge) } else { "Pairing code: $code\nApprove here: $url" })
+    let timeout = challenge.expires_in.to_u64() * 1_000_000_000
+    let start = std.sys.Clock.now()
+    loop {
+        let elapsed = std.sys.Clock.now() - start
+        if elapsed >= timeout { break }
+        let remaining_ms = (timeout - elapsed + 999_999) / 1_000_000
+        let result = http_call("GET", "$hub/v1/hub/pair/status", token, "", std.num.min(HTTP_TIMEOUT_MS, remaining_ms))
+        if result is .Ok(reply) {
+            if reply.status == 200 {
+                let node = std.json.decode<Map<str, str>>(reply.body) ?? return .Err(invalid)
+                if node.lookup("status") != .Some("approved") || (node.get("node_id") ?? "").is_empty() ||
+                    (node.get("owner") ?? "").is_empty() { return .Err(invalid) }
+                return .Ok(token)
+            }
+            if reply.status == 404 { break }
+            if reply.status != 202 && reply.status != 429 && reply.status < 500 {
+                return .Err("Pairing failed (HTTP ${reply.status}).")
+            }
+        }
+        let used = std.sys.Clock.now() - start
+        if used >= timeout { break }
+        std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(3_000_000_000u64, timeout - used).to_i64() })
+    }
+    .Err("Pairing code expired. Run ichor pair to try again.")
+}
+
+priv fn cmd_pair(hub_url: str, token: str, label: str, json: bool) -> CliOutput
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, netffi.RawNet, netffi.Transport } {
+    let valid_hub = match read_hub_url(hub_url) {
+        .Ok(u) => u
+        .Err(e) => return err_out(json, EXIT_USAGE, e)
+    }
+    let valid_tok = if token.is_empty() {
+        match browser_pair(valid_hub, label, json) {
+            .Ok(t) => t
+            .Err(e) => return err_out(json, EXIT_ERR, e)
+        }
+    } else { token.clone() }
     let local_url = match read_local_url() {
         .Ok(u) => u
         .Err(e) => return err_out(json, EXIT_USAGE, e)
     }
     let admin_tok = read_local_token()
+    if valid_tok == admin_tok { return err_out(json, EXIT_ERR, "Use a hub token to pair.") }
     let payload = std.json.encode(PairPayload { hub_url: valid_hub.clone(), token: valid_tok.clone() })
     let mode = "local_file"
-    match http_call("POST", "$local_url/onboarding/hub/pair", admin_tok, payload, HTTP_TIMEOUT_MS) {
-        .Ok(r) => {
-            if !is_2xx(r.status) {
+    if server_origin(local_url) != server_origin(valid_hub) {
+        if http_call("POST", "$local_url/onboarding/hub/pair", admin_tok, payload, HTTP_TIMEOUT_MS) is .Ok(r) {
+            if r.status == 200 {
+                mode = "server"
+            } else if !token.is_empty() {
                 return err_out(json, EXIT_ERR, "POST $local_url/onboarding/hub/pair failed (HTTP ${r.status})")
+            } else {
+                std.sys.Stdio.eprintln("Local node did not accept pairing (HTTP ${r.status}). Saving the CLI token only.")
             }
-            mode = "server"
-        }
-        .Err(_) => {
-            mode = "local_file"
         }
     }
     let path = match save_hub_config(valid_hub, valid_tok) {
@@ -1184,13 +1278,13 @@ priv fn cmd_pair(hub_url: str, token: str, json: bool) -> CliOutput needs { std.
             hub_url: valid_hub,
             mode,
             config_path: path,
-            token_prefix: token_preview(valid_tok),
+            token_prefix: if token.is_empty() { "***" } else { token_preview(valid_tok) },
         }))
     }
     if mode == "server" {
         return ok_out("paired with $valid_hub (saved to $path, mode 0600)")
     }
-    ok_out("local node unreachable; saved hub config for $valid_hub to $path (mode 0600)")
+    ok_out("saved hub config for $valid_hub to $path (mode 0600). Local node was not linked.")
 }
 
 priv fn cmd_agent_add(client: str, repo: str, json: bool) -> CliOutput needs { std.sys.Env, std.sys.Fs, netffi.Transport } {
@@ -1287,7 +1381,7 @@ priv fn cmd_git_setup(apply: bool, json: bool) -> CliOutput needs { std.sys.Env,
     ok_out(rendered)
 }
 
-pub fn run_cli(args: [str]) -> CliOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, netffi.Transport } {
+pub fn run_cli(args: [str]) -> CliOutput needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, netffi.RawNet, netffi.Transport } {
     let json_hint = has_json_flag(args)
     let cmd = match parse_args(args) {
         .Ok(c) => c
@@ -1302,7 +1396,7 @@ pub fn run_cli(args: [str]) -> CliOutput needs { std.sys.Env, std.sys.Fs, std.sy
         .Push { cr, title, remote, json } => cmd_push(cr, title, remote, json)
         .Sync { repo, now, json } => cmd_sync(repo, now, json)
         .Fork { repo, hub, json } => cmd_fork(repo, hub, json)
-        .Pair { hub_url, token, json } => cmd_pair(hub_url, token, json)
+        .Pair { hub_url, token, label, json } => cmd_pair(hub_url, token, label, json)
         .AgentAdd { client, repo, json } => cmd_agent_add(client, repo, json)
         .GitSetup { apply, json } => cmd_git_setup(apply, json)
     }

@@ -10,6 +10,8 @@ ci_reviewer.json
 settings.json
 settings.secrets.json
 .settings.*.blood-tmp-*
+hub_pair_pending.json
+.hub_pair_pending.json.blood-tmp-*
 /ichor
 /ichor-agent
 /ichor_agent

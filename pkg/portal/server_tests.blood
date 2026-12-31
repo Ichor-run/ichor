@@ -700,6 +700,11 @@ layer ForkHub(root: str): http.App needs { std.sys.Fs } {
         b.add(.Get, "/v1/hub/nodes/poll", 1)?
         b.add(.Get, "/v1/sync/repos/team/demo/manifest", 2)?
         b.add(.Get, "/v1/sync/objects/{digest}", 3)?
+        b.add(.Post, "/v1/hub/nodes/ack", 4)?
+        b.add(.Get, "/v1/sync/repos/robin/demo/manifest", 5)?
+        b.add(.Post, "/v1/sync/lease", 6)?
+        b.add(.Put, "/v1/sync/objects/{digest}", 7)?
+        b.add(.Post, "/v1/sync/commit", 8)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -710,6 +715,35 @@ layer ForkHub(root: str): http.App needs { std.sys.Fs } {
             return http.Response.text(200, queue)
         }
         if req.route_id() == 2 { return http.Response.bytes(200, std.sys.Fs.read("$root/manifest") ?? return http.Response.status(500)) }
+        if req.route_id() == 4 {
+            std.sys.Fs.write_atomic("$root/ack", req.body_bytes()) ?? return http.Response.status(500)
+            if std.sys.Fs.exists("$root/retry") ?? false { return http.Response.status(503) }
+            return http.Response.text(200, r#"{"ok":true}"#)
+        }
+        if req.route_id() == 5 {
+            return http.Response.bytes(200, std.sys.Fs.read("$root/published") ?? return http.Response.status(404))
+        }
+        if req.route_id() == 6 {
+            let lease = req.json<Map<str, str>>() ?? return http.Response.status(400)
+            let id = form_get(lease, "repo_id", "")
+            if id.is_empty() || form_get(lease, "owner", "") != "robin" || form_get(lease, "name", "") != "demo" ||
+                form_get(lease, "visibility", "") != "public" || form_get(lease, "description", "") != "Example" {
+                return http.Response.status(400)
+            }
+            return http.Response.json(200, sync_protocol.SyncLease { repo_id: id, node_id: "node", epoch: 1, expires_at: 4102444800 })
+        }
+        if req.route_id() == 7 { return http.Response.status(201) }
+        if req.route_id() == 8 {
+            let proposal = req.json<sync_protocol.PublishProposal>() ?? return http.Response.status(400)
+            let m = proposal.manifest
+            if m.owner != "robin" || m.repo_id != proposal.lease.repo_id { return http.Response.status(409) }
+            m.journal_root = sync_protocol.merkle_leaf_hash(sync_protocol.canonical_record(m))
+            let receipt = sync_protocol.PublishReceipt { ok: true, seq: m.seq, epoch: m.epoch,
+                journal_root: m.journal_root.clone(), tree_head_sig: "fixture" }
+            let snapshot = RemoteSnapshot { manifest: m, journal_head: receipt.clone() }
+            std.sys.Fs.write_atomic("$root/published", std.json.encode(snapshot)) ?? return http.Response.status(500)
+            return http.Response.json(200, receipt)
+        }
         let digest = req.param(0) ?? ""
         if !forge.valid_oid(digest) { return http.Response.status(404) }
         http.Response.bytes(200, std.sys.Fs.read("$root/$digest") ?? return http.Response.status(404))
@@ -722,6 +756,51 @@ priv fn serve_fork_fixture(listener: std.os.Fd, done: std.sync.Atomic<bool>) -> 
         if done.load(.Acquire) { http.TickAction.Stop } else { http.TickAction.Continue }
     }
     serve.is_some()
+}
+
+test "publish leases the local or existing sync id under the paired hub owner" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, netffi.RawNet, netffi.TransportLive, FakePortalRs256 } {
+        for prior in ["", "existing-sync-id"] {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let root = dir.path()
+            let cfg = settings_test_config(root)?
+            let fs = forge.ForgeStore.open(cfg.db_path)?
+            defer fs.close()
+            let repo = forge.create_bare_repo(mut fs, cfg.forge_storage, "ichor", "demo", "Example", "public", "main")?
+            let tree = fixture_git(repo, ["mktree"])?
+            let _ = fixture_commit(repo, "main", "", tree, "first")?
+            if !prior.is_empty() {
+                let local = ichor_sync.SyncLocalStore.open_and_migrate(cfg.db_path)?
+                local.close()
+                let db = bsqlite.Database.open_rw(cfg.db_path)?
+                defer db.close()
+                let _ = db.exec_params("INSERT INTO sync_repository VALUES(?,?,1,0,'')", [sync_text(prior), sync_text(repo.disk_path)])?
+            }
+            let listener = http.listen_on(http.LOOPBACK, 0)?
+            defer std.sys.Net.close_quiet(move listener)
+            cfg.ichor_hub_url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+            cfg.ichor_hub_node_token = "node-token"
+            cfg.ichor_hub_node_id = "node"
+            std.sys.Fs.write_atomic("$root/settings.json", r#"{"ichor_hub_owner":"robin"}"#)?
+            let done = std.sync.Atomic.new(false)
+            scope {
+                let remote = fork { provide { ForkHub(root.clone()) } { serve_fork_fixture(listener, done) } }
+                defer {
+                    done.store(true, .Release)
+                    assert std.tasks.Task.join_ok(move remote)
+                }
+                provide { PortalApp(cfg.clone()) } {
+                    let res = http.call(.Post, "/api/sync/publish", SETTINGS_ADMIN, r#"{"repo":"ichor/demo"}"#)
+                    assert res.status == 200
+                    let snap = std.json.decode<RemoteSnapshot>(std.sys.Fs.read_text("$root/published")?)?
+                    let expected = if prior.is_empty() { repo.id.clone() } else { prior.clone() }
+                    assert snap.manifest.repo_id == expected && snap.manifest.owner == "robin"
+                    assert fs.get_repo("ichor", "demo")?.is_some()
+                }
+            }
+        }
+    }
 }
 
 test "hub polling backs off from the healthy interval and caps at five minutes" {
@@ -819,8 +898,18 @@ test "poll hub restores a fork with checks off until an admin opts in, and repla
                 std.sys.Fs.write_atomic(chunk_path, Vec.zeroed_u8(bytes.len()))?
                 assert http.call(.Post, poll, SETTINGS_ADMIN).status == 502
                 assert std.sys.Fs.read_text("$root/poll")? == "[]" && fs.get_repo("dev", "copy")?.is_none()
+                assert !std.sys.Fs.exists("$root/ack")?
                 std.sys.Fs.write_atomic(chunk_path, bytes)?
+                let broken = cfg.clone()
+                broken.forge_storage.repos_dir = "$root/poll"
+                assert poll_hub(broken, 13).status == 500 && !std.sys.Fs.exists("$root/ack")?
+                std.sys.Fs.write_atomic("$root/retry", "1")?
+                assert http.call(.Post, poll, SETTINGS_ADMIN).status == 502
+                std.sys.Fs.remove("$root/retry")?
+                std.sys.Fs.remove("$root/ack")?
                 assert http.call(.Post, poll, SETTINGS_ADMIN).status == 200
+                let applied = std.json.decode<Map<str, str>>(std.sys.Fs.read_text("$root/ack")?)?
+                assert form_get(applied, "event_id", "") == queue[0].id && form_get(applied, "status", "") == "applied"
                 let repo = fs.get_repo("dev", "copy")? ?? fail forge.Error.Invalid { detail: "missing fork" }
                 assert !repo.ci_enabled && repo.fork_of_id == source.id
                 let target = hub.get_snapshot("dev", "copy")? ?? fail forge.Error.Invalid { detail: "missing hub fork" }
@@ -857,17 +946,22 @@ test "poll hub restores a fork with checks off until an admin opts in, and repla
                     assert jobs.list_queued_jobs(10)?.len() == count
                     assert fs.list_check_runs(repo.id, tip)?.len() == count && fs.list_tokens()?.len() == count
                 }
+                std.sys.Fs.remove("$root/ack")?
                 let unsafe = queue.clone()
                 let intent = std.json.decode<sync_protocol.ForkIntent>(unsafe[0].payload_json)?
                 intent.target_name = "../outside"
                 unsafe[0].payload_json = std.json.encode(intent)
                 std.sys.Fs.write_atomic("$root/poll", std.json.encode(unsafe))?
                 assert http.call(.Post, poll, SETTINGS_ADMIN).status == 422
+                assert std.sys.Fs.read_text("$root/ack")?.contains("\"status\":\"conflict\"")
+                std.sys.Fs.remove("$root/ack")?
                 intent.target_name = "demo"
                 intent.target_owner = "team"
                 unsafe[0].payload_json = std.json.encode(intent)
                 std.sys.Fs.write_atomic("$root/poll", std.json.encode(unsafe))?
                 assert http.call(.Post, poll, SETTINGS_ADMIN).status == 409
+                assert std.sys.Fs.read_text("$root/ack")?.contains("\"status\":\"conflict\"")
+                std.sys.Fs.remove("$root/ack")?
                 assert fs.list_repos()?.len() == 2
                 assert http.call(.Post, poll, SETTINGS_ADMIN).status == 200
                 for entry in std.sys.Fs.list(root)? { assert !entry.name.starts_with("fork-") }
@@ -1595,6 +1689,175 @@ test "portal settings do not silently disable saved auth or overwrite unreadable
                 std.sys.Fs.write_durable(file, original, .Stable)?
             }
             assert http.call(.Get, "/settings", settings_session("first")).status == 200
+        }
+    }
+}
+
+layer PairingHub(root: str): netffi.Transport needs { std.sys.Fs } {
+    fn request(method: str, url: str, headers_nl: str, body: str, timeout_ms: u64)
+        -> netffi.HttpReply fails { netffi.Error } {
+        assert timeout_ms > 0 && !headers_nl.contains("operator")
+        if method == "POST" && url == "https://ichor.run/v1/hub/pair/start" {
+            assert !headers_nl.contains("Authorization") && !body.contains("ichn_")
+            let fields = std.json.decode<Map<str, str>>(body) ?? Map.new()
+            assert forge.valid_oid(form_get(fields, "token_hash", ""))
+            assert !form_get(fields, "label", "").is_empty() && !form_get(fields, "machine_class", "").is_empty()
+            std.sys.Fs.write_atomic("$root/start", body) ?? fail netffi.Error.Transport { code: 1, detail: "fixture" }
+            return netffi.HttpReply { status: 201, headers: "",
+                body: r#"{"code":"ABCD-EFGH","verify_url":"https://ichor.run/pair?code=ABCD-EFGH","expires_in":600}"# }
+        }
+        let token = (headers_nl.split("Bearer ").get(1) ?? "").split("\n")[0].clone()
+        assert token.starts_with("ichn_") && token.len() == 69
+        if method == "GET" && url == "https://ichor.run/v1/hub/pair/status" {
+            let digest = netffi.hex_encode(std.crypto.sha256(std.bytes.of_str(token)))
+            assert (std.sys.Fs.read_text("$root/start") ?? "").contains(digest)
+            let state = std.sys.Fs.read_text("$root/state") ?? "pending"
+            if state == "approved" {
+                return netffi.HttpReply { status: 200, headers: "", body: r#"{"status":"approved","node_id":"node1","owner":"robin"}"# }
+            }
+            if state == "expired" { return netffi.HttpReply { status: 404, headers: "", body: "{}" } }
+            return netffi.HttpReply { status: 202, headers: "", body: r#"{"status":"pending"}"# }
+        }
+        if method == "GET" && url == "https://ichor.run/v1/hub/nodes/poll" {
+            return netffi.HttpReply { status: 200, headers: "", body: "[]" }
+        }
+        assert method == "POST" && url == "https://ichor.run/hub/team/demo/fork"
+        return netffi.HttpReply { status: 202, headers: "", body: "{}" }
+    }
+}
+
+@derive(std.Json)
+priv struct TestPendingPair {
+    token: str
+    expires_at: i64
+}
+
+test "browser pairing keeps the secret private and completes on the onboarding deep link" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        let pending = dir.join("hub_pair_pending.json")?
+        provide { PairingHub(dir.path()), PortalApp(cfg.clone()) } {
+            let start = http.call(.Post, "/onboarding/hub/pair", SETTINGS_ADMIN)
+            assert start.status == 303 && start.header("Location") == .Some("/onboarding")
+            assert test_payload(test_cookie(start, "ichor_flash")) == "ok|Approve pairing on ichor.run."
+            assert (std.sys.Fs.stat(pending)?.mode & 0o777u16) == 0o600u16
+            let secret = std.json.decode<TestPendingPair>(std.sys.Fs.read_text(pending)?)?
+            let waiting = test_body(http.call(.Get, "/onboarding?pair=1", SETTINGS_ADMIN))
+            assert waiting.contains("ABCD-EFGH") && waiting.contains("https://ichor.run/pair?code=ABCD-EFGH")
+            assert waiting.contains("http-equiv=\"refresh\"") && !waiting.contains(secret.token)
+            assert !test_body(http.call(.Get, "/onboarding", settings_session("viewer"))).contains("ABCD-EFGH")
+            assert std.sys.Fs.exists(pending)? && !paired_hub(effective_portal_config(cfg))
+            std.sys.Fs.write_atomic(dir.join("state")?, "approved")?
+            let approved = test_body(http.call(.Get, "/onboarding?pair=1", SETTINGS_ADMIN))
+            assert approved.contains("Paired as robin") && !approved.contains(secret.token) && !approved.contains("ABCD-EFGH")
+            let live = effective_portal_config(cfg)
+            assert live.ichor_hub_node_id == "node1" && live.ichor_hub_node_token == secret.token && live.default_owner == "robin"
+            assert !std.sys.Fs.exists(pending)?
+            let settings = std.sys.Fs.read_text(dir.join("settings.json")?)?
+            assert settings.contains("\"ichor_hub_owner\":\"robin\"") && !settings.contains(secret.token)
+            assert (std.sys.Fs.stat(dir.join("settings.secrets.json")?)?.mode & 0o777u16) == 0o600u16
+            assert http.call(.Get, "/onboarding?fork=team%2Fdemo", SETTINGS_ADMIN).header("Location") == .Some("https://ichor.run/hub/team/demo/fork")
+            assert http.call(.Get, "/onboarding?fork=team/demo", settings_session("viewer")).status == 403
+            let request = r#"{"hub_url":"https://ichor.run","fork":"team/demo"}"#
+            assert http.call(.Post, "/api/sync/poll-hub", SETTINGS_ADMIN, request).status == 202
+            assert http.call(.Post, "/api/sync/poll-hub", SETTINGS_ADMIN, request.replace("ichor.run", "other.example")).status == 409
+        }
+    }
+}
+
+test "hub pairing API supports expiry, background approval and verified direct pairing" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        cfg.default_owner = "local"
+        let pending = dir.join("hub_pair_pending.json")?
+        let route = "/onboarding/hub/pair"
+        provide { PairingHub(dir.path()), PortalApp(cfg.clone()) } {
+            let api = http.call_req(http.TestReq.post(route).bearer("operator").header("Accept", "application/json"))
+            let body = api.body_text()?
+            assert api.status == 202 && body.contains("\"status\":\"waiting\"") && !body.contains("ichn_")
+            let first = std.json.decode<TestPendingPair>(std.sys.Fs.read_text(pending)?)?
+            assert run_hub_poll_step(cfg, first.expires_at) && !std.sys.Fs.exists(pending)?
+            assert http.call(.Post, route, SETTINGS_ADMIN, "{}").status == 202
+            std.sys.Fs.write_atomic(dir.join("state")?, "expired")?
+            assert run_hub_poll_step(cfg, first.expires_at - 30) && !std.sys.Fs.exists(pending)?
+            assert http.call(.Post, route, SETTINGS_ADMIN, r#"{"hub_url":"https://ichor.run/"}"#).status == 202
+            let next = std.json.decode<TestPendingPair>(std.sys.Fs.read_text(pending)?)?
+            assert first.token != next.token
+            let direct = "{\"hub_url\":\"https://ichor.run\",\"token\":${std.json.encode(next.token)}}"
+            assert http.call(.Post, route, SETTINGS_ADMIN, direct).status == 401
+            assert !paired_hub(effective_portal_config(cfg))
+            std.sys.Fs.write_atomic(dir.join("state")?, "pending")?
+            assert http.call(.Post, route, SETTINGS_ADMIN, direct).status == 401
+            assert !paired_hub(effective_portal_config(cfg))
+            std.sys.Fs.write_atomic(dir.join("state")?, "approved")?
+            assert run_hub_poll_step(cfg, next.expires_at - 1)
+            let live = effective_portal_config(cfg)
+            assert live.ichor_hub_node_token == next.token && live.default_owner == "local" && !std.sys.Fs.exists(pending)?
+            assert http.call(.Post, route, SETTINGS_ADMIN, direct).status == 200
+            assert test_body(http.call(.Get, "/onboarding", SETTINGS_ADMIN)).contains("Paired as robin")
+        }
+    }
+}
+
+layer NoPortalRequests: netffi.Transport {
+    fn request(method: str, url: str, headers_nl: str, body: str, timeout_ms: u64) -> netffi.HttpReply fails { netffi.Error } {
+        let _ = (headers_nl.len(), body.len(), timeout_ms)
+        assert false
+        fail netffi.Error.Transport { code: 1, detail: "Unexpected request: $method $url" }
+    }
+}
+
+test "onboarding fork links never contact the hub or complete pending pairing" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        let route = "/onboarding?fork=alice/demo"
+        cfg.ichor_hub_url = "https://hub.example/"
+        cfg.ichor_hub_node_token = "node-token"
+        provide { NoPortalRequests, PortalApp(cfg.clone()) } {
+            let paired = http.call(.Get, route, SETTINGS_ADMIN)
+            assert paired.status == 303 && paired.header("Location") == .Some("https://hub.example/hub/alice/demo/fork")
+            assert paired.header("Cache-Control") == .Some("no-store")
+        }
+        cfg.ichor_hub_url = "https://ichor.run"
+        cfg.ichor_hub_node_token = ""
+        provide { PairingHub(dir.path()), PortalApp(cfg.clone()) } {
+            assert http.call(.Post, "/onboarding/hub/pair", SETTINGS_ADMIN).status == 303
+        }
+        provide { NoPortalRequests, PortalApp(cfg.clone()) } {
+            let unpaired = http.call(.Get, route, SETTINGS_ADMIN)
+            assert unpaired.status == 200 && test_body(unpaired).contains("Pair with ichor.run first to fork alice/demo.")
+            assert std.sys.Fs.exists(dir.join("hub_pair_pending.json")?)? && !paired_hub(effective_portal_config(cfg))
+        }
+    }
+}
+
+test "onboarding deep links accept only local repository slugs" {
+    provide { std.sys.Host, netffi.RawNet, NoPortalRequests, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        let fs = forge.ForgeStore.open(cfg.db_path)?
+        defer fs.close()
+        let _ = forge.create_bare_repo(mut fs, cfg.forge_storage, "dev", "sample", "", "private", "main")?
+        provide { PortalApp(cfg.clone()) } {
+            let opened = http.call(.Get, "/onboarding?open=dev%2Fsample", SETTINGS_ADMIN)
+            assert opened.status == 303 && opened.header("Location") == .Some("/repos/dev/sample")
+            for input in ["open=%2F%2Fother.example", "open=dev/../sample", "open=dev/%0D%0A", "fork=../demo", "import=a/b/c", "pair=2",
+                "open=dev/sample&fork=../unsafe", "open=x/y&open=dev/sample", "pair=1&fork=dev/sample"] {
+                let invalid = http.call(.Get, "/onboarding?$input", SETTINGS_ADMIN)
+                assert invalid.status == 400 && invalid.header("Location").is_none()
+            }
+            assert test_body(http.call(.Get, "/onboarding?pair=1", SETTINGS_ADMIN)).contains("step 3")
+            assert test_body(http.call(.Get, "/onboarding?open=dev/missing", SETTINGS_ADMIN)).contains("dev/missing")
+            assert test_body(http.call(.Get, "/onboarding?import=team/demo", SETTINGS_ADMIN)).contains("team/demo")
+            let unpaired = http.call(.Get, "/onboarding?fork=alice/demo", SETTINGS_ADMIN)
+            assert unpaired.status == 200 && test_body(unpaired).contains("Pair with ichor.run first to fork alice/demo.")
         }
     }
 }

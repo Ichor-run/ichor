@@ -1,9 +1,55 @@
 namespace ichor_hub
 
-priv fn paired(owner: str) -> Credentials needs { http.App } fails { std.Malformed, std.json.Bad } {
-    let res = http.call_req(http.TestReq.post("/v1/hub/nodes/register").json(Registration { owner: owner.clone() }))
-    assert res.status == 200
-    res.json<Credentials>()?
+priv struct Credentials {
+    node_id: str
+    node_token: str
+}
+
+priv fn form_post(route: str, data: str, cookie: str = "") -> http.TestReq {
+    http.TestReq.post(route).header("Content-Type", "application/x-www-form-urlencoded")
+        .header("Sec-Fetch-Site", "same-origin").header("Cookie", cookie).body_text(data)
+}
+
+priv fn cookie_from(res: http.TestRes, name: str) -> str {
+    for line in res.headers_all("set-cookie") {
+        if line.starts_with("$name=") { return line.split(";")[0].clone() }
+    }
+    ""
+}
+
+priv fn claim(cfg: Config, owner: str) -> str needs { http.App } {
+    let pending = cookie_header(cfg, "p|$owner@example.org|4102444800", 900, false).split(";")[0].clone()
+    let res = http.call_req(form_post("/login/handle", "handle=$owner", pending))
+    assert res.status == 303
+    cookie_from(res, session_name(cfg))
+}
+
+priv fn start_pair(token: str, id: str = "", ip: str = "192.0.2.1") -> str
+    needs { http.App } fails { std.Malformed, std.json.Bad } {
+    let hash = netffi.hex_encode(std.crypto.sha256(std.bytes.of_str(token)))
+    let res = http.call_req(http.TestReq.post("/v1/hub/pair/start").header("CF-Connecting-IP", ip)
+        .json(PairInput { token_hash: hash, label: "  Laptop\n", machine_class: "linux", node_id: id.clone() }))
+    assert res.status == 201
+    let pair = res.json<PairStarted>()?
+    assert pair.code.len() == 9 && pair.code.byte(4) == '-' && pair.expires_in == 600
+    assert pair.verify_url == "https://ichor.run/pair?code=${pair.code}"
+    assert !res.body_text()?.contains(token)
+    pair.code
+}
+
+priv fn pair_state(token: str) -> http.TestRes needs { http.App } {
+    http.call_req(http.TestReq.get("/v1/hub/pair/status").bearer(token))
+}
+
+priv fn paired(cfg: Config, owner: str) -> Credentials needs { http.App, netffi.RawNet } fails { std.Malformed, std.json.Bad, netffi.Error } {
+    let session = claim(cfg, owner)
+    let token = "ichn_${netffi.random_hex(32)?}"
+    let code = start_pair(token)?
+    assert pair_state(token).status == 202
+    assert http.call_req(form_post("/pair", "code=$code", session).header("X-Forwarded-For", "192.0.2.1, 192.0.2.2")).status == 303
+    let state = pair_state(token).json<PairApproved>()?
+    assert state.owner == owner && state.status == "approved"
+    Credentials { node_id: state.node_id, node_token: token }
 }
 
 priv fn lease_for(node: Credentials, name: str, visibility: str) -> sync_protocol.SyncLease needs { http.App } fails { std.Malformed, std.json.Bad } {
@@ -15,7 +61,7 @@ priv fn lease_for(node: Credentials, name: str, visibility: str) -> sync_protoco
 }
 
 test "empty catalog, brand fallback, binary downloads and install" {
-    provide { std.sys.Host, netffi.RawNet } {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
         let d = std.r#test.TempDir.new()?
         defer d.close_quiet()
         let cfg = configure(d.path())?
@@ -41,59 +87,91 @@ test "empty catalog, brand fallback, binary downloads and install" {
     }
 }
 
-test "registration binds a hashed token to one owner and protects heartbeat, poll and leases" {
-    provide { std.sys.Host, netffi.RawNet } {
+test "home page waits for a busy catalog and connections start with a five second timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks, netffi.RawNet, netffi.TransportLive } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = configure(d.path())?
+        let writer = open_catalog(cfg.db)?
+        defer writer.close()
+        let _ = writer.exec("PRAGMA locking_mode=EXCLUSIVE")?
+        scope {
+            let page = fork { provide { HubApp(cfg.clone()) } { http.call(.Get, "/").status } }
+            std.sys.Clock.sleep(std.time.millis(75))
+            let released = try writer.exec("PRAGMA locking_mode=NORMAL")
+            let response = std.tasks.Task.join_ok(move page)
+            assert released.is_ok()
+            assert response == 200
+        }
+        let db = open_catalog(cfg.db)?
+        defer db.close()
+        let stmt = db.prepare("PRAGMA busy_timeout")?
+        let configured = try { stmt.step(mut db)? == .Row && stmt.column(0)? is .Int(5_000) }
+        match stmt.finish(mut db) {
+            .Closed => (),
+            .Failed(e) => fail e,
+            .WrongOwner(live) => {
+                bsqlite.internal.release_statement(move live)
+                fail bsqlite.Error.Usage
+            }
+        }
+        assert configured is .Ok(true)
+    }
+}
+
+test "pairing binds a hashed token to one owner and protects heartbeat, poll and leases" {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
         let d = std.r#test.TempDir.new()?
         defer d.close_quiet()
         let cfg = configure(d.path())?
         provide { HubApp(cfg.clone()) } {
-            let node = paired("example")?
+            let node = paired(cfg, "example")?
             let db = bsqlite.Database.open_rw(cfg.db)?
             defer db.close()
             let row = db.query_params("SELECT token_hash FROM hub_nodes WHERE node_id=?", [txt(node.node_id)])?
             assert field(row, 0) == netffi.sha256_hex(std.bytes.of_str(node.node_token))?
-            assert http.call(.Post, "/v1/hub/nodes/register", "", r#"{"owner":"example"}"#).status == 409
             assert http.call(.Get, "/v1/hub/nodes/poll").status == 401
             assert http.call(.Post, "/v1/hub/nodes/heartbeat").status == 401
             let hb = http.TestReq.post("/v1/hub/nodes/heartbeat").bearer(node.node_token).body_json(r#"{"machine_class":"linux","uptime_started_at":100,"share_presence":true}"#)
             assert http.call_req(hb).status == 200
             let seen = db.query_params("SELECT last_seen_at,uptime_started_at,machine_class,share_presence FROM hub_nodes", [])?
             assert number(seen, 0) > 0 && number(seen, 1) == 100 && field(seen, 2) == "linux" && number(seen, 3) == 1
-            let first = lease_for(node, "private", "private")?
+            let first = lease_for(node, "open", "public")?
             assert first.epoch == 1
-            let renewed = lease_for(node, "private", "private")?
+            let renewed = lease_for(node, "open", "public")?
             assert renewed.epoch == first.epoch && renewed.expires_at >= first.expires_at
             let _ = db.exec("UPDATE hub_repos SET lease_until=1")?
-            assert lease_for(node, "private", "private")?.epoch == 2
-            let other = paired("other")?
-            assert http.call_req(http.TestReq.post("/v1/sync/lease").bearer(other.node_token).body_json(r#"{"repo_id":"id-private"}"#)).status == 403
+            assert lease_for(node, "open", "public")?.epoch == 2
+            let other = paired(cfg, "other")?
+            assert http.call_req(http.TestReq.post("/v1/sync/lease").bearer(other.node_token).body_json(r#"{"repo_id":"id-open"}"#)).status == 403
         }
     }
 }
 
-test "registration rejects reserved hub owners" {
-    provide { std.sys.Host, netffi.RawNet } {
+test "handle claim rejects reserved hub owners" {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
         let d = std.r#test.TempDir.new()?
         defer d.close_quiet()
         let cfg = configure(d.path())?
         provide { HubApp(cfg.clone()) } {
+            let pending = cookie_header(cfg, "p|example@example.org|4102444800", 900, false).split(";")[0].clone()
             for owner in ["v1", "hub", "download", "install", "api", "healthz", "robots.txt", "favicon.svg",
-                          "og-image.jpg", "settings", "onboarding", "crs", "repos", "tokens", "ci", "Hub"] {
-                let req = http.TestReq.post("/v1/hub/nodes/register").json(Registration { owner: owner.clone() })
-                assert http.call_req(req).status == 400
+                          "og-image.jpg", "settings", "onboarding", "crs", "repos", "tokens", "ci", "Hub", "login", "logout", "auth", "pair", "account", "admin",
+                          "root", "support", "security", "about", "pricing", "docs", "status", "www", "ichor", "a", "x..y"] {
+                assert http.call_req(form_post("/login/handle", "handle=$owner", pending)).status == 400
             }
-            let _ = paired("hub-team")?
+            let _ = paired(cfg, "hub-team")?
         }
     }
 }
 
 test "leases require a safe repository id before registration or renewal" {
-    provide { std.sys.Host, netffi.RawNet } {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
         let d = std.r#test.TempDir.new()?
         defer d.close_quiet()
         let cfg = configure(d.path())?
         provide { HubApp(cfg.clone()) } {
-            let node = paired("team")?
+            let node = paired(cfg, "team")?
             let req = http.TestReq.post("/v1/sync/lease").bearer(node.node_token)
             for id in ["", "..", "a..b", "a/b", "a\\b", "a\x00b", "a\nb", "a\x1fb", "a\x7fb"] {
                 let input = LeaseRequest { repo_id: id.clone(), name: "open", visibility: "public" }
@@ -106,13 +184,13 @@ test "leases require a safe repository id before registration or renewal" {
 }
 
 test "staging validates ownership, sha256 and quotas and never exposes unpinned data" {
-    provide { std.sys.Host, netffi.RawNet } {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
         let d = std.r#test.TempDir.new()?
         defer d.close_quiet()
         let cfg = configure(d.path())?
         provide { HubApp(cfg.clone()) } {
-            let node = paired("origin")?
-            let other = paired("another")?
+            let node = paired(cfg, "origin")?
+            let other = paired(cfg, "another")?
             let lease = lease_for(node, "assets", "public")?
             let digest = netffi.sha256_hex(b"object")?
             let url = "/v1/sync/objects/$digest?repo_id=${lease.repo_id}&kind=lfs"
@@ -135,8 +213,13 @@ test "staging validates ownership, sha256 and quotas and never exposes unpinned 
 }
 
 priv fn publish_fixture(dir: str, node: Credentials, other: Credentials, visibility: str, name: str = "project") -> str
-    needs { http.App, std.sys.Fs, netffi.RawNet } fails { netffi.Error, std.Malformed, std.json.Bad, std.sys.IoError, forge.Error } {
-    let lease = lease_for(node, name, visibility)?
+    needs { http.App, std.sys.Fs, netffi.RawNet } fails { netffi.Error, std.Malformed, std.json.Bad, std.sys.IoError, forge.Error, bsqlite.Error } {
+    let lease = lease_for(node, name, "public")?
+    if visibility == "private" {
+        let db = bsqlite.Database.open_rw("$dir/hub.db")?
+        defer db.close()
+        let _ = db.exec_params("UPDATE hub_repos SET visibility='private' WHERE repo_id=?", [txt(lease.repo_id)])?
+    }
     let bare = "$dir/src.git"
     let chunks = "$dir/chunks"
     let init = netffi.exec_pipe(["git", "init", "--bare", "-b", "main", bare.clone()], [], "", b"")?
@@ -173,13 +256,13 @@ priv fn publish_fixture(dir: str, node: Credentials, other: Credentials, visibil
 }
 
 test "a 5 MB fork upload only consumes the uploading account quota" {
-    provide { std.sys.Host, netffi.RawNet } {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
         let d = std.r#test.TempDir.new()?
         defer d.close_quiet()
         let cfg = configure(d.path())?
         provide { HubApp(cfg.clone()) } {
-            let team = paired("team")?
-            let other = paired("other")?
+            let team = paired(cfg, "team")?
+            let other = paired(cfg, "other")?
             let _ = publish_fixture(d.path(), team, other, "public", "open")?
             let db = bsqlite.Database.open_rw(cfg.db)?
             defer db.close()
@@ -207,13 +290,13 @@ test "a 5 MB fork upload only consumes the uploading account quota" {
 }
 
 test "published private snapshots require owner access and reject every Git transport" {
-    provide { std.sys.Host, netffi.RawNet } {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
         let d = std.r#test.TempDir.new()?
         defer d.close_quiet()
         let cfg = configure(d.path())?
         provide { HubApp(cfg.clone()) } {
-            let node = paired("team")?
-            let other = paired("another")?
+            let node = paired(cfg, "team")?
+            let other = paired(cfg, "another")?
             let object_url = publish_fixture(d.path(), node, other, "private")?
             for route in ["/team/project", "/team/project?ref=main&path=README.md", object_url, "/v1/sync/repos/team/project/manifest"] {
                 assert http.call(.Get, route).status == 404
@@ -241,13 +324,13 @@ test "published private snapshots require owner access and reject every Git tran
 }
 
 test "offline public snapshot serves pages, immutable bytes and Git, then forks once to the paired node" {
-    provide { std.sys.Host, netffi.RawNet } {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
         let d = std.r#test.TempDir.new()?
         defer d.close_quiet()
         let cfg = configure(d.path())?
         provide { HubApp(cfg.clone()) } {
-            let node = paired("team")?
-            let target = paired("target")?
+            let node = paired(cfg, "team")?
+            let target = paired(cfg, "target")?
             let url = publish_fixture(d.path(), node, target, "public")?
             assert http.call_req(http.TestReq.get("/")).body_text()?.contains("href=\"/team/project\"")
             let page = http.call_req(http.TestReq.get("/team/project?ref=main"))
@@ -265,7 +348,7 @@ test "offline public snapshot serves pages, immutable bytes and Git, then forks 
             assert refs.status == 200 && refs.body_text()?.contains(snapshot.manifest.projection.head_oid)
             assert http.call(.Get, "/team/project.git/info/refs?service=git-receive-pack").status == 403
             assert http.call(.Post, "/team/project.git/git-receive-pack").status == 403
-            let hub = ichor_sync.HubStore.open_and_migrate(cfg.db, cfg.key)?
+            let hub = ichor_sync.HubStore.open(cfg.db, cfg.key)?
             defer hub.close()
             let before = hub.stored_bytes()?
             let request = http.TestReq.post("/hub/team/project/fork").bearer(target.node_token).body_json(r#"{"owner":"team","name":"project","repo":"team/project"}"#)
@@ -278,6 +361,9 @@ test "offline public snapshot serves pages, immutable bytes and Git, then forks 
             assert http.call_req(poll.clone().bearer(node.node_token)).body_text()? == "[]"
             let events = http.call_req(poll.clone().bearer(target.node_token)).json<Vec<sync_protocol.OutboundEnvelope>>()?
             assert events.len() == 1 && events[0].verb is .ForkRequested && events[0].id == intent.id
+            assert http.call_req(poll.clone().bearer(target.node_token)).json<Vec<sync_protocol.OutboundEnvelope>>()?.len() == 1
+            let ack = http.TestReq.post("/v1/hub/nodes/ack").bearer(target.node_token).json(AckInput { event_id: intent.id.clone(), status: "conflict" })
+            assert http.call_req(ack).status == 200
             assert http.call_req(poll.clone().bearer(target.node_token)).body_text()? == "[]"
             assert hub.pinned_path(events[0].repo_id, digest)? == hub.pinned_path(snapshot.manifest.repo_id, digest)?
             assert http.call(.Get, "/target/project").status == 200
@@ -288,7 +374,7 @@ test "offline public snapshot serves pages, immutable bytes and Git, then forks 
 }
 
 test "release download upload requires admin token, rejects unknown names and serves persisted bytes" {
-    provide { std.sys.Host, netffi.RawNet } {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
         let d = std.r#test.TempDir.new()?
         defer d.close_quiet()
         let base_cfg = configure(d.path())?
@@ -305,6 +391,518 @@ test "release download upload requires admin token, rejects unknown names and se
             let dl = http.call_req(http.TestReq.get("/download/Ichor.dmg"))
             assert dl.status == 200 && dl.body_text()? == "FAKE-DMG-BYTES"
             assert dl.header("content-type") == .Some("application/x-apple-diskimage")
+        }
+    }
+}
+
+test "anonymous node registration is closed" {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        provide { HubApp(configure(d.path())?) } {
+            assert http.call_req(http.TestReq.post("/v1/hub/nodes/register").body_json(r#"{"owner":"example"}"#)).status == 404
+        }
+    }
+}
+
+priv fn provider_server(root: str) -> std.sys.PipeChild needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_stdin(std.sys.Command {
+        program: "/usr/bin/env", cwd: root.clone(), stdout: .Capture, stderr: .Inherit, timeout_ns: 30_000_000_000,
+        args: ["python3", "-c", """
+import base64, hashlib, hmac, json, re, signal
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def reply(self, body, status=200):
+        self.send_response(status)
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
+    def do_GET(self):
+        url = urlsplit(self.path)
+        if url.path == '/login/oauth/authorize':
+            q = parse_qs(url.query)
+            assert q['client_id'] == ['fixture'] and 'scope' not in q
+            assert q['redirect_uri'] == ['https://ichor.run/auth/github/callback']
+            assert q['code_challenge_method'] == ['S256'] and len(q['state'][0]) == 32
+            self.server.challenge = q['code_challenge'][0]
+            return self.reply({})
+        assert url.path == '/user' and self.headers['Authorization'] == 'Bearer fixture-token'
+        assert self.headers['User-Agent'] == 'Ichor/1.0'
+        uid, login = {'one': (51, 'Admin'), 'repeat': (51, 'Changed'), 'two': (52, 'Admin'),
+                      'emu': (53, 'A' * 38 + '_example'), 'legacy': (54, 'Hana') }[self.server.code]
+        self.reply({'id':uid, 'login':login, 'other':True})
+    def do_POST(self):
+        raw = self.rfile.read(int(self.headers['Content-Length']))
+        assert self.headers['User-Agent'] == 'Ichor/1.0'
+        if self.path == '/login/oauth/access_token':
+            assert self.headers['Accept'] == 'application/json'
+            q = parse_qs(raw.decode())
+            assert q['client_id'] == ['fixture'] and q['client_secret'] == ['test+&']
+            assert q['redirect_uri'] == ['https://ichor.run/auth/github/callback']
+            verifier = q['code_verifier'][0].encode()
+            assert len(verifier) == 64
+            assert base64.urlsafe_b64encode(hashlib.sha256(verifier).digest()).decode().rstrip('=') == self.server.challenge
+            self.server.code = q['code'][0]
+            return self.reply({'access_token':'fixture-token', 'scope':''})
+        assert self.path == '/v2/email/outbound-emails'
+        assert self.headers['Content-Type'] == 'application/json'
+        host = self.headers['Host']
+        assert host == '127.0.0.1:' + str(self.server.server_port)
+        date = self.headers['X-Amz-Date']
+        assert re.fullmatch('[0-9]{8}T[0-9]{6}Z', date)
+        assert self.headers['X-Amz-Security-Token'] == 'temporary'
+        scope = date[:8] + '/us-east-1/ses/aws4_request'
+        names = 'host;x-amz-date;x-amz-security-token'
+        headers = ['host:' + host, 'x-amz-date:' + date, 'x-amz-security-token:temporary']
+        canonical = chr(10).join(['POST', self.path, '', *headers, '', names, hashlib.sha256(raw).hexdigest()])
+        message = chr(10).join(['AWS4-HMAC-SHA256', date, scope, hashlib.sha256(canonical.encode()).hexdigest()])
+        key = b'AWS4test-secret'
+        for part in scope.split('/'):
+            key = hmac.digest(key, part.encode(), 'sha256')
+        signature = hmac.digest(key, message.encode(), 'sha256').hex()
+        assert self.headers['Authorization'] == f'AWS4-HMAC-SHA256 Credential=test-key/{scope}, SignedHeaders={names}, Signature={signature}'
+        data = json.loads(raw)
+        assert data['FromEmailAddress'] == 'Ichor <auth@ichor.run>'
+        with Path('attempts').open('a') as out:
+            out.write('x')
+        if data['Destination']['ToAddresses'] == ['fail@example.org']:
+            return self.reply({}, 503)
+        assert data['Destination']['ToAddresses'] == ['dev+test@example.org']
+        mail = data['Content']['Simple']
+        code = re.fullmatch('Your ichor.run sign-in code: ([0-9]{6})', mail['Subject']['Data'])[1]
+        text = mail['Body']['Text']
+        assert text['Charset'] == mail['Subject']['Charset'] == 'UTF-8'
+        assert code in text['Data'] and '10 minutes' in text['Data']
+        with Path('codes').open('a') as out:
+            out.write(code)
+        self.reply({}, 202)
+signal.alarm(30)
+server = HTTPServer(('127.0.0.1', 0), Handler)
+print(server.server_port, flush=True)
+server.serve_forever()
+"""],
+    })?
+}
+
+test "email sign-in rejects delimiters, whitespace and controls before sending" {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        provide { HubApp(configure(d.path())?) } {
+            for invalid in ["%3C", "%3E", "%22", "%2C", "%3B", "%20", "%09", "%0A", "%7F", "%C2%85", "%C2%A0"] {
+                assert http.call_req(form_post("/login/email", "email=test${invalid}box@example.org")).status == 400
+            }
+        }
+    }
+}
+
+test "SES v2 signs real HTTP, enforces cooldown and attempts, then claims and signs in" {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = configure(d.path())?
+        let server = provider_server(d.path())?
+        defer server.abort()
+        let port = std.bytes.Bytes.new()
+        assert server.read_within(mut port, 5_000_000_000)? > 0
+        cfg.public_url = "http://127.0.0.1:8080"
+        cfg.ses_endpoint = "http://127.0.0.1:${port.to_str()?.trim()}/"
+        cfg.ses_access_key = "test-key"
+        cfg.ses_secret_key = "test-secret"
+        cfg.ses_session_token = "temporary"
+        let db = bsqlite.Database.open_rw(cfg.db)?
+        defer db.close()
+        let codes = d.join("codes")?
+        let attempts = d.join("attempts")?
+        let age_code = "UPDATE hub_login_codes SET created_at=created_at-60 WHERE email='dev+test@example.org'"
+        provide { HubApp(cfg.clone()) } {
+            let fields = "email=Dev%2BTest%40example.org&next=%2Fpair"
+            let send = form_post("/login/email", fields)
+            assert http.call_req(form_post("/login/email", "email=a%0D%0A@example.org")).status == 400
+            let failed = form_post("/login/email", "email=fail@example.org")
+            assert http.call_req(failed).status == 503
+            assert http.call_req(failed).status == 429
+            assert std.sys.Fs.read_text(attempts)? == "x"
+            let failure = db.query_params("SELECT code_hash,attempts FROM hub_login_codes WHERE email='fail@example.org'", [])?
+            assert field(failure, 0).is_empty() && number(failure, 1) == 5
+            let _ = db.exec("UPDATE hub_login_codes SET created_at=created_at-60 WHERE email='fail@example.org'")?
+            assert http.call_req(failed).status == 503
+            assert std.sys.Fs.read_text(attempts)? == "xx"
+            let sent = http.call_req(send)
+            assert sent.status == 200 && sent.body_text()?.contains("/login/verify")
+            let first = std.sys.Fs.read_text(codes)?
+            assert first.len() == 6 && !sent.body_text()?.replace("placeholder=\"123456\"", "").contains(first)
+            let stored = db.query_params("SELECT code_hash,created_at,expires_at FROM hub_login_codes WHERE email='dev+test@example.org'", [])?
+            assert field(stored, 0) == netffi.hex_encode(std.crypto.sha256(std.bytes.of_str("dev+test@example.org:$first")))
+            assert number(stored, 2) - number(stored, 1) == 600
+            let wait = http.call_req(send)
+            assert wait.status == 429 && wait.body_text()?.contains("wait")
+            assert std.sys.Fs.read_text(codes)? == first
+            let wrong = if first == "123456" { "234567" } else { "123456" }
+            for i in 1..=5i64 {
+                let rejected = http.call_req(form_post("/login/verify", "$fields&code=$wrong"))
+                assert rejected.status == 400 && !rejected.has_header("set-cookie")
+                let rows = db.query_params("SELECT attempts,code_hash,created_at FROM hub_login_codes WHERE email='dev+test@example.org'", [])?
+                assert number(rows, 0) == i && number(rows, 2) == number(stored, 1)
+                if i == 5 { assert field(rows, 1).is_empty() }
+            }
+            assert http.call_req(form_post("/login/verify", "$fields&code=$first")).status == 400
+            let locked = http.call_req(send)
+            assert locked.status == 429 && locked.body_text()?.contains("Please wait a minute before requesting another code.")
+            assert std.sys.Fs.read_text(codes)? == first && std.sys.Fs.read_text(attempts)? == "xxx"
+            let _ = db.exec(age_code)?
+            assert http.call_req(send).status == 200
+            let code = std.sys.Fs.read_text(codes)?[6..12].clone()
+            let verify = form_post("/login/verify", "$fields&code=$code")
+            let checked = http.call_req(verify)
+            let pending = cookie_from(checked, "ichor_hub_session")
+            assert checked.status == 200 && checked.body_text()?.contains("/login/handle")
+            assert (checked.header("set-cookie") ?? "").contains("Max-Age=900")
+            assert http.call_req(verify).status == 400
+            assert http.call_req(send).status == 429 && std.sys.Fs.read_text(attempts)? == "xxxx"
+            let _ = db.exec(age_code)?
+            assert http.call_req(http.TestReq.get("/account").header("Cookie", pending)).status == 303
+            assert http.call_req(http.TestReq.get("/login?step=handle").header("Cookie", pending)).body_text()?.contains("/login/handle")
+            let _ = claim(cfg, "taken")
+            assert http.call_req(form_post("/login/handle", "handle=Taken", pending)).body_text()?.contains("already taken")
+            let login = http.call_req(form_post("/login/handle", "handle=Dev&next=%2Fpair", pending))
+            assert login.status == 303 && login.header("location") == .Some("/pair")
+            let cookie = login.header("set-cookie") ?? ""
+            assert cookie.contains("Max-Age=2592000") && cookie.contains("HttpOnly; SameSite=Lax; Path=/") && !cookie.contains("Secure")
+            let session = cookie_from(login, "ichor_hub_session")
+            let account = http.call_req(http.TestReq.get("/account").header("Cookie", session))
+            assert account.status == 200 && account.body_text()?.contains("dev+test@example.org")
+            assert account.header("cache-control") == .Some(PRIVATE)
+            assert http.call_req(send).status == 200
+            let again = std.sys.Fs.read_text(codes)?[12..18].clone()
+            let res = http.call_req(form_post("/login/verify", "$fields&code=$again"))
+            assert res.status == 303 && res.header("location") == .Some("/pair")
+        }
+    }
+}
+
+priv fn seed_legacy_hub(file: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(file)?
+    defer db.close()
+    let _ = db.exec("""
+CREATE TABLE hub_nodes(node_id TEXT PRIMARY KEY, owner TEXT, display_name TEXT, machine_class TEXT,
+    token_hash TEXT, last_seen_at INTEGER DEFAULT 0);
+CREATE TABLE hub_repos(repo_id TEXT PRIMARY KEY, owner TEXT, name TEXT, visibility TEXT, home_node_id TEXT,
+    pool_id TEXT, current_epoch INTEGER DEFAULT 1, lease_until INTEGER DEFAULT 0, UNIQUE(owner,name));
+INSERT INTO hub_repos(repo_id,owner,name,visibility,home_node_id,pool_id) VALUES('legacy','HaNa','demo','public','old','legacy');
+""")?
+    let hash = netffi.hex_encode(std.crypto.sha256(std.bytes.of_str("legacy-token")))
+    let _ = db.exec_params("INSERT INTO hub_nodes(node_id,owner,display_name,machine_class,token_hash) VALUES('n','IvAn','old','linux',?)", [txt(hash)])?
+}
+
+test "pre-auth repository and node owners remain reserved and legacy tokens cannot poll or lease" {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        seed_legacy_hub(d.join("hub.db")?)?
+        let cfg = configure(d.path())?
+        let db = bsqlite.Database.open_rw(cfg.db)?
+        defer db.close()
+        provide { HubApp(cfg.clone()) } {
+            let pending = cookie_header(cfg, "p|new@example.org|4102444800", 900, false).split(";")[0].clone()
+            for owner in ["hana", "ivan"] {
+                assert http.call_req(form_post("/login/handle", "handle=$owner", pending)).status == 409
+            }
+            assert db.query_params("SELECT account_id FROM hub_accounts", [])?.is_empty()
+            let poll = http.TestReq.get("/v1/hub/nodes/poll").bearer("legacy-token")
+            let lease = http.TestReq.post("/v1/sync/lease").bearer("legacy-token").json(LeaseRequest {
+                repo_id: "new", name: "new", visibility: "public",
+            })
+            assert number(db.query_params("SELECT revoked_at FROM hub_nodes WHERE node_id='n'", [])?, 0) == 1
+            assert http.call_req(poll).status == 401 && http.call_req(lease).status == 401
+            let _ = db.exec("UPDATE hub_nodes SET revoked_at=NULL")?
+            assert http.call_req(poll).status == 401 && http.call_req(lease).status == 401
+            let _ = db.exec("UPDATE hub_nodes SET account_id='missing'")?
+            assert http.call_req(poll).status == 401
+        }
+    }
+}
+
+test "GitHub loopback checks PKCE, numeric id reuse, reserved handles, collisions and enterprise logins" {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        seed_legacy_hub(d.join("hub.db")?)?
+        let cfg = configure(d.path())?
+        let server = provider_server(d.path())?
+        defer server.abort()
+        let port = std.bytes.Bytes.new()
+        assert server.read_within(mut port, 5_000_000_000)? > 0
+        cfg.github_auth_url = "http://127.0.0.1:${port.to_str()?.trim()}"
+        cfg.github_api_url = cfg.github_auth_url.clone()
+        cfg.github_client_id = "fixture"
+        cfg.github_client_secret = "test+&"
+        let db = bsqlite.Database.open_rw(cfg.db)?
+        defer db.close()
+        provide { HubApp(cfg.clone()) } {
+            for code in ["one", "repeat", "two", "emu", "legacy"] {
+                let start = http.call_req(http.TestReq.get("/auth/github?next=%2Fpair%3Fcode%3DABCD-EFGH"))
+                assert start.status == 302 && start.header("cache-control") == .Some(PRIVATE)
+                let location = start.headers_all("location")[0].clone()
+                assert location.starts_with("${cfg.github_auth_url}/login/oauth/authorize?")
+                assert netffi.Transport.request("GET", location, "", "", 5000)?.status == 200
+                let state = http.Form.get_cloned(http.Form.parse(location.split("?")[1]), "state") ?? ""
+                let oauth = cookie_from(start, "__Host-ichor_oauth")
+                let bad = http.call_req(http.TestReq.get("/auth/github/callback?code=$code&state=wrong").header("Cookie", oauth))
+                assert bad.status == 400 && (bad.header("set-cookie") ?? "").contains("Max-Age=0")
+                let callback = http.TestReq.get("/auth/github/callback?code=$code&state=$state").header("Cookie", oauth)
+                let res = http.call_req(callback)
+                assert res.status == 303 && res.header("location") == .Some("/pair?code=ABCD-EFGH")
+                assert res.headers_all("set-cookie").len() == 2
+                let session = cookie_from(res, "__Host-ichor")
+                let account = http.call_req(http.TestReq.get("/account").header("Cookie", session))
+                assert account.status == 200 && account.body_text()?.contains("GitHub linked")
+                assert !account.body_text()?.contains("fixture-token")
+                if code == "one" || code == "repeat" { assert account.body_text()?.contains("@admin-2") }
+                if code == "two" { assert account.body_text()?.contains("@admin-3") }
+                if code == "legacy" { assert account.body_text()?.contains("@hana-2") }
+            }
+            let identities = db.query_params("SELECT github_id,handle FROM hub_accounts ORDER BY github_id", [])?
+            assert identities.len() == 4 && number(identities, 0) == 51 && number(identities, 0, 2) == 53
+            assert field(identities, 1, 2).len() <= 39
+        }
+    }
+}
+
+test "browser requests enforce origin, local redirects, expiry, disabled accounts and logout" {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = configure(d.path())?
+        let db = bsqlite.Database.open_rw(cfg.db)?
+        defer db.close()
+        provide { HubApp(cfg.clone()) } {
+            let session = claim(cfg, "example")
+            let account = http.TestReq.get("/account").header("Cookie", session)
+            let id = field(db.query_params("SELECT account_id FROM hub_accounts", [])?, 0)
+            let expired = cookie_header(cfg, "a|$id|example|1|1", 30, false)
+            for bad in [expired, "${session}0", ""] {
+                let res = http.call_req(http.TestReq.get("/account").header("Cookie", bad))
+                assert res.status == 303 && res.header("location") == .Some("/login?next=%2Faccount")
+            }
+            for next in ["https://example.org", "//example.org", "/\\bad", "/a|b", "/a\nb", "/a\x7fb"] {
+                let res = http.call_req(http.TestReq.get("/login?next=${providers.url_encode(next)}").header("Cookie", session))
+                assert res.header("location") == .Some("/account")
+            }
+            for route in ["/login/email", "/login/verify", "/login/handle", "/pair", "/logout", "/account/logout-all",
+                          "/account/nodes/abc/revoke", "/hub/team/project/fork"] {
+                let request = http.TestReq.post(route).header("Cookie", session)
+                    .header("Content-Type", "application/x-www-form-urlencoded").body_text("target_name=copy")
+                assert http.call_req(request).status == 403
+                let cross = http.call_req(request.clone().header("Origin", "https://ichor.run.example.org"))
+                assert cross.status == 403 && cross.header("cache-control") == .Some(PRIVATE)
+            }
+            let out = http.call_req(http.TestReq.post("/logout").header("Origin", cfg.public_url).header("Cookie", session))
+            assert out.status == 303 && out.header("location") == .Some("/")
+            assert (out.header("set-cookie") ?? "").contains("Max-Age=0") && (out.header("set-cookie") ?? "").contains("; Secure")
+            let _ = db.exec("UPDATE hub_accounts SET disabled_at=0")?
+            assert http.call_req(account).status == 303
+            let _ = db.exec("UPDATE hub_accounts SET disabled_at=NULL")?
+            assert http.call_req(account).status == 200
+            let all = http.call_req(form_post("/account/logout-all", "", session))
+            assert all.status == 303 && all.header("location") == .Some("/login")
+            assert http.call_req(account).status == 303
+        }
+    }
+}
+
+test "pairing with another account's node id creates a new node and preserves the original token" {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = configure(d.path())?
+        let db = bsqlite.Database.open_rw(cfg.db)?
+        defer db.close()
+        provide { HubApp(cfg.clone()) } {
+            let first = paired(cfg, "first")?
+            let session = claim(cfg, "second")
+            let token = "ichn_${netffi.random_hex(32)?}"
+            let code = start_pair(token, first.node_id)?
+            assert http.call_req(form_post("/pair", "code=$code&confirm_remote=1", session)).status == 303
+            let second = pair_state(token).json<PairApproved>()?
+            assert second.owner == "second" && second.node_id != first.node_id
+            assert pair_state(first.node_token).json<PairApproved>()?.node_id == first.node_id
+            let row = db.query_params("SELECT token_hash FROM hub_nodes WHERE node_id=?", [txt(first.node_id)])?
+            assert field(row, 0) == netffi.hex_encode(std.crypto.sha256(std.bytes.of_str(first.node_token)))
+        }
+    }
+}
+
+test "pairing requires confirmation across networks and revocation blocks every node write" {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = configure(d.path())?
+        let db = bsqlite.Database.open_rw(cfg.db)?
+        defer db.close()
+        provide { HubApp(cfg.clone()) } {
+            let session = claim(cfg, "example")
+            let token = "ichn_${netffi.random_hex(32)?}"
+            let code = start_pair(token)?
+            let url = "/pair?code=${std.text.ascii_lower_str(code)}&return_app=1"
+            let get = http.TestReq.get(url)
+            assert (http.call_req(get).header("location") ?? "") == "/login?next=${providers.url_encode(url)}"
+            let page = get.clone().header("Cookie", session)
+            let local = http.call_req(page.clone().header("CF-Connecting-IP", "192.0.2.1"))
+            assert local.body_text()?.contains("Requested from this network") && !local.body_text()?.contains("confirm_remote")
+            let remote = http.call_req(page.clone().header("CF-Connecting-IP", "192.0.2.3"))
+            assert remote.body_text()?.contains("confirm_remote") && remote.body_text()?.contains("Laptop")
+            assert pair_state(token).status == 202
+            let data = "code=$code&return_app=1"
+            let denied = http.call_req(form_post("/pair", data, session).header("CF-Connecting-IP", "192.0.2.3"))
+            assert denied.body_text()?.contains("Confirm that you started")
+            assert pair_state(token).status == 202
+            let paired = http.call_req(form_post("/pair", "$data&confirm_remote=1", session).header("CF-Connecting-IP", "192.0.2.3"))
+            assert paired.status == 303 && paired.header("location") == .Some("/account?paired=1")
+            assert http.call_req(page).body_text()?.contains("not found or expired")
+            let approved = pair_state(token)
+            assert approved.status == 200
+            let node = approved.json<PairApproved>()?
+            assert node.owner == "example" && node.status == "approved"
+            let poll = http.TestReq.get("/v1/hub/nodes/poll").bearer(token)
+            let lease = http.TestReq.post("/v1/sync/lease").bearer(token).body_json(r#"{"repo_id":"closed","name":"closed","visibility":"private"}"#)
+            let closed = http.call_req(lease)
+            assert closed.status == 403
+            let error = closed.json<Map<str, str>>()?
+            assert error.lookup("error") == .Some("private_sync_unavailable") && error.lookup("message") == .Some("Private sync is coming soon.")
+            let _ = db.exec("UPDATE hub_accounts SET disabled_at=1")?
+            assert http.call_req(poll).status == 401
+            let _ = db.exec("UPDATE hub_accounts SET disabled_at=NULL")?
+            let revoke = "/account/nodes/${node.node_id}/revoke"
+            let other = claim(cfg, "other")
+            assert http.call_req(form_post(revoke, "", other)).status == 303
+            assert http.call_req(poll).status == 200
+            assert http.call_req(form_post(revoke, "", session)).status == 303
+            assert pair_state(token).status == 404
+            assert http.call_req(poll).status == 401
+            assert http.call_req(lease).status == 401
+            assert http.call_req(http.TestReq.post("/v1/sync/commit").bearer(token)).status == 401
+            let second = "ichn_${netffi.random_hex(32)?}"
+            let next = start_pair(second, node.node_id)?
+            let _ = db.exec("UPDATE hub_pairs SET expires_at=1")?
+            assert pair_state(second).status == 404
+            assert http.call_req(form_post("/pair", "code=$next&confirm_remote=1", other)).body_text()?.contains("not found or expired")
+        }
+    }
+}
+
+test "browser caps waiting forks and pairing succeeds with partial delivery under quota" {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = configure(d.path())?
+        let db = bsqlite.Database.open_rw(cfg.db)?
+        defer db.close()
+        provide { HubApp(cfg.clone()) } {
+            let source = paired(cfg, "team")?
+            let other = paired(cfg, "other")?
+            let _ = publish_fixture(d.path(), source, other, "public")?
+            let session = claim(cfg, "mobile")
+            let route = "/hub/team/project/fork"
+            for i in 0..20 {
+                assert http.call_req(form_post(route, "target_name=copy-$i", session)).status == 303
+            }
+            let full = http.call_req(form_post(route, "target_name=extra", session))
+            assert full.status == 409 && full.body_text()?.contains("20 waiting forks")
+            let _ = db.exec("INSERT INTO hub_account_quotas(owner,sync_per_minute) VALUES('mobile',1)")?
+            let token = "ichn_${netffi.random_hex(32)?}"
+            let code = start_pair(token)?
+            assert http.call_req(form_post("/pair", "code=$code&confirm_remote=1", session)).status == 303
+            assert pair_state(token).status == 200
+            let poll = http.call_req(http.TestReq.get("/v1/hub/nodes/poll").bearer(token))
+            assert poll.json<Vec<sync_protocol.OutboundEnvelope>>()?.len() == 1
+            assert db.query_params("SELECT id FROM hub_fork_intents WHERE status='waiting'", [])?.len() == 19
+            assert db.query_params("SELECT repo_id FROM hub_repos WHERE owner='mobile'", [])?.len() == 1
+        }
+    }
+}
+
+test "phone forks flush on pairing, survive re-pair, repeat until ack and allow browser retries" {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = configure(d.path())?
+        let db = bsqlite.Database.open_rw(cfg.db)?
+        defer db.close()
+        provide { HubApp(cfg.clone()) } {
+            let source = paired(cfg, "team")?
+            let other = paired(cfg, "other")?
+            let _ = publish_fixture(d.path(), source, other, "public")?
+            let session = claim(cfg, "mobile")
+            let _ = db.exec("BEGIN IMMEDIATE")?
+            for url in ["/", "/team/project"] {
+                let res = http.call_req(http.TestReq.get(url).header("Cookie", session))
+                assert res.status == 200 && res.header("cache-control") == .Some(PUBLIC_PAGE)
+                assert !res.has_header("set-cookie")
+            }
+            let _ = db.exec("ROLLBACK")?
+            let fork = "/hub/team/project/fork"
+            assert http.call_req(form_post(fork, "")).header("location") == .Some(fork)
+            assert (http.call_req(http.TestReq.get(fork)).header("location") ?? "") == "/login?next=$fork"
+            let confirm = http.call_req(http.TestReq.get(fork).header("Cookie", session))
+            assert confirm.status == 200 && confirm.header("cache-control") == .Some(PRIVATE)
+            assert confirm.body_text()?.contains("Save fork for my first machine")
+            let submit = form_post(fork, "target_name=copy", session)
+            assert http.call_req(submit).header("location") == .Some("/account")
+            assert http.call_req(submit).header("location") == .Some("/account")
+            let saved = db.query_params("SELECT id,status FROM hub_fork_intents", [])?
+            assert saved.len() == 1 && field(saved, 1) == "waiting"
+            let account = http.call_req(http.TestReq.get("/account").header("Cookie", session))
+            assert account.body_text()?.contains("mobile/copy")
+            let token = "ichn_${netffi.random_hex(32)?}"
+            let code = start_pair(token)?
+            assert http.call_req(form_post("/pair", "code=$code", session).header("CF-Connecting-IP", "192.0.2.1")).status == 303
+            let node = pair_state(token).json<PairApproved>()?
+            let poll = http.TestReq.get("/v1/hub/nodes/poll")
+            let first = http.call_req(poll.clone().bearer(token)).json<Vec<sync_protocol.OutboundEnvelope>>()?
+            assert first.len() == 1 && first[0].id == field(saved, 0)
+            let rotated = "ichn_${netffi.random_hex(32)?}"
+            let next = start_pair(rotated, node.node_id)?
+            assert http.call_req(form_post("/pair", "code=$next&confirm_remote=1", session)).status == 303
+            assert pair_state(rotated).json<PairApproved>()?.node_id == node.node_id
+            assert http.call_req(poll.clone().bearer(token)).status == 401
+            let retry = poll.clone().bearer(rotated)
+            let ack = http.TestReq.post("/v1/hub/nodes/ack")
+            let event = AckInput { event_id: first[0].id.clone() }
+            assert http.call_req(ack.clone().bearer(other.node_token).json(event)).status == 200
+            assert http.call_req(ack.clone().bearer(rotated).body_json(r#"{"event_id":"x","status":"bad"}"#)).status == 400
+            for _ in 0..2 {
+                let peek = http.call_req(retry).json<Vec<sync_protocol.OutboundEnvelope>>()?
+                assert peek.len() == 1 && peek[0].id == event.event_id
+            }
+            assert http.call_req(ack.clone().bearer(rotated).body_json("{\"event_id\":\"${event.event_id}\"}")).status == 200
+            assert http.call_req(retry).body_text()? == "[]"
+            assert field(db.query_params("SELECT status FROM hub_fork_intents", [])?, 0) == "applied"
+            assert http.call_req(submit).header("location") == .Some("/mobile/copy")
+            let _ = lease_for(Credentials { node_id: node.node_id.clone(), node_token: rotated.clone() }, "taken", "public")?
+            let conflict = http.call_req(form_post(fork, "target_name=taken", session))
+            assert conflict.status == 409 && conflict.body_text()?.contains("already taken")
+            assert conflict.body_text()?.contains("value=\"taken\"") && conflict.body_text()?.contains("action=\"$fork\"")
+            assert http.call_req(form_post(fork, "target_name=second&target_node_id=${source.node_id}", session)).status == 403
+            for _ in 0..2 {
+                let result = http.call_req(form_post(fork, "target_name=second", session))
+                assert result.status == 303 && result.header("location") == .Some("/mobile/second")
+            }
+            assert db.query_params("SELECT id FROM hub_outbound_queue", [])?.len() == 1
+            let _ = db.exec("UPDATE hub_nodes SET last_seen_at=1")?
+            assert http.call_req(retry).status == 200
+            let seen = "SELECT last_seen_at FROM hub_nodes WHERE owner='mobile'"
+            let refreshed = number(db.query_params(seen, [])?, 0)
+            assert refreshed > 1
+            let _ = db.exec("UPDATE hub_nodes SET last_seen_at=last_seen_at-120")?
+            assert http.call_req(retry).status == 200
+            assert number(db.query_params(seen, [])?, 0) == refreshed - 120
+            let _ = db.exec("BEGIN IMMEDIATE")?
+            assert http.call_req(retry).status == 200
+            let _ = db.exec("ROLLBACK")?
         }
     }
 }

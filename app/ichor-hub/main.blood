@@ -9,6 +9,16 @@ priv struct Config {
     dmg_url: str = ""
     admin_token: str = ""
     public_url: str = "https://ichor.run"
+    ses_access_key: str = ""
+    ses_secret_key: str = ""
+    ses_session_token: str = ""
+    ses_region: str = "us-east-1"
+    ses_from: str = "Ichor <auth@ichor.run>"
+    ses_endpoint: str = ""
+    github_client_id: str = ""
+    github_client_secret: str = ""
+    github_auth_url: str = "https://github.com"
+    github_api_url: str = "https://api.github.com"
 }
 
 priv fn env(name: str, fallback: str) -> str needs { std.sys.Env } {
@@ -28,7 +38,7 @@ priv fn signing_key(root: str) -> str needs { std.sys.Fs, netffi.RawNet } fails 
     key
 }
 
-priv fn configure(dir: str) -> Config needs { std.sys.Fs, netffi.RawNet } fails { forge.Error, netffi.Error, std.sys.IoError, std.Malformed } {
+priv fn configure(dir: str) -> Config needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { forge.Error, netffi.Error, std.sys.IoError, std.Malformed } {
     std.sys.Fs.make_dir_all(dir)?
     let root = std.sys.Fs.resolve(dir)?
     let db = "$root/hub.db"
@@ -41,8 +51,16 @@ priv fn configure(dir: str) -> Config needs { std.sys.Fs, netffi.RawNet } fails 
     Config { root: root.clone(), db, key, downloads: "$root/downloads" }
 }
 
+priv layer AuthWorker(cfg: Config): http.WorkerHandler needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        provide { netffi.TransportLive, HubApp(cfg.clone()) } {
+            http.Outcome.Reply(http.App.handle(mut req))
+        }
+    }
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, netffi.RawNet } {
+    provide { std.sys.Host, std.tasks.PoolTasks, netffi.RawNet, netffi.TransportLive } {
         let port = std.num.parse_u64(env("PORT", "8080")) ?? return 1
         if port == 0 || port > 65535 { return 1 }
         let cfg = configure(env("ICHOR_HUB_DATA_DIR", "./ichor-hub-data")) ?? {
@@ -55,15 +73,40 @@ pub fn main() -> u8 {
         cfg.admin_token = env("ICHOR_HUB_ADMIN_TOKEN", "")
         let url = env("ICHOR_HUB_PUBLIC_URL", cfg.public_url)
         cfg.public_url = url.strip_suffix("/") ?? url
-        let opts = http.ServeOptions {
+        cfg.ses_access_key = env("ICHOR_SES_ACCESS_KEY_ID", env("AWS_ACCESS_KEY_ID", ""))
+        cfg.ses_secret_key = env("ICHOR_SES_SECRET_ACCESS_KEY", env("AWS_SECRET_ACCESS_KEY", ""))
+        cfg.ses_session_token = env("ICHOR_SES_SESSION_TOKEN", env("AWS_SESSION_TOKEN", ""))
+        cfg.ses_region = env("ICHOR_SES_REGION", env("AWS_REGION", cfg.ses_region))
+        cfg.ses_from = env("ICHOR_SES_FROM", cfg.ses_from)
+        cfg.ses_endpoint = env("ICHOR_SES_ENDPOINT", "")
+        cfg.github_client_id = env("ICHOR_GITHUB_CLIENT_ID", "")
+        cfg.github_client_secret = env("ICHOR_GITHUB_CLIENT_SECRET", "")
+        let auth_url = env("ICHOR_GITHUB_AUTH_URL", cfg.github_auth_url)
+        let api_url = env("ICHOR_GITHUB_API_URL", cfg.github_api_url)
+        cfg.github_auth_url = auth_url.strip_suffix("/") ?? auth_url
+        cfg.github_api_url = api_url.strip_suffix("/") ?? api_url
+        let opts = http.ServerConfig {
+            port: port.to_u16(),
             addr: if env("ICHOR_HUB_LOOPBACK", "0") == "1" { http.LOOPBACK } else { http.ANY_ADDR },
             config: http.Config { max_body: 104_857_600, idle_ms: 120_000, write_ms: 600_000 },
         }
-        provide { HubApp(cfg) } {
-            std.sys.Stdio.eprintln("ichor-hub listening on port $port")
-            let result: Option<()> = try http.serve_with(port.to_u16(), opts) { _ => http.TickAction.Continue }
-            if result.is_none() { return 1 }
+        let pool = http.WorkerPool.new(http.WorkerConfig {}) ?? return 1
+        defer pool.release()
+        let result: Option<()> = try {
+            let (server, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(move opts)?
+            defer handle.release()
+            provide { AuthWorker(cfg.clone()), http.SseHub.None } {
+                scope {
+                    let workers = fork { pool.run() }
+                    defer { std.tasks.Task.join_ok(move workers) }
+                    defer pool.close()
+                    provide { HubApp(cfg), http.Exchange.FromApp, http.Ticker.None, http.WorkerLane.FromPool(pool), http.PipeLane.None } {
+                        std.sys.Stdio.eprintln("ichor-hub listening on port $port")
+                        server.run()?
+                    }
+                }
+            }
         }
-        0
+        if result.is_none() { 1 } else { 0 }
     }
 }

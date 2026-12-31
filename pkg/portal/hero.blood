@@ -1,6 +1,7 @@
 namespace portal
 
-const HERO_CSS: str = """
+/// Colors, type, buttons, top bar and footer shared by every dark ichor.run page.
+const SITE_CSS: str = """
 :root{color-scheme:dark;--black:#0a0a0a;--panel:#131210;--well:#0c0b0a;--paper:#f7f1e5;--sub:#bdbab2;--mute:#98958c;--gold:#ffce78;--hi:#ffe8ad;--on-gold:#211706;--ok:#6ed39a;--line:#ffffff1f;--edge:#efe4ca33;
 --serif:"Instrument Serif","Times New Roman",serif;--mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;--sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 *{box-sizing:border-box}html{-webkit-text-size-adjust:100%;scroll-padding-top:24px}
@@ -15,14 +16,17 @@ h1,h2,h3,p,ul,ol,pre,figure{margin:0;padding:0}ul,ol{list-style:none}a{color:inh
 h1,h2,h3{font-family:var(--serif);font-weight:400;text-wrap:balance}h1 em,h2 em{color:var(--gold)}
 h2{font-size:clamp(38px,4.6vw,62px);line-height:1.02;letter-spacing:-.028em}
 h3{font-size:27px;line-height:1.12;letter-spacing:-.015em}
-main>section{padding-top:clamp(84px,10vw,136px)}
 .lede{max-width:56ch;color:var(--sub);font-size:17px;margin-top:18px;text-wrap:pretty}
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:9px;min-height:48px;padding:0 20px;border:1px solid #ffffff40;border-radius:8px;background:#171613;font-weight:550;font-size:15px;white-space:nowrap}.btn:hover{border-color:#ffffff80;background:#211e17}
 .btn.main{background:#f4bb5d linear-gradient(115deg,#ffe3a1,#f4bb5d);border-color:#ffda8b;color:var(--on-gold);font-weight:650}.btn.main:hover{filter:brightness(1.07)}
 .cmd{display:block;padding:13px 16px;border:1px solid var(--edge);border-radius:8px;background:var(--well);color:var(--hi);font:13.5px/20px var(--mono);user-select:all;-webkit-user-select:all;overflow-wrap:anywhere}
 .get{display:flex;flex-wrap:wrap;gap:12px}.get+p{margin-top:14px;font-size:14px;color:var(--mute)}.get+p a,.more a{color:var(--paper);text-decoration:underline;text-underline-offset:4px;text-decoration-color:#ffffff66}.get+p a:hover,.more a:hover{color:var(--gold)}
 .st{display:flex;align-items:center;gap:9px;font-size:14px}.st::before{content:"";flex:none;width:8px;height:8px;border-radius:50%;background:var(--ok)}.st.copy{color:var(--sub)}.st.copy::before{height:2px;width:10px;border-radius:0;background:var(--mute)}
+footer{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px 24px;margin-top:clamp(84px,10vw,136px);padding:26px 0 40px;border-top:1px solid var(--line);font-size:14px;color:var(--mute)}footer ul{display:flex;flex-wrap:wrap;gap:0 4px}footer li a{display:block;padding:11px 10px;color:var(--sub)}footer li a:hover{color:var(--gold)}
+"""
 
+const HERO_CSS: str = """
+main>section{padding-top:clamp(84px,10vw,136px)}
 main>.hero{display:grid;grid-template-columns:minmax(0,1.08fr) minmax(0,1fr);gap:24px;align-items:center;padding-top:28px}
 h1{font-size:clamp(46px,6.1vw,82px);line-height:.98;letter-spacing:-.035em}h1 em{display:block;padding-bottom:.08em}
 .hero .lede{max-width:46ch;margin:24px 0 30px}
@@ -59,7 +63,6 @@ h1{font-size:clamp(46px,6.1vw,82px);line-height:.98;letter-spacing:-.035em}h1 em
 .soon{display:inline-flex;align-items:center;min-height:26px;padding:0 11px;border:1px solid #d9ab5c80;border-radius:99px;background:#241b0b;color:var(--gold);font:550 13px/1 var(--sans);letter-spacing:0;white-space:nowrap}.led .soon{align-self:center}
 .rules{margin-top:36px;border:1px solid var(--edge);border-radius:14px;background:#11100e;overflow:hidden}.rules li{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.6fr);gap:6px 40px;align-items:baseline;padding:22px 28px;border-top:1px solid #ffffff17}.rules li:first-child{border:0}.rules p{color:var(--sub)}
 .last{text-align:center}.last .get{justify-content:center;margin-top:30px}.last .cmd{text-align:left}
-footer{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px 24px;margin-top:clamp(84px,10vw,136px);padding:26px 0 40px;border-top:1px solid var(--line);font-size:14px;color:var(--mute)}footer ul{display:flex;flex-wrap:wrap;gap:0 4px}footer li a{display:block;padding:11px 10px;color:var(--sub)}footer li a:hover{color:var(--gold)}
 @media (max-width:900px){main>.hero{grid-template-columns:minmax(0,1fr)}.plate{max-width:440px;order:2}.duo{grid-template-columns:minmax(0,1fr)}.go2{grid-template-columns:minmax(0,1fr)}.phone{width:250px;margin:10px auto 0}.rules li{grid-template-columns:minmax(0,1fr)}}
 @media (max-width:760px){.top .sec{display:none}.scene{grid-template-columns:minmax(0,1fr)}.wire{width:26px;height:74px;margin:0 auto}.wire i{top:auto;left:11px!important;width:4px;height:auto}.wire i:first-child{top:0;right:auto!important;bottom:50%}.wire i:last-child{top:50%;bottom:0;right:auto}.wire i::after{left:-8px!important;width:20px;height:16px}.wire i:first-child::after{top:auto;bottom:0}.wire i:last-child::after{top:0}.try:has(#cable-out:checked) .wire i:first-child{bottom:74%}.end{min-height:0}
 .rise{grid-template-columns:minmax(0,1fr)}.rise li,.rise li:nth-child(1),.rise li:nth-child(2){margin-top:0}.rise b{font-size:34px}.rules li{padding:20px}}
@@ -100,7 +103,7 @@ const HERO_HEAD: str = r##"
 "##
 
 const HERO_NAV: str = r##"
-<ul><li class="sec"><a href="#cable">Cable pull</a></li><li class="sec"><a href="#hub">Hub</a></li><li class="sec"><a href="#compute">Compute</a></li><li class="sec"><a href="#checks">Checks</a></li><li><a href="https://github.com/Ichor-run/ichor">GitHub</a></li></ul></header>
+<ul><li class="sec"><a href="#cable">Cable pull</a></li><li class="sec"><a href="#hub">Hub</a></li><li class="sec"><a href="#compute">Compute</a></li><li class="sec"><a href="#checks">Checks</a></li><li><a href="https://github.com/Ichor-run/ichor">GitHub</a></li><li><a href="/account">Account</a></li></ul></header>
 "##
 
 const HERO_INTRO: str = r##"
@@ -237,14 +240,9 @@ pub fn render_ichor_hero_page(stats: HubHeroStats, featured: Vec<HubRepoCard>) -
     b.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>ichor.run - Your Mac is the forge</title>")
     b.push_str(ICON)
     b.push_str(HERO_HEAD)
-    b.push_str("<style>")
-    hero_font(mut b, "normal", SERIF)
-    hero_font(mut b, "italic", SERIF_ITALIC)
-    b.push_str(HERO_CSS)
-    b.push_str("</style></head><body id=\"top\"><a class=\"skip\" href=\"#main\">Skip to content</a><header class=\"wrap top\"><a class=\"brand\" href=\"/\" aria-label=\"ichor.run\">")
-    b.push_str(HERO_MARK)
-    b.push_str(FLAME)
-    b.push_str("<span>ichor<i>.run</i></span></a>")
+    site_style(mut b, HERO_CSS)
+    b.push_str("</head><body id=\"top\">")
+    site_brand(mut b)
     b.push_str(HERO_NAV)
     b.push_str("<main id=\"main\"><section class=\"wrap hero\" aria-label=\"Ichor\"><div>")
     b.push_str(HERO_INTRO)
@@ -300,7 +298,7 @@ pub fn render_hub_repo_page(repo: HubRepoPageView) -> str {
     b.push_str(FLAME_STOPS)
     b.push_str(FLAME)
     b.push_str(WORDMARK)
-    b.push_str("</a><a class=\"btn push\" href=\"/#main\">Get Ichor</a></header><main id=\"main\"><div class=\"about\"><div><h1><span>")
+    b.push_str("</a><a class=\"btn push\" href=\"/account\">Account</a><a class=\"btn\" href=\"/#main\">Get Ichor</a></header><main id=\"main\"><div class=\"about\"><div><h1><span>")
     escape_into(mut b, r.owner)
     b.push_str(" /</span>")
     escape_into(mut b, r.name)
@@ -353,6 +351,24 @@ pub fn render_hub_repo_page(repo: HubRepoPageView) -> str {
     }
     b.push_str("</section></aside></div></main><footer><span>Served by ichor.run. Checks run on the owner's own machine.</span><a href=\"https://github.com/Ichor-run/ichor\">Ichor is open source</a></footer></div>")
     close_page(mut b)
+}
+
+/// The shared look, then the page's own rules.
+priv fn site_style(mut b: std.bytes.Bytes, css: str) {
+    b.push_str("<style>")
+    hero_font(mut b, "normal", SERIF)
+    hero_font(mut b, "italic", SERIF_ITALIC)
+    b.push_str(SITE_CSS)
+    b.push_str(css)
+    b.push_str("</style>")
+}
+
+/// The skip link and the brand. Leaves the top bar open for its links.
+priv fn site_brand(mut b: std.bytes.Bytes) {
+    b.push_str("<a class=\"skip\" href=\"#main\">Skip to content</a><header class=\"wrap top\"><a class=\"brand\" href=\"/\" aria-label=\"ichor.run\">")
+    b.push_str(HERO_MARK)
+    b.push_str(FLAME)
+    b.push_str("<span>ichor<i>.run</i></span></a>")
 }
 
 priv fn hero_font(mut b: std.bytes.Bytes, style: str, data: str) {

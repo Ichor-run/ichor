@@ -14,6 +14,214 @@ priv fn stage_bundle(mut hub: HubStore, bundle: sync_protocol.BundleManifest, di
     for chunk in bundle.chunks { hub.stage_object("r", "git", chunk.sha256, "$dir/${chunk.sha256}", 10)? }
 }
 
+priv fn staged_proposal(mut hub: HubStore, dir: str) -> sync_protocol.PublishProposal needs { std.sys.Fs, netffi.RawNet } fails { forge.Error } {
+    let repo = "$dir/source"
+    let _ = git(dir, ["init", "--bare", "-b", "main", repo.clone()])?
+    let tip = seed_tip(repo, "", "public snapshot")?
+    let bundle = export_snapshot_bundle(repo, ["refs/heads/main"], [], "$dir/chunks")?
+    hub.register_node("n", "origin", "node", "desktop", "hash")?
+    hub.register_repository("r", "origin", "demo", "public", "n")?
+    stage_bundle(mut hub, bundle, "$dir/chunks")?
+    sync_protocol.PublishProposal {
+        lease: hub.issue_lease("r", "n", 1, 100)?,
+        manifest: sync_protocol.SnapshotManifest {
+            repo_id: "r", owner: "origin", name: "demo", visibility: "public", home_node_id: "n",
+            seq: 1, epoch: 1, refs: [sync_protocol.RefEntry { name: "refs/heads/main", oid: tip }],
+            projection: generate_browser_projection(repo, "main")?, bundles: [bundle], published_at: 11,
+        },
+    }
+}
+
+test "legacy nodes gain auth columns once and requests can read during a write" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let file = d.join("hub.db")?
+        {
+            let db = bsqlite.Database.open_rw(file)?
+            defer db.close()
+            script(mut db, """
+CREATE TABLE hub_nodes (node_id TEXT PRIMARY KEY, owner TEXT NOT NULL, display_name TEXT NOT NULL,
+    machine_class TEXT NOT NULL, token_hash TEXT NOT NULL);
+INSERT INTO hub_nodes VALUES ('n','origin','node','desktop','hash');
+""")?
+        }
+        {
+            let hub = HubStore.open_and_migrate(file, "key")?
+            defer hub.close()
+            assert hub_schema_version(mut hub.db)? == 1
+            script(mut hub.db, """
+INSERT INTO hub_accounts(account_id,email,handle,created_at) VALUES('a','a@example.invalid','origin',1);
+INSERT INTO hub_login_codes(email,code_hash,created_at,expires_at) VALUES('a@example.invalid','hash',1,9);
+INSERT INTO hub_pairs(code,token_hash,label,machine_class,expires_at) VALUES('pair','hash','node','desktop',9);
+""")?
+        }
+        let writer = HubStore.open_and_migrate(file, "key")?
+        defer writer.close()
+        let empty_key = try {
+            let opened = HubStore.open(file, "")?
+            opened.close()
+        }
+        assert empty_key.is_err()
+        script(mut writer.db, "BEGIN IMMEDIATE")?
+        let reader = HubStore.open(file, "key")?
+        defer reader.close()
+        assert reader.objects == std.sys.Fs.resolve("$file.objects")?
+        assert query(mut reader.db, "SELECT node_id FROM hub_nodes WHERE account_id='' AND revoked_at=1", [])?.len() == 1
+        assert number(query(mut reader.db, "SELECT session_version FROM hub_accounts WHERE handle='ORIGIN'", [])?, 0) == 1
+        script(mut writer.db, "ROLLBACK")?
+    }
+}
+
+test "revocation and account disable block publication registration and rotation" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let hub = HubStore.open_and_migrate(d.join("hub.db")?, "key")?
+        defer hub.close()
+        let proposal = staged_proposal(mut hub, d.path())?
+        script(mut hub.db, "UPDATE hub_nodes SET revoked_at=10 WHERE node_id='n'")?
+        assert commit_publication(mut hub, proposal, 11).error.contains("stale lease")
+        assert (try hub.rotate_epoch("r", 1, "n")).is_err()
+        assert (try hub.register_repository("blocked", "origin", "copy", "public", "n")).is_err()
+        script(mut hub.db, """
+INSERT INTO hub_accounts(account_id,handle,created_at,disabled_at) VALUES('a','origin',1,10);
+UPDATE hub_nodes SET revoked_at=NULL,account_id='a' WHERE node_id='n';
+""")?
+        assert commit_publication(mut hub, proposal, 11).error.contains("stale lease")
+        assert (try hub.rotate_epoch("r", 1, "n")).is_err()
+        assert (try hub.register_repository("blocked", "origin", "copy", "public", "n")).is_err()
+        assert hub.get_snapshot("origin", "demo")?.is_none()
+        script(mut hub.db, "UPDATE hub_accounts SET disabled_at=NULL WHERE account_id='a'")?
+        assert commit_publication(mut hub, proposal, 11).ok
+        hub.rotate_epoch("r", 1, "n")?
+    }
+}
+
+test "waiting forks queue once after pairing and only the receiving node can acknowledge them" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let hub = HubStore.open_and_migrate(d.join("hub.db")?, "key")?
+        defer hub.close()
+        let proposal = staged_proposal(mut hub, d.path())?
+        assert (try create_waiting_fork_intent(mut hub, "origin", "demo", "target", "copy", 10)).is_err()
+        assert commit_publication(mut hub, proposal, 11).ok
+        assert (try create_waiting_fork_intent(mut hub, "origin", "demo", "bad/name", "copy", 12)).is_err()
+        assert (try create_waiting_fork_intent(mut hub, "origin", "demo", "target", "bad/name", 12)).is_err()
+        let taken = create_waiting_fork_intent(mut hub, "origin", "demo", "target", "taken", 12)?
+        let waiting = create_waiting_fork_intent(mut hub, "origin", "demo", "target", "copy", 13)?
+        let retry = create_waiting_fork_intent(mut hub, "origin", "demo", "target", "copy", 14)?
+        assert waiting.status == "waiting" && waiting.target_node_id.is_empty()
+        assert std.json.encode(retry) == std.json.encode(waiting)
+        assert query(mut hub.db, "SELECT id FROM hub_fork_intents", [])?.len() == 2
+        assert query(mut hub.db, "SELECT repo_id FROM hub_repos WHERE owner='target'", [])?.is_empty()
+        assert query(mut hub.db, "SELECT id FROM hub_outbound_queue", [])?.is_empty()
+        assert flush_waiting_forks_for_node(mut hub, "origin", "n", 15)? == 0
+        hub.register_node("m", "target", "node", "desktop", "hash2")?
+        hub.register_repository("existing", "target", "taken", "private", "m")?
+        assert flush_waiting_forks_for_node(mut hub, "target", "m", 16)? == 1
+        assert flush_waiting_forks_for_node(mut hub, "target", "m", 17)? == 0
+        assert field(query(mut hub.db, "SELECT status FROM hub_fork_intents WHERE id=?", [txt(taken.id)])?, 0) == "conflict"
+        let queue = hub.outbound("m")?
+        assert queue.len() == 1 && queue[0].id == waiting.id && queue[0].verb is .ForkRequested
+        let intent = std.json.decode<sync_protocol.ForkIntent>(queue[0].payload_json)?
+        assert intent.status == "pending" && intent.target_node_id == "m" && intent.created_at == 13
+        let copy = hub.get_snapshot("target", "copy")? ?? fail invalid("missing fork")
+        assert copy.repo_id == queue[0].repo_id && copy.home_node_id == "m" && copy.seq == 1
+        let digest = proposal.manifest.bundles[0].chunks[0].sha256
+        assert hub.pinned_path(copy.repo_id, digest)? == hub.pinned_path("r", digest)?
+        assert field(query(mut hub.db, "SELECT journal_root FROM hub_journal WHERE repo_id=?", [txt(copy.repo_id)])?, 0) == copy.journal_root
+        assert !hub.ack_outbound("n", waiting.id, "applied")?
+        assert (try hub.ack_outbound("m", waiting.id, "waiting")).is_err()
+        assert hub.outbound("m")?.len() == 1
+        assert hub.ack_outbound("m", waiting.id, "applied")?
+        assert hub.outbound("m")?.is_empty()
+        assert !hub.ack_outbound("m", waiting.id, "conflict")?
+        assert field(query(mut hub.db, "SELECT status FROM hub_fork_intents WHERE id=?", [txt(waiting.id)])?, 0) == "applied"
+        let local = create_waiting_fork_intent(mut hub, "origin", "demo", "target", "other", 18)?
+        assert flush_waiting_forks_for_node(mut hub, "target", "m", 19)? == 1
+        assert hub.ack_outbound("m", local.id, "conflict")?
+        assert field(query(mut hub.db, "SELECT status FROM hub_fork_intents WHERE id=?", [txt(local.id)])?, 0) == "conflict"
+        assert hub.outbound("m")?.is_empty()
+        let pending = create_fork_intent(mut hub, "origin", "demo", "target", "retry", "m", 20)?
+        assert write(mut hub.db, "DELETE FROM hub_outbound_queue WHERE id=?", [txt(pending.id)])? == 1
+        assert hub.ack_outbound("m", pending.id, "applied")?
+        assert field(query(mut hub.db, "SELECT status FROM hub_fork_intents WHERE id=?", [txt(pending.id)])?, 0) == "applied"
+    }
+}
+
+test "waiting forks are capped per owner and a quota failure preserves earlier deliveries" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let hub = HubStore.open_and_migrate(d.join("hub.db")?, "key")?
+        defer hub.close()
+        let proposal = staged_proposal(mut hub, d.path())?
+        assert commit_publication(mut hub, proposal, 11).ok
+        for i in 0..20i64 {
+            let _ = create_waiting_fork_intent(mut hub, "origin", "demo", "target", "copy-$i", 12 + i)?
+        }
+        let excess = try create_waiting_fork_intent(mut hub, "origin", "demo", "target", "extra", 32)
+        assert excess is .Err(forge.Error.Invalid { detail }) && detail == "too many waiting forks"
+        assert create_waiting_fork_intent(mut hub, "origin", "demo", "target", "copy-0", 32)?.created_at == 12
+        let _ = create_waiting_fork_intent(mut hub, "origin", "demo", "other", "copy", 32)?
+        hub.register_node("m", "target", "node", "desktop", "hash2")?
+        script(mut hub.db, "INSERT INTO hub_account_quotas(owner,sync_per_minute) VALUES('target',1)")?
+        assert flush_waiting_forks_for_node(mut hub, "target", "m", 33)? == 1
+        assert hub.outbound("m")?.len() == 1
+        assert hub.get_snapshot("target", "copy-0")?.is_some()
+        assert query(mut hub.db, "SELECT repo_id FROM hub_repos WHERE owner='target'", [])?.len() == 1
+        let waiting = "SELECT id FROM hub_fork_intents WHERE target_owner='target' AND status='waiting' AND target_node_id=''"
+        assert query(mut hub.db, waiting, [])?.len() == 19
+        assert flush_waiting_forks_for_node(mut hub, "target", "m", 60)? == 1
+        assert hub.outbound("m")?.len() == 2 && hub.get_snapshot("target", "copy-1")?.is_some()
+        script(mut hub.db, "UPDATE hub_repos SET visibility='private' WHERE repo_id='r'")?
+        assert flush_waiting_forks_for_node(mut hub, "target", "m", 61)? == 0
+        assert query(mut hub.db, waiting, [])?.is_empty()
+        assert query(mut hub.db, "SELECT id FROM hub_fork_intents WHERE status='conflict'", [])?.len() == 18
+    }
+}
+
+test "an oversized waiting fork conflicts without blocking later deliveries" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let hub = HubStore.open_and_migrate(d.join("hub.db")?, "key")?
+        defer hub.close()
+        let proposal = staged_proposal(mut hub, d.path())?
+        assert commit_publication(mut hub, proposal, 11).ok
+        let _ = create_fork_intent(mut hub, "origin", "demo", "origin", "large", "n", 12)?
+        script(mut hub.db, """
+UPDATE hub_repos SET git_bytes=1000001 WHERE owner='origin' AND name='large';
+INSERT INTO hub_account_quotas(owner,max_repo_bytes) VALUES('target',1000000);
+""")?
+        let names = ["a", "b", "toobig", "c"]
+        for i in 0..names.len() {
+            let source = if names[i] == "toobig" { "large" } else { "demo" }
+            let _ = create_waiting_fork_intent(mut hub, "origin", source, "target", names[i], 13 + i.to_i64())?
+        }
+        hub.register_node("m", "target", "node", "desktop", "hash2")?
+        assert flush_waiting_forks_for_node(mut hub, "target", "m", 17)? == 3
+        let rows = query(mut hub.db, """
+SELECT f.target_name,f.status,q.node_id FROM hub_fork_intents f
+LEFT JOIN hub_outbound_queue q ON q.id=f.id AND q.verb='FORK_REQUESTED'
+WHERE f.target_owner='target' ORDER BY f.created_at
+""", [])?
+        assert rows.len() == names.len()
+        for i in 0..names.len() {
+            assert field(rows, 0, i) == names[i]
+            if names[i] == "toobig" {
+                assert field(rows, 1, i) == "conflict" && rows.cell(i, 2) is .Some(.Null)
+            } else {
+                assert field(rows, 1, i) == "pending" && field(rows, 2, i) == "m"
+            }
+        }
+        assert query(mut hub.db, "SELECT repo_id FROM hub_repos WHERE owner='target' AND name='toobig'", [])?.is_empty()
+        assert hub.outbound("m")?.len() == 3
+    }
+}
+
 test "legacy hub objects migrate once without billing ambiguous shared pools" {
     provide { std.sys.Host, netffi.RawNet } {
         let d = std.r#test.TempDir.new()?
@@ -32,6 +240,7 @@ DROP TABLE hub_objects;
 CREATE TABLE hub_objects (digest TEXT, pool_id TEXT, kind TEXT, size_bytes INTEGER, state TEXT,
     storage_gen TEXT, disk_path TEXT, created_at INTEGER, PRIMARY KEY(pool_id,digest));
 INSERT INTO hub_objects VALUES ('a','solo','git',1,'live','g1','a',1),('b','open','lfs',2,'staged','g2','b',2);
+PRAGMA user_version=0;
 """)?
         }
         let data = d.join("object")?
@@ -205,6 +414,22 @@ test "cable pull, durable browser, fork, plain clone, empty restore and offline 
     }
 }
 
+test "node bearer tokens are blocked at the tip and in history without disclosing them" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let _ = git(d.path(), ["init", "--bare", "-b", "main"])?
+        let prefix = "ichn_"
+        let token = "${prefix}0123456789abcdef0123456789abcdef"
+        let tip = seed_tip(d.path(), "", "Bearer $token")?
+        let hits = scan_pre_publish_secrets(d.path(), "refs/heads/main")?
+        assert hits.len() == 1 && hits[0] == "README.md"
+        let _ = seed_tip(d.path(), tip, "ordinary")?
+        let prior = scan_pre_publish_secrets(d.path(), "refs/heads/main")?
+        assert prior.len() == 1 && prior[0] == "history"
+    }
+}
+
 test "preflight blocks secret classes and environment files without returning secret text" {
     provide { std.sys.Host, netffi.RawNet } {
         let d = std.r#test.TempDir.new()?
@@ -255,6 +480,7 @@ test "incremental publication, epoch rotation, journal rollback, quotas and prot
         assert first.ok
         assert (try export_readonly_public_pack(mut hub, "group", "repo", d.join("private.bundle")?)).is_err()
         assert (try create_fork_intent(mut hub, "group", "repo", "group", "copy", "node", 13)).is_err()
+        assert (try create_waiting_fork_intent(mut hub, "group", "repo", "group", "copy", 13)).is_err()
         let tip = seed_tip(src, base, "new version\n")?
         let delta = export_snapshot_bundle(src, [main.clone()], [base.clone()], out)?
         assert delta.kind is .Delta
@@ -283,9 +509,9 @@ test "incremental publication, epoch rotation, journal rollback, quotas and prot
         assert (try hub.pinned_path("r", delta.chunks[0].sha256)).is_err()
         assert hub.pinned_path("r", full.chunks[0].sha256)?.len() > 0
         let _ = write(mut hub.db, "UPDATE hub_account_quotas SET max_file_bytes=6", [])?
-        assert commit_publication(mut hub, next, 13).error.contains("quota")
+        assert commit_publication(mut hub, next, 13).error.contains("account quota exceeded")
         let _ = write(mut hub.db, "UPDATE hub_account_quotas SET max_file_bytes=104857600,sync_per_minute=1", [])?
-        assert commit_publication(mut hub, next, 13).error.contains("quota")
+        assert commit_publication(mut hub, next, 13).error.contains("sync rate exceeded")
         let second = commit_publication(mut hub, next, 61)
         assert second.ok && second.seq == 2 && second.epoch == 2
         let proof = hub.consistency_proof("r", 1)?

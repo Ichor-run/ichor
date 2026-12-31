@@ -63,7 +63,7 @@ pub fn SyncLocalStore.conflict_count(mut s: SyncLocalStore) -> i64 needs { std.s
 
 priv fn scan_tip(repo: str, tip: str) -> Vec<str> needs { netffi.RawNet } fails { forge.Error } {
     let hits: Vec<str> = []
-    let pattern = "BEGIN ([A-Z0-9 -]+ )?PRIVATE KEY|AKIA[A-Z0-9]{16}|(ghp_|github_pat_|sk-)[A-Za-z0-9_-]{8,}"
+    let pattern = "BEGIN ([A-Z0-9 -]+ )?PRIVATE KEY|AKIA[A-Z0-9]{16}|(ghp_|github_pat_|sk-|ichn_)[A-Za-z0-9_-]{8,}"
     let names = git(repo, ["ls-tree", "-rz", "--name-only", tip.clone()])?
     for name in names.split("\x00") {
         if name == ".env" || name.ends_with("/.env") { hits.push(name.clone()) }

@@ -11,7 +11,7 @@ priv const REPO: u32 = 8
 priv const REFS: u32 = 9
 priv const UPLOAD: u32 = 10
 priv const RECEIVE: u32 = 11
-priv const REGISTER: u32 = 12
+priv const ACK: u32 = 12
 priv const HEARTBEAT: u32 = 13
 priv const POLL: u32 = 14
 priv const LEASE: u32 = 15
@@ -22,6 +22,22 @@ priv const MANIFEST: u32 = 19
 priv const FORK: u32 = 20
 priv const PUT_DOWNLOAD: u32 = 21
 
+priv const PAIR_START: u32 = 22
+priv const PAIR_STATUS: u32 = 23
+priv const LOGIN: u32 = 24
+priv const EMAIL: u32 = 25
+priv const VERIFY: u32 = 26
+priv const HANDLE: u32 = 27
+priv const GITHUB: u32 = 28
+priv const CALLBACK: u32 = 29
+priv const LOGOUT: u32 = 30
+priv const LOGOUT_ALL: u32 = 31
+priv const ACCOUNT: u32 = 32
+priv const REVOKE: u32 = 33
+priv const PAIR: u32 = 34
+priv const APPROVE_PAIR: u32 = 35
+priv const FORK_CONFIRM: u32 = 36
+
 priv const PUSH_DENIED: str = "ichor.run accepts pushes through your local Ichor node. Install: curl -fsSL https://ichor.run/install | sh\n"
 priv const PRIVATE: str = "private, no-store"
 priv const PUBLIC_PAGE: str = "public, max-age=60, stale-while-revalidate=3600"
@@ -30,7 +46,7 @@ priv const PLAIN: str = "text/plain; charset=utf-8"
 priv const HTML: str = "text/html; charset=utf-8"
 priv const FLAME: str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 42"><path fill="#ffce78" d="M16 0C14 9 1 17 1 27c0 7 4 12 12 14C-2 30 20 20 16 0ZM19 7C20 22 0 30 16 41C10 30 30 23 19 7ZM26 17C27 27 15 31 19 41C31 39 36 28 26 17Z"/></svg>"##
 
-priv layer HubApp(cfg: Config): http.App needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+priv layer HubApp(cfg: Config): http.App needs { std.sys.Fs, std.sys.Clock, netffi.RawNet, netffi.Transport } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", HERO)?
         b.add(.Get, "/favicon.svg", ICON)?
@@ -43,7 +59,22 @@ priv layer HubApp(cfg: Config): http.App needs { std.sys.Fs, std.sys.Clock, netf
         b.add(.Get, "/{owner}/{repo}/info/refs", REFS)?
         b.add(.Post, "/{owner}/{repo}/git-upload-pack", UPLOAD)?
         b.add(.Post, "/{owner}/{repo}/git-receive-pack", RECEIVE)?
-        b.add(.Post, "/v1/hub/nodes/register", REGISTER)?
+        b.add(.Get, "/login", LOGIN)?
+        b.add_with_plan(.Post, "/login/email", EMAIL, .Worker { max_bytes: .Some(16_384) })?
+        b.add(.Post, "/login/verify", VERIFY)?
+        b.add(.Post, "/login/handle", HANDLE)?
+        b.add(.Get, "/auth/github", GITHUB)?
+        b.add_with_plan(.Get, "/auth/github/callback", CALLBACK, .Worker { max_bytes: .Some(0) })?
+        b.add(.Post, "/logout", LOGOUT)?
+        b.add(.Post, "/account/logout-all", LOGOUT_ALL)?
+        b.add(.Get, "/account", ACCOUNT)?
+        b.add(.Post, "/account/nodes/{id}/revoke", REVOKE)?
+        b.add(.Get, "/pair", PAIR)?
+        b.add(.Post, "/pair", APPROVE_PAIR)?
+        b.add(.Get, "/hub/{owner}/{repo}/fork", FORK_CONFIRM)?
+        b.add(.Post, "/v1/hub/pair/start", PAIR_START)?
+        b.add(.Get, "/v1/hub/pair/status", PAIR_STATUS)?
+        b.add(.Post, "/v1/hub/nodes/ack", ACK)?
         b.add(.Post, "/v1/hub/nodes/heartbeat", HEARTBEAT)?
         b.add(.Get, "/v1/hub/nodes/poll", POLL)?
         b.add(.Post, "/v1/sync/lease", LEASE)?
@@ -72,7 +103,7 @@ priv layer HubApp(cfg: Config): http.App needs { std.sys.Fs, std.sys.Clock, netf
             PUT_DOWNLOAD => put_download(cfg, req, req.param(0) ?? "")
             RECEIVE => deny_push()
             id if id == http.NO_ROUTE => http.unmatched_response(req) ?? http.Response.status(404)
-            _ => catalog(cfg, req, std.sys.Clock.wall().ns / 1_000_000_000) ?? http.Response.error_json(500, "hub_error", "Hub catalog unavailable.")
+            _ => catalog(cfg, req, std.sys.Clock.wall().ns / 1_000_000_000) ?? http.Response.error_json(500, "hub_error", "Hub catalog unavailable.").with_header("Cache-Control", PRIVATE)
         }
     }
 }
@@ -162,16 +193,9 @@ priv fn number(rows: bsqlite.RowSet, col: u64, row: u64 = 0) -> i64 {
 }
 
 @derive(std.Json)
-priv struct Registration {
-    owner: str
-    display_name: str = ""
-    machine_class: str = ""
-}
-
-@derive(std.Json)
-priv struct Credentials {
-    node_id: str
-    node_token: str
+priv struct AckInput {
+    event_id: str
+    status: str = "applied"
 }
 
 @derive(std.Json)
@@ -193,30 +217,19 @@ priv struct LeaseRequest {
 priv struct Node {
     id: str = ""
     owner: str = ""
+    last_seen_at: i64 = 0
 }
 
 priv fn identify(mut db: bsqlite.Database, req: http.Request) -> Node needs { std.sys.Fs } fails { bsqlite.Error } {
     let token = req.bearer() ?? return Node {}
     if token.is_empty() { return Node {} }
     let hash = netffi.hex_encode(std.crypto.sha256(std.bytes.of_str(token)))
-    let row = db.query_params("SELECT node_id,owner FROM hub_nodes WHERE token_hash=?", [txt(hash)])?
+    let row = db.query_params("""
+SELECT n.node_id,n.owner,n.last_seen_at FROM hub_nodes n INNER JOIN hub_accounts a ON a.account_id=n.account_id
+WHERE n.token_hash=? AND n.account_id<>'' AND n.revoked_at IS NULL AND a.disabled_at IS NULL
+""", [txt(hash)])?
     if row.is_empty() { return Node {} }
-    Node { id: field(row, 0), owner: field(row, 1) }
-}
-
-priv fn register(mut hub: ichor_sync.HubStore, mut db: bsqlite.Database, node: Node, input: Registration) -> http.Response
-    needs { std.sys.Fs, netffi.RawNet } fails { bsqlite.Error, netffi.Error, forge.Error } {
-    if !forge.valid_slug(input.owner) { return http.Response.status(400) }
-    match std.text.ascii_lower_str(input.owner) {
-        "v1" | "hub" | "download" | "install" | "api" | "healthz" | "robots.txt" | "favicon.svg" | "og-image.jpg" |
-        "settings" | "onboarding" | "crs" | "repos" | "tokens" | "ci" => return http.Response.status(400)
-        _ => {}
-    }
-    let rows = db.query_params("SELECT node_id FROM hub_nodes WHERE owner=? LIMIT 1", [txt(input.owner)])?
-    if !rows.is_empty() && node.owner != input.owner { return http.Response.error_json(409, "owner_taken", "Pair with an existing node first.") }
-    let creds = Credentials { node_id: netffi.random_hex(16)?, node_token: netffi.random_hex(32)? }
-    hub.register_node(creds.node_id, input.owner, input.display_name, input.machine_class, netffi.sha256_hex(std.bytes.of_str(creds.node_token))?)?
-    http.Response.json(200, creds)
+    Node { id: field(row, 0), owner: field(row, 1), last_seen_at: number(row, 2) }
 }
 
 priv fn heartbeat(mut db: bsqlite.Database, node: Node, input: Heartbeat, now: i64) -> http.Response needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -226,24 +239,34 @@ priv fn heartbeat(mut db: bsqlite.Database, node: Node, input: Heartbeat, now: i
     http.Response.text(200, r#"{"ok":true}"#).with_content_type("application/json")
 }
 
-priv fn poll(mut hub: ichor_sync.HubStore, mut db: bsqlite.Database, node: Node) -> http.Response needs { std.sys.Fs } fails { bsqlite.Error, forge.Error } {
-    let _ = db.exec("BEGIN IMMEDIATE")?
-    errdefer { let _ = try db.exec("ROLLBACK") }
-    let items = hub.outbound(node.id)?
-    let _ = db.exec_params("DELETE FROM hub_outbound_queue WHERE node_id=?", [txt(node.id)])?
-    let _ = db.exec("COMMIT")?
-    http.Response.json(200, items)
+priv fn poll(mut hub: ichor_sync.HubStore, mut db: bsqlite.Database, node: Node, now: i64) -> http.Response
+    needs { std.sys.Fs } fails { bsqlite.Error, forge.Error } {
+    if node.last_seen_at < now - 240 {
+        let _ = db.exec_params("UPDATE hub_nodes SET last_seen_at=? WHERE node_id=? AND last_seen_at<?",
+            [num(now), txt(node.id), num(now - 240)])?
+    }
+    http.Response.json(200, hub.outbound(node.id)?)
+}
+
+priv fn ack(mut hub: ichor_sync.HubStore, node: Node, input: AckInput) -> http.Response needs { std.sys.Fs } fails { forge.Error } {
+    if input.event_id.is_empty() || (input.status != "applied" && input.status != "conflict") { return http.Response.status(400) }
+    let _ = hub.ack_outbound(node.id, input.event_id, input.status)?
+    http.Response.text(200, r#"{"ok":true}"#).with_content_type("application/json")
 }
 
 priv fn lease(mut hub: ichor_sync.HubStore, mut db: bsqlite.Database, node: Node, input: LeaseRequest, now: i64) -> http.Response
     needs { std.sys.Fs } fails { bsqlite.Error, forge.Error } {
+    if input.visibility == "private" {
+        return http.Response.text(403, r#"{"error":"private_sync_unavailable","message":"Private sync is coming soon."}"#)
+            .with_content_type("application/json")
+    }
     if !forge.valid_slug(input.repo_id) { return http.Response.status(400) }
     if !input.owner.is_empty() && input.owner != node.owner { return http.Response.status(403) }
     let id = input.repo_id.clone()
     let row = db.query_params("SELECT repo_id,owner,name,visibility,home_node_id,current_epoch,lease_until FROM hub_repos WHERE repo_id=?", [txt(id)])?
     let epoch = 1i64
     if row.is_empty() {
-        if !forge.valid_slug(input.name) || (input.visibility != "public" && input.visibility != "private") { return http.Response.status(400) }
+        if !forge.valid_slug(input.name) || input.visibility != "public" { return http.Response.status(400) }
         hub.register_repository(id, node.owner, input.name, input.visibility, node.id) catch {
             forge.Error.Db { .. } => return http.Response.status(409)
             _ => ?
@@ -354,15 +377,8 @@ priv struct ForkRequest {
 priv fn fork_repo(mut hub: ichor_sync.HubStore, node: Node, owner: str, name: str, req: http.Request, now: i64) -> http.Response
     needs { std.sys.Fs, netffi.RawNet } fails { forge.Error } {
     if !forge.valid_slug(owner) || !forge.valid_slug(name) { return http.Response.status(404) }
-    let form = (req.header("Content-Type") ?? "").starts_with("application/x-www-form-urlencoded")
-    if node.id.is_empty() {
-        if form { return http.Response.empty(303).with_header("Location", "ichor://fork/$owner/$name") }
-        return http.Response.status(401)
-    }
-    let input = if form {
-        let pairs = http.Form.parse(std.text.from_utf8_slice(req.body_bytes()) ?? "")
-        ForkRequest { target_name: http.Form.get_cloned(pairs, "target_name") ?? "" }
-    } else if req.body_bytes().is_empty() { ForkRequest {} } else { req.json<ForkRequest>() ?? return http.Response.status(400) }
+    if node.id.is_empty() { return http.Response.status(401) }
+    let input = if req.body_bytes().is_empty() { ForkRequest {} } else { req.json<ForkRequest>() ?? return http.Response.status(400) }
     if (!input.target_owner.is_empty() && input.target_owner != node.owner) || (!input.target_node_id.is_empty() && input.target_node_id != node.id) {
         return http.Response.status(403)
     }
@@ -373,31 +389,50 @@ priv fn fork_repo(mut hub: ichor_sync.HubStore, node: Node, owner: str, name: st
         forge.Error.Db { .. } => return http.Response.status(409)
         _ => ?
     }
-    if form { return http.Response.empty(303).with_header("Location", "/${node.owner}/$target") }
     http.Response.json(202, intent)
 }
 
+priv fn open_catalog(file: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    loop (attempt: u64 = 0) {
+        let db = bsqlite.Database.open_rw(file) catch {
+            bsqlite.Error.Busy if attempt < 500 => {
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue(attempt + 1)
+            }
+            _ => ?
+        }
+        db.set_busy_timeout(std.time.millis(5_000))
+        return db
+    }
+}
+
 priv fn catalog(cfg: Config, req: http.Request, now: i64) -> http.Response
-    needs { std.sys.Fs, netffi.RawNet } fails { bsqlite.Error, netffi.Error, forge.Error, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Clock, netffi.RawNet, netffi.Transport } fails { bsqlite.Error, netffi.Error, forge.Error, std.sys.IoError } {
     let rid = req.route_id()
-    let db = bsqlite.Database.open_rw(cfg.db)?
+    let db = open_catalog(cfg.db)?
     defer db.close()
     if rid == HERO { return hero(mut db, now)? }
+    let form_fork = rid == FORK && std.text.ascii_lower_str(req.header("Content-Type") ?? "").starts_with("application/x-www-form-urlencoded")
+    if (rid >= LOGIN && rid <= FORK_CONFIRM) || form_fork {
+        return browser(cfg, mut db, req, now)?.with_header("Cache-Control", PRIVATE)
+    }
+    if rid == PAIR_START { return pair_start(cfg, mut db, req, now)?.with_header("Cache-Control", PRIVATE) }
     let node = identify(mut db, req)?
+    if rid == PAIR_STATUS { return pair_status(mut db, node, req, now)?.with_header("Cache-Control", PRIVATE) }
     let owner = req.param(0) ?? ""
     let name = req.param(1) ?? ""
-    let hub = ichor_sync.HubStore.open_and_migrate(cfg.db, cfg.key)?
+    let hub = ichor_sync.HubStore.open(cfg.db, cfg.key)?
     defer hub.close()
     if rid == REFS || rid == UPLOAD { return git_http(cfg, mut hub, mut db, owner, name, req)? }
     if rid == REPO { return browse(cfg, mut hub, mut db, node, owner, name, req, now)? }
     if rid == MANIFEST { return manifest(cfg, mut hub, node, owner, name, req)? }
     if rid == GET_OBJECT { return get_object(mut hub, mut db, owner, node)? }
     if rid == FORK { return fork_repo(mut hub, node, owner, name, req, now)?.with_header("Cache-Control", PRIVATE) }
-    if rid != REGISTER && node.id.is_empty() { return http.Response.status(401) }
+    if node.id.is_empty() { return http.Response.status(401) }
     let response = match rid {
-        REGISTER => register(mut hub, mut db, node, req.json<Registration>() ?? return http.Response.status(400))?
+        ACK => ack(mut hub, node, req.json<AckInput>() ?? return http.Response.status(400))?
         HEARTBEAT => heartbeat(mut db, node, req.json<Heartbeat>() ?? return http.Response.status(400), now)?
-        POLL => poll(mut hub, mut db, node)?
+        POLL => poll(mut hub, mut db, node, now)?
         LEASE => lease(mut hub, mut db, node, req.json<LeaseRequest>() ?? return http.Response.status(400), now)?
         PUT_OBJECT => stage(cfg, mut hub, mut db, req, node, now)?
         COMMIT => {
@@ -422,14 +457,14 @@ priv fn age(now: i64, then: i64) -> str {
 
 priv fn hero(mut db: bsqlite.Database, now: i64) -> http.Response needs { std.sys.Fs } fails { bsqlite.Error } {
     let counts = db.query_params("""
-SELECT COUNT(*),SUM(CASE WHEN n.share_presence=1 AND n.last_seen_at>? THEN 1 ELSE 0 END),
+SELECT COUNT(*),SUM(CASE WHEN n.revoked_at IS NULL AND n.share_presence=1 AND n.last_seen_at>? THEN 1 ELSE 0 END),
 SUM(CASE WHEN r.fork_of_id<>'' THEN 1 ELSE 0 END)
 FROM hub_repos r JOIN hub_nodes n ON n.node_id=r.home_node_id
 WHERE r.visibility='public' AND r.published_seq>0
-""", [num(now - 90)])?
+""", [num(now - 360)])?
     let stats = portal.HubHeroStats { public_repos: number(counts, 0), live_now: number(counts, 1), forks: number(counts, 2) }
     let rows = db.query_params("""
-SELECT r.owner,r.name,r.description,r.updated_at,n.machine_class,n.share_presence,n.last_seen_at,
+SELECT r.owner,r.name,r.description,r.updated_at,n.machine_class,(n.share_presence=1 AND n.revoked_at IS NULL),n.last_seen_at,
 (SELECT COUNT(*) FROM hub_repos f WHERE f.fork_of_id=r.repo_id AND f.visibility='public')
 FROM hub_repos r JOIN hub_nodes n ON n.node_id=r.home_node_id
 WHERE r.visibility='public' AND r.published_seq>0 ORDER BY r.updated_at DESC,r.repo_id LIMIT 12
@@ -439,16 +474,16 @@ WHERE r.visibility='public' AND r.published_seq>0 ORDER BY r.updated_at DESC,r.r
         cards.push(portal.HubRepoCard {
             owner: field(rows, 0, i), name: field(rows, 1, i), description: field(rows, 2, i),
             synced_ago: age(now, number(rows, 3, i)), host_kind: field(rows, 4, i),
-            live: number(rows, 5, i) == 1 && number(rows, 6, i) > now - 90, forks: number(rows, 7, i),
+            live: number(rows, 5, i) == 1 && number(rows, 6, i) > now - 360, forks: number(rows, 7, i),
         })
     }
-    http.Response.text(200, portal.render_ichor_hero_page(stats, cards)).with_content_type(HTML)
+    http.Response.text(200, portal.render_ichor_hero_page(stats, cards)).with_content_type(HTML).with_header("Cache-Control", PUBLIC_PAGE)
 }
 
 priv fn browse(cfg: Config, mut hub: ichor_sync.HubStore, mut db: bsqlite.Database, node: Node, owner: str, name: str, req: http.Request, now: i64)
     -> http.Response needs { std.sys.Fs } fails { bsqlite.Error, forge.Error } {
     let r = db.query_params("""
-SELECT r.visibility,r.description,r.updated_at,r.git_bytes+r.lfs_bytes,n.machine_class,n.share_presence,n.last_seen_at,n.uptime_started_at,
+SELECT r.visibility,r.description,r.updated_at,r.git_bytes+r.lfs_bytes,n.machine_class,(n.share_presence=1 AND n.revoked_at IS NULL),n.last_seen_at,n.uptime_started_at,
 (SELECT COUNT(*) FROM hub_repos f WHERE f.fork_of_id=r.repo_id AND f.visibility='public'),src.owner,src.name
 FROM hub_repos r JOIN hub_nodes n ON n.node_id=r.home_node_id
 LEFT JOIN hub_repos src ON src.repo_id=r.fork_of_id AND src.visibility='public'
@@ -462,7 +497,7 @@ WHERE r.owner=? AND r.name=? AND r.published_seq>0
     let path = http.Form.get_cloned(query, "path") ?? ""
     if !ref.is_empty() && ref != projection.default_branch && ref != "refs/heads/${projection.default_branch}" &&
         ref != projection.head_oid && ref != "HEAD" { return http.Response.status(404) }
-    let live = number(r, 5) == 1 && number(r, 6) > now - 90
+    let live = number(r, 5) == 1 && number(r, 6) > now - 360
     let started = number(r, 7)
     let page = portal.HubRepoPageView {
         owner: owner.clone(), name: name.clone(), base_url: cfg.public_url.clone(), description: field(r, 1),

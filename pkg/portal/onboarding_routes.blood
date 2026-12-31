@@ -186,7 +186,8 @@ priv fn onboarding_view(mut fs: forge.ForgeStore, cfg: PortalConfig, snap: core.
         is_mac: mac, slots: if mac { snap.policy.mac_max_concurrent.to_i64() } else { snap.policy.local_max_concurrent.to_i64() },
         mode: cfg.machine_mode.clone(), cap_usd: (snap.policy.monthly_budget_cents / 100).to_i64(),
         hub_state: if paired_hub(cfg) { "paired" } else { "off" }, hub_synced_ago: last_sync(cfg, now),
-        hub_account: cfg.default_owner.clone(), portal_url: cfg.public_url.strip_suffix("/") ?? cfg.public_url.clone(),
+        hub_account: if cfg.ichor_hub_owner.is_empty() { cfg.default_owner.clone() } else { cfg.ichor_hub_owner.clone() },
+        portal_url: cfg.public_url.strip_suffix("/") ?? cfg.public_url.clone(),
         agent_token: token.clone(), pairing_code: code.clone(), cloud_tab: tab.clone(),
     }
     let repos = repos.clone()
@@ -205,6 +206,11 @@ priv fn onboarding_view(mut fs: forge.ForgeStore, cfg: PortalConfig, snap: core.
         }
     }
     if !badges.viewer.is_admin { return ob }
+    if pending_hub_pair(cfg) is .Some(pair) && pair.expires_at > now {
+        ob.hub_state = "waiting"
+        ob.hub_pair_url = pair.verify_url.clone()
+        ob.hub_pair_code = pair.code.clone()
+    }
     ob.sandbox_on = local_sandbox()
     ob.chip = command_text("uname", ["-m"]) ?? ""
     if mac {
@@ -511,7 +517,23 @@ priv fn connect_agent(cfg: PortalConfig, kind: str, token: str) -> bool needs { 
     false
 }
 
-priv fn onboarding_route(mut store: core.Store, mut fs: forge.ForgeStore, cfg: PortalConfig, user: SessionUser,
+priv fn valid_hub_repo(slug: str) -> bool {
+    let parts = slug.split("/")
+    parts.len() == 2 && forge.valid_slug(parts[0]) && forge.valid_slug(parts[1])
+}
+
+priv fn request_hub_fork(cfg: PortalConfig, slug: str) -> http.Response needs { netffi.Transport } {
+    if !valid_hub_repo(slug) { return http.Response.status(400) }
+    if !paired_hub(cfg) { return http.Response.status(409) }
+    let reply = netffi.Transport.request("POST", "${hub_url(cfg)}/hub/$slug/fork", hub_headers(cfg, false), "{}", 15000)
+        ?? return sync_error("Hub unavailable.")
+    if reply.status != 202 && reply.status != 200 {
+        return http.Response.status(if reply.status == 409 { 409 } else { 502 })
+    }
+    http.Response.text(202, "{\"ok\":true,\"repo\":\"$slug\",\"status\":\"queued\"}").with_content_type("application/json")
+}
+
+priv fn onboarding_route(mut store: core.Store, mut fs: forge.ForgeStore, current: PortalConfig, user: SessionUser,
     badges: RailBadges, snap: core.DashboardSnapshot, repos: Vec<forge.Repo>, req: http.Request, body: str, now: i64, kind: str, flash: str)
     -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, netffi.RawNet, netffi.Transport } {
     let rid = req.route_id()
@@ -520,9 +542,43 @@ priv fn onboarding_route(mut store: core.Store, mut fs: forge.ForgeStore, cfg: P
     let token = ""
     let tool = ""
     let message = flash.clone()
-    let tab = form_get(parse_form(std.text.from_utf8_slice(req.query()) ?? ""), "tab", "machines")
+    let query = http.Form.parse(std.text.from_utf8_slice(req.query()) ?? return http.Response.status(400))
+    let tab = http.Form.get_cloned(query, "tab") ?? "machines"
+    let action = ""
+    let slug = ""
+    if rid == ROUTE_ONBOARDING {
+        for (key, value) in query {
+            if key != "pair" && key != "fork" && key != "open" && key != "import" { continue }
+            if !action.is_empty() || (if key == "pair" { value != "1" } else { !valid_hub_repo(value) }) {
+                return http.Response.status(400)
+            }
+            action = key.clone()
+            slug = value.clone()
+        }
+    }
+    let approved = rid == ROUTE_ONBOARDING && action != "fork" && user.is_admin && check_pending_pair(current, now)
+    let cfg = if approved { effective_portal_config(current) } else { current.clone() }
     match rid {
-        ROUTE_ONBOARDING => {}
+        ROUTE_ONBOARDING => {
+            if approved { message = "Paired with ichor.run." }
+            if action == "pair" {
+                message = if pending_hub_pair(cfg).is_some() { "Approve pairing on ichor.run." }
+                    else if paired_hub(cfg) { "Paired with ichor.run." }
+                    else { "Open step 3 to pair with ichor.run." }
+            } else if action == "open" {
+                if ci_repo(repos, slug).is_some() { return redirect_see_other("/repos/$slug") }
+                message = "No local repository named $slug."
+            } else if action == "import" {
+                message = if repos.is_empty() { "Open step 2 and enter $slug under Import from GitHub." }
+                    else { "In Repositories, choose Import from GitHub and enter https://github.com/$slug." }
+            } else if action == "fork" {
+                if !user.is_admin { return http.Response.status(403) }
+                if paired_hub(cfg) {
+                    return redirect_see_other("${hub_url(cfg)}/hub/$slug/fork").with_header("Cache-Control", "no-store")
+                }
+                message = "Pair with ichor.run first to fork $slug."
+            }
+        }
         ROUTE_OB_MACHINE => {
             let mode = form_get(form, "mode", "")
             let slots = form_u64(form, "slots", 0)
@@ -553,7 +609,7 @@ priv fn onboarding_route(mut store: core.Store, mut fs: forge.ForgeStore, cfg: P
             if rid == ROUTE_OB_CHECK { return check_repo(mut fs, cfg, repo, now) }
             return publish_toggle(mut fs, cfg, repo, form_get(form, "publish", ""), now)
         }
-        ROUTE_OB_PAIR => return pair_hub(cfg, body)
+        ROUTE_OB_PAIR => return pair_hub(cfg, req, body, now)
         ROUTE_OB_CONNECT | ROUTE_OB_TOKEN => {
             if rid == ROUTE_OB_CONNECT {
                 tool = form_get(form, "kind", "")
@@ -587,33 +643,108 @@ priv fn onboarding_route(mut store: core.Store, mut fs: forge.ForgeStore, cfg: P
     html_response(render_onboarding_page(badges, ob, kind, message)).with_header("Cache-Control", "no-store")
 }
 
-priv fn pair_hub(cfg: PortalConfig, body: str) -> http.Response needs { std.sys.Fs, netffi.Transport } {
-    let cli = body.trim().starts_with("{")
-    let input = if cli { std.json.decode<Map<str, str>>(body) ?? return http.Response.status(400) } else { parse_form(body) }
-    let url = form_get(input, "hub_url", cfg.ichor_hub_url)
-    let base = url.strip_suffix("/") ?? url.clone()
-    let token = form_get(input, "token", "")
-    if base.is_empty() || !valid_issuer(base) || invalid_reviewer_field(token) || (cli && token.is_empty()) { return http.Response.status(400) }
-    let headers = if token.is_empty() { "Content-Type: application/json" } else { "Content-Type: application/json\nAuthorization: Bearer $token" }
-    let payload = "{\"owner\":${std.json.encode(cfg.default_owner)},\"machine_class\":${std.json.encode(cfg.machine_mode)}}"
-    let reply = netffi.Transport.request("POST", "$base/v1/hub/nodes/register", headers, payload, 15000)
-        ?? return if cli { http.Response.status(502) } else { onboard_error(cfg, "Could not reach the hub.") }
-    if reply.status != 200 && reply.status != 201 {
-        if cli { return http.Response.status(409) }
-        return onboard_error(cfg, "Registration failed. Check the owner or pair using an existing hub token.")
+@derive(std.Json)
+priv struct PendingHubPair {
+    hub_url: str
+    token: str
+    code: str
+    verify_url: str
+    expires_at: i64
+}
+
+@derive(std.Json)
+priv struct HubChallenge {
+    code: str
+    verify_url: str
+    expires_in: i64
+}
+
+priv fn pending_hub_pair(cfg: PortalConfig) -> Option<PendingHubPair> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(ci_file(cfg, "hub_pair_pending.json")) ?? return .None
+    .Some(std.json.decode<PendingHubPair>(raw) ?? return .None)
+}
+
+priv fn approve_hub_pair(cfg: PortalConfig, base: str, token: str, pending: bool) -> u16 needs { std.sys.Fs, netffi.Transport } {
+    if !forge.valid_oid(token.strip_prefix("ichn_") ?? "") { return 400 }
+    let reply = netffi.Transport.request("GET", "$base/v1/hub/pair/status", "Authorization: Bearer $token", "", 15000) ?? return 502
+    if reply.status == 202 { return 202 }
+    if reply.status == 404 { return 404 }
+    if reply.status != 200 { return 502 }
+    let node = std.json.decode<Map<str, str>>(reply.body) ?? return 502
+    let id = form_get(node, "node_id", "")
+    let owner = form_get(node, "owner", "")
+    if form_get(node, "status", "") != "approved" || !forge.valid_slug(id) || !forge.valid_slug(owner) { return 502 }
+    if pending {
+        let current = pending_hub_pair(cfg) ?? return 409
+        if current.token != token { return 409 }
     }
-    let node = std.json.decode<NodeCredentials>(reply.body) ?? return http.Response.status(502)
-    if node.node_id.is_empty() || node.node_token.is_empty() || invalid_reviewer_field(node.node_token) { return http.Response.status(502) }
     let file = ci_file(cfg, "settings.json")
-    let settings = settings_file(file, PortalSettings {}) ?? return http.Response.status(503)
-    let keys = saved_secrets(cfg) ?? return http.Response.status(503)
-    settings.ichor_hub_url = base
-    settings.ichor_hub_node_id = node.node_id.clone()
-    keys.insert("ichor_hub_node_token", node.node_token.clone())
-    write_reviewer_key(ci_file(cfg, "settings.secrets.json"), std.json.encode(keys)) ?? return http.Response.status(500)
-    std.sys.Fs.write_durable(file, std.json.encode(settings), .Stable) ?? return http.Response.status(500)
-    if cli { return http.Response.text(200, "{\"ok\":true}").with_content_type("application/json") }
-    onboard_ok(cfg, "Paired with the hub.")
+    let settings = settings_file(file, PortalSettings {}) ?? return 503
+    let keys = saved_secrets(cfg) ?? return 503
+    settings.ichor_hub_url = base.clone()
+    settings.ichor_hub_node_id = id
+    settings.ichor_hub_owner = owner.clone()
+    if cfg.default_owner.is_empty() || cfg.default_owner == "ichor" { settings.default_owner = owner }
+    keys.insert("ichor_hub_node_token", token.clone())
+    write_reviewer_key(ci_file(cfg, "settings.secrets.json"), std.json.encode(keys)) ?? return 500
+    std.sys.Fs.write_durable(file, std.json.encode(settings), .Stable) ?? return 500
+    if (try std.sys.Fs.remove(ci_file(cfg, "hub_pair_pending.json"))) is .Err(err) && !(err.kind is .NotFound) { return 500 }
+    200
+}
+
+priv fn check_pending_pair(cfg: PortalConfig, now: i64) -> bool needs { std.sys.Fs, netffi.Transport } {
+    let pair = pending_hub_pair(cfg) ?? return false
+    let result = if pair.expires_at <= now { 404 } else { approve_hub_pair(cfg, pair.hub_url, pair.token, true) }
+    if result == 404 && pending_hub_pair(cfg) is .Some(current) && current.token == pair.token {
+        std.sys.Fs.remove(ci_file(cfg, "hub_pair_pending.json")) ?? return false
+    }
+    result == 200
+}
+
+priv fn pair_hub(cfg: PortalConfig, req: http.Request, body: str, now: i64) -> http.Response
+    needs { std.sys.Fs, std.sys.Process, netffi.RawNet, netffi.Transport } {
+    let json_type = (req.header("Content-Type") ?? "").starts_with("application/json")
+    let json_body = body.trim().starts_with("{") || (json_type && !body.is_empty())
+    let api = json_body || json_type || (req.header("Accept") ?? "").contains("application/json")
+    let input = if json_body { std.json.decode<Map<str, str>>(body) ?? return http.Response.status(400) } else { parse_form(body) }
+    let url = form_get(input, "hub_url", cfg.ichor_hub_url).trim()
+    let base = if url.is_empty() { "https://ichor.run" } else { url.strip_suffix("/") ?? url.clone() }
+    if base.is_empty() || !valid_issuer(base) { return http.Response.status(400) }
+    let token = form_get(input, "token", "")
+    if !token.is_empty() {
+        if !json_body { return http.Response.status(400) }
+        let result = approve_hub_pair(cfg, base, token, false)
+        if result == 202 || result == 404 { return http.Response.status(401) }
+        if result != 200 { return http.Response.status(result) }
+        return http.Response.text(200, r#"{"ok":true}"#).with_content_type("application/json")
+    }
+    let secret = "ichn_${netffi.random_hex(32) ?? return http.Response.status(500)}"
+    let fields: Map<str, str> = Map.new()
+    fields.insert("token_hash", netffi.hex_encode(std.crypto.sha256(std.bytes.of_str(secret))))
+    fields.insert("label", form_get(input, "label", "Ichor node"))
+    fields.insert("machine_class", command_text("uname", ["-sm"]) ?? cfg.machine_mode.clone())
+    fields.insert("node_id", if base == hub_url(cfg) { cfg.ichor_hub_node_id.clone() } else { "" })
+    let reply = netffi.Transport.request("POST", "$base/v1/hub/pair/start", "Content-Type: application/json", std.json.encode(fields), 15000)
+        ?? return if api { http.Response.status(502) } else { onboard_error(cfg, "Could not reach the hub.") }
+    if reply.status != 201 {
+        return if api { http.Response.status(502) } else { onboard_error(cfg, "Could not start pairing. Try again.") }
+    }
+    let challenge = std.json.decode<HubChallenge>(reply.body) ?? return http.Response.status(502)
+    let code = challenge.code
+    let verify = challenge.verify_url
+    if code.len() != 9 || code.byte(4) != '-' || challenge.expires_in <= 0 || challenge.expires_in > 600 ||
+        !valid_issuer(verify.strip_suffix("/pair?code=$code") ?? return http.Response.status(502)) ||
+        !(verify.starts_with("https://") || verify.starts_with("http://")) { return http.Response.status(502) }
+    for i in 0..code.len() {
+        if i != 4 && !std.text.is_ascii_alnum(code.byte(i)) { return http.Response.status(502) }
+    }
+    let pending = PendingHubPair { hub_url: base, token: secret, code: code.clone(), verify_url: verify.clone(), expires_at: now + challenge.expires_in }
+    write_reviewer_key(ci_file(cfg, "hub_pair_pending.json"), std.json.encode(pending)) ?? return http.Response.status(500)
+    if api {
+        let data = "{\"status\":\"waiting\",\"code\":\"$code\",\"verify_url\":${std.json.encode(verify)},\"expires_in\":${challenge.expires_in}}"
+        return http.Response.text(202, data).with_content_type("application/json").with_header("Cache-Control", "no-store")
+    }
+    onboard_ok(cfg, "Approve pairing on ichor.run.")
 }
 
 priv fn publish_toggle(mut fs: forge.ForgeStore, cfg: PortalConfig, repo: forge.Repo, publish: str, now: i64)
@@ -796,7 +927,7 @@ priv fn confirm_publish(cfg: PortalConfig, repo: forge.Repo, pending: str, propo
     if !receipt.ok || receipt.seq != proposed.seq || receipt.epoch != proposed.epoch || receipt.tree_head_sig.is_empty() {
         return sync_error("Hub did not accept this snapshot.")
     }
-    let remote = match remote_snapshot(cfg, repo.owner, repo.name, proposed.seq - 1) {
+    let remote = match remote_snapshot(cfg, proposed.owner, proposed.name, proposed.seq - 1) {
         .Ok(.Some(result)) => result
         _ => return sync_error("Cannot confirm the published journal.")
     }
@@ -848,7 +979,9 @@ priv fn publish_snapshot(mut fs: forge.ForgeStore, cfg: PortalConfig, repo: forg
         lfs.push(sync_protocol.LfsObjectRef { oid: oid.clone(), size_bytes: size })
     }
     let previous = sync_base(cfg, .Some(repo.clone())) ?? return http.Response.status(500)
-    let remote = match remote_snapshot(cfg, repo.owner, repo.name, previous.seq) {
+    let sync_repo_id = if previous.id.is_empty() { repo.id.clone() } else { previous.id.clone() }
+    let hub_owner = if cfg.ichor_hub_owner.is_empty() { repo.owner.clone() } else { cfg.ichor_hub_owner.clone() }
+    let remote = match remote_snapshot(cfg, hub_owner, repo.name, previous.seq) {
         .Ok(result) => result
         .Err(msg) => return sync_error(msg)
     }
@@ -869,11 +1002,17 @@ priv fn publish_snapshot(mut fs: forge.ForgeStore, cfg: PortalConfig, repo: forg
     }
     let url = "${hub_url(cfg)}/v1/sync"
     let headers = hub_headers(cfg, false)
-    let request = "{\"owner\":${std.json.encode(repo.owner)},\"name\":${std.json.encode(repo.name)},\"visibility\":\"public\"}"
+    let fields: Map<str, str> = Map.new()
+    fields.insert("repo_id", sync_repo_id.clone())
+    fields.insert("owner", hub_owner.clone())
+    fields.insert("name", repo.name.clone())
+    fields.insert("visibility", "public")
+    fields.insert("description", repo.description.clone())
+    let request = std.json.encode(fields)
     let response = netffi.Transport.request("POST", "$url/lease", headers, request, 15000) ?? return sync_error("Hub lease unavailable.")
     if response.status != 200 { return sync_error("Hub refused the lease.") }
     let lease = std.json.decode<sync_protocol.SyncLease>(response.body) ?? return sync_error("Invalid lease.")
-    if lease.node_id != cfg.ichor_hub_node_id || lease.repo_id.is_empty() || lease.expires_at <= now || lease.epoch <= 0 {
+    if lease.node_id != cfg.ichor_hub_node_id || lease.repo_id != sync_repo_id || lease.expires_at <= now || lease.epoch <= 0 {
         return sync_error("Lease does not belong to this node.")
     }
     let seq = 1i64
@@ -889,7 +1028,7 @@ priv fn publish_snapshot(mut fs: forge.ForgeStore, cfg: PortalConfig, repo: forg
     let proposal = sync_protocol.PublishProposal {
         lease: lease.clone(), expected_refs: prior,
         manifest: sync_protocol.SnapshotManifest {
-            repo_id: lease.repo_id.clone(), owner: repo.owner.clone(), name: repo.name.clone(), visibility: "public",
+            repo_id: lease.repo_id.clone(), owner: hub_owner, name: repo.name.clone(), visibility: "public",
             home_node_id: lease.node_id.clone(), epoch: lease.epoch, seq, base_root: base, refs, bundles: [bundle], projection,
             lfs_objects: lfs, published_at: now,
         },

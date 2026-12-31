@@ -9,11 +9,14 @@ layer FakeCliTransport: netffi.Transport {
         timeout_ms: u64,
     ) -> netffi.HttpReply fails { netffi.Error } {
         let _ = timeout_ms
-        assert !headers_nl.contains("LOCAL-ADMIN-MARKER-123")
-        if method == "POST" && url == "http://127.0.0.1:38911/hub/someone/project/fork" {
-            assert !headers_nl.contains("Authorization:")
-            return netffi.HttpReply { status: 401u32, body: "", headers: "" }
+        if method == "POST" && url == "http://127.0.0.1:8080/api/sync/poll-hub" {
+            assert headers_nl.contains("Authorization: Bearer LOCAL-ADMIN-MARKER-123")
+            assert body.contains("\"fork\":\"someone/project\"") && !body.contains("LOCAL-ADMIN-MARKER-123")
+            let matched = body.contains("\"hub_url\":\"https://ichor.run\"")
+            return netffi.HttpReply { status: if matched { 202 } else { 409 }, body: "{}", headers: "" }
         }
+        assert !headers_nl.contains("LOCAL-ADMIN-MARKER-123") && !body.contains("LOCAL-ADMIN-MARKER-123")
+        assert !headers_nl.contains("only-for-default-hub")
         if method == "GET" && url == "http://127.0.0.1:8080/healthz" {
             return netffi.HttpReply { status: 200u32, body: "{\"status\":\"ok\",\"service\":\"ichor\"}", headers: "" }
         }
@@ -87,7 +90,7 @@ layer OfflineCliTransport: netffi.Transport {
 }
 
 test "version and help output in human and json modes" {
-    provide { std.sys.Host, FakeCliTransport } {
+    provide { std.sys.Host, netffi.RawNet, FakeCliTransport } {
         let vh = run_cli(["version"])
         assert vh.exit_code == 0u8
         assert vh.stdout.contains("ichor 0.1.0")
@@ -156,7 +159,7 @@ test "url, repo slug, agent kind, token, and remote validators" {
 }
 
 test "arg parsing and usage exit codes" {
-    provide { std.sys.Host, FakeCliTransport } {
+    provide { std.sys.Host, netffi.RawNet, FakeCliTransport } {
         let bad_cmd = run_cli(["bogus"])
         assert bad_cmd.exit_code == 2u8
         assert bad_cmd.stderr.contains("unknown command")
@@ -182,7 +185,7 @@ test "arg parsing and usage exit codes" {
 }
 
 test "git-setup renders insteadOf command and refuses rewrite loop" {
-    provide { std.sys.Host, FakeCliTransport } {
+    provide { std.sys.Host, netffi.RawNet, FakeCliTransport } {
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("ICHOR_LOCAL_URL", "http://127.0.0.1:8080")
             let h = run_cli(["git-setup"])
@@ -203,7 +206,7 @@ test "git-setup renders insteadOf command and refuses rewrite loop" {
 }
 
 test "status uses bearer token and renders human summary or raw json" {
-    provide { std.sys.Host, FakeCliTransport } {
+    provide { std.sys.Host, netffi.RawNet, FakeCliTransport } {
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("ICHOR_LOCAL_URL", "http://127.0.0.1:8080")
             std.sys.Env.Test.set("ICHOR_ADMIN_TOKEN", "test-admin")
@@ -226,7 +229,7 @@ test "status uses bearer token and renders human summary or raw json" {
 }
 
 test "status fails cleanly when node is offline" {
-    provide { std.sys.Host, OfflineCliTransport } {
+    provide { std.sys.Host, netffi.RawNet, OfflineCliTransport } {
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("ICHOR_LOCAL_URL", "http://127.0.0.1:8080")
             let r = run_cli(["status", "--json"])
@@ -238,7 +241,7 @@ test "status fails cleanly when node is offline" {
 }
 
 test "up reports already running when healthy and fails offline without server binary" {
-    provide { std.sys.Host, FakeCliTransport } {
+    provide { std.sys.Host, netffi.RawNet, FakeCliTransport } {
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("ICHOR_LOCAL_URL", "http://127.0.0.1:8080")
             let h = run_cli(["up"])
@@ -251,7 +254,7 @@ test "up reports already running when healthy and fails offline without server b
             assert j.stdout.contains("\"state\":\"running\"")
         }
     }
-    provide { std.sys.Host, OfflineCliTransport } {
+    provide { std.sys.Host, netffi.RawNet, OfflineCliTransport } {
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("ICHOR_LOCAL_URL", "http://127.0.0.1:8080")
             std.sys.Env.Test.set("ICHOR_SERVER_BIN", "/nonexistent/ichor-server")
@@ -263,7 +266,7 @@ test "up reports already running when healthy and fails offline without server b
 }
 
 test "sync queries status and publishes with --now" {
-    provide { std.sys.Host, FakeCliTransport } {
+    provide { std.sys.Host, netffi.RawNet, FakeCliTransport } {
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("ICHOR_LOCAL_URL", "http://127.0.0.1:8080")
             let s = run_cli(["sync", "--json"])
@@ -286,11 +289,15 @@ test "sync queries status and publishes with --now" {
 }
 
 test "fork never sends local admin credentials to a custom hub" {
-    provide { std.sys.Host, FakeCliTransport } {
+    provide { std.sys.Host, netffi.RawNet, FakeCliTransport } {
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("ICHOR_ADMIN_TOKEN", "LOCAL-ADMIN-MARKER-123")
             let r = run_cli(["fork", "someone/project", "--hub", "http://127.0.0.1:38911"])
-            assert r.exit_code == 1u8 && r.stderr.contains("HTTP 401")
+            assert r.exit_code == 1u8 && r.stderr.contains("ichor pair")
+            assert run_cli(["fork", "someone/project", "--hub", "https://ichor.run"]).exit_code == 0u8
+            std.sys.Env.Test.set("ICHOR_LOCAL_URL", "https://ichor.run/")
+            assert run_cli(["fork", "someone/project", "--hub", "https://ichor.run"]).exit_code == 1u8
+            assert run_cli(["fork", "someone/project", "--hub", "https://ichor.run/custom"]).exit_code == 1u8
         }
         let d = std.r#test.TempDir.new()?
         defer d.close_quiet()
@@ -298,13 +305,19 @@ test "fork never sends local admin credentials to a custom hub" {
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("ICHOR_CONFIG_DIR", d.path())
             assert read_local_token() == "LOCAL-ADMIN-MARKER-123"
-            assert read_hub_token().is_empty()
+            assert read_hub_token("https://ichor.run").is_empty()
+            let _ = save_hub_config("https://ichor.run", "only-for-default-hub")
+            assert read_hub_token("https://ichor.run") == "only-for-default-hub"
+            let other = run_cli(["fork", "someone/project", "--hub", "https://other.example"])
+            assert other.exit_code == 1u8 && other.stderr.contains("ichor pair")
+            std.sys.Env.Test.set("ICHOR_HUB_TOKEN", "LOCAL-ADMIN-MARKER-123")
+            assert run_cli(["fork", "acme/flame"]).exit_code == 1u8
         }
     }
 }
 
 test "fork calls default and custom hub with auth token" {
-    provide { std.sys.Host, FakeCliTransport } {
+    provide { std.sys.Host, netffi.RawNet, FakeCliTransport } {
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("ICHOR_HUB_URL", "https://ichor.run")
             std.sys.Env.Test.set("ICHOR_HUB_TOKEN", "hub-tok-123456")
@@ -319,8 +332,81 @@ test "fork calls default and custom hub with auth token" {
     }
 }
 
+layer BrowserCliHub(root: str, expire: bool): netffi.Transport needs { std.sys.Fs, std.sys.Stdio.CaptureControl } {
+    fn request(method: str, url: str, headers_nl: str, body: str, timeout_ms: u64) -> netffi.HttpReply fails { netffi.Error } {
+        assert timeout_ms > 0
+        if url == "http://127.0.0.1:8080/onboarding/hub/pair" {
+            assert method == "POST" && headers_nl.contains("Authorization: Bearer LOCAL-ADMIN-MARKER-123")
+            assert body.contains("\"token\":\"ichn_") && body.contains("\"hub_url\":\"https://ichor.run\"")
+            std.sys.Fs.write_atomic("$root/forwarded", body) ?? fail netffi.Error.Transport { code: 1, detail: "fixture" }
+            return netffi.HttpReply { status: 200, body: "{}", headers: "" }
+        }
+        assert !headers_nl.contains("LOCAL-ADMIN-MARKER-123") && !body.contains("LOCAL-ADMIN-MARKER-123")
+        if method == "POST" && url == "https://ichor.run/v1/hub/pair/start" {
+            assert !body.contains("ichn_") && !headers_nl.contains("Authorization")
+            assert body.contains("\"machine_class\":") && body.contains("\"token_hash\":")
+            std.sys.Fs.write_atomic("$root/request", body) ?? fail netffi.Error.Transport { code: 1, detail: "fixture" }
+            let ttl: i64 = if expire { 1 } else { 600 }
+            return netffi.HttpReply { status: 201, headers: "",
+                body: "{\"code\":\"ABCD-EFGH\",\"verify_url\":\"https://ichor.run/pair?code=ABCD-EFGH\",\"expires_in\":$ttl}" }
+        }
+        assert method == "GET" && url == "https://ichor.run/v1/hub/pair/status"
+        let prompt = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert prompt.split("ABCD-EFGH").len() == 3 && prompt.contains("https://ichor.run/pair?code=ABCD-EFGH") && !prompt.contains("ichn_")
+        let token = (headers_nl.split("Bearer ").get(1) ?? "").split("\n")[0].clone()
+        assert token.starts_with("ichn_") && token.len() == 69
+        let hash = netffi.hex_encode(std.crypto.sha256(std.bytes.of_str(token)))
+        assert (std.sys.Fs.read_text("$root/request") ?? "").contains(hash)
+        if expire || !(std.sys.Fs.exists("$root/polled") ?? false) {
+            std.sys.Fs.write_atomic("$root/polled", "1") ?? fail netffi.Error.Transport { code: 1, detail: "fixture" }
+            return netffi.HttpReply { status: 202, body: r#"{"status":"pending"}"#, headers: "" }
+        }
+        if !(std.sys.Fs.exists("$root/retried") ?? false) {
+            std.sys.Fs.write_atomic("$root/retried", "1") ?? fail netffi.Error.Transport { code: 1, detail: "fixture" }
+            return netffi.HttpReply { status: 503, body: "", headers: "" }
+        }
+        return netffi.HttpReply { status: 200, body: r#"{"status":"approved","owner":"robin","node_id":"node1"}"#, headers: "" }
+    }
+}
+
+test "browser pairing prints the code and URL before polling and forwards only after approval" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Test, BrowserCliHub(dir.path(), false) } {
+            std.sys.Env.Test.set("ICHOR_ADMIN_TOKEN", "LOCAL-ADMIN-MARKER-123")
+            std.sys.Env.Test.set("ICHOR_CONFIG_DIR", dir.path())
+            let result = run_cli(["pair", "--hub", "https://ichor.run/", "--label", "Studio", "--json"])
+            assert result.exit_code == 0u8 && result.stdout.contains("\"mode\":\"server\"")
+            assert std.sys.Fs.read_text(dir.join("request")?)?.contains("\"label\":\"Studio\"")
+            assert std.sys.Fs.exists(dir.join("polled")?)? && std.sys.Fs.exists(dir.join("retried")?)?
+            let file = dir.join("hub.json")?
+            assert (std.sys.Fs.stat(file)?.mode & 0o777u16) == 0o600u16
+            let config = std.json.decode<HubConfig>(std.sys.Fs.read_text(file)?)?
+            assert config.token.starts_with("ichn_") && config.hub_url == "https://ichor.run"
+            assert std.sys.Fs.read_text(dir.join("forwarded")?)?.contains(config.token)
+            assert !result.stdout.contains(config.token) && !result.stderr.contains(config.token)
+        }
+    }
+}
+
+test "browser pairing times out without saving or forwarding an unapproved token" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Test, BrowserCliHub(dir.path(), true) } {
+            std.sys.Env.Test.set("ICHOR_CONFIG_DIR", dir.path())
+            let result = run_cli(["pair"])
+            assert result.exit_code == 1u8 && result.stderr.contains("expired")
+            assert !std.sys.Fs.exists(dir.join("hub.json")?)? && !std.sys.Fs.exists(dir.join("forwarded")?)?
+            assert run_cli(["pair", "--label"]).exit_code == 2u8
+            assert run_cli(["pair", "--hub", "ftp://bad"]).exit_code == 2u8
+        }
+    }
+}
+
 test "pair links via server, persists mode 0600 hub.json, and handles offline fallback" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, netffi.RawNet } {
         let d = std.r#test.TempDir.new()?
         defer d.close_quiet()
         let cfg_dir = d.join("ichor-cfg")?
@@ -361,7 +447,7 @@ test "pair links via server, persists mode 0600 hub.json, and handles offline fa
 }
 
 test "agent add mints scoped token and renders mcp config for claude, codex, and t3" {
-    provide { std.sys.Host, FakeCliTransport } {
+    provide { std.sys.Host, netffi.RawNet, FakeCliTransport } {
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("ICHOR_LOCAL_URL", "http://127.0.0.1:8080")
             std.sys.Env.Test.set("ICHOR_ADMIN_TOKEN", "test-admin")

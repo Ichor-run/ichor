@@ -67,6 +67,7 @@ pub struct OnboardingStateView {
     pub hub_state: str = "off"
     pub hub_account: str = ""
     pub hub_pair_url: str = ""
+    pub hub_pair_code: str = ""
     pub hub_synced_ago: str = ""
     pub published: bool = false
     pub secret_findings: i64 = -1
@@ -84,6 +85,7 @@ pub struct OnboardingStateView {
 /// Route `GET /onboarding`: five steps from a fresh install to agents pushing code. The first
 /// free check comes before any account, and cloud machines come last because they are optional.
 /// Each step folds once it is done; the next one is open. Forms post under `/onboarding/`.
+/// While pairing waits for approval the page reloads every 3 seconds.
 pub fn render_onboarding_page(badges: RailBadges, ob: OnboardingStateView, flash_kind: str, flash_msg: str) -> str {
     let b = std.bytes.Bytes.with_capacity(98_304)
     let admin = badges.viewer.is_admin
@@ -133,7 +135,9 @@ pub fn render_onboarding_page(badges: RailBadges, ob: OnboardingStateView, flash
     close_step(mut b)
     b.push_str("</div>")
     close_main(mut b)
-    close_page(mut b)
+    let html = close_page(mut b)
+    if ob.hub_state != "waiting" { return html }
+    html.replace("<head><meta charset=\"utf-8\">", "<head><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"3\">")
 }
 
 priv fn open_step(mut b: std.bytes.Bytes, n: u64, done: bool, open: bool, title: str, note: str) {
@@ -226,10 +230,15 @@ priv fn hub_step(mut b: std.bytes.Bytes, ob: OnboardingStateView, admin: bool) {
     if ob.hub_state != "paired" {
         b.push_str("<p>Pairing links this machine to your ichor.run account. Nothing is public until you publish it.</p>")
         if !admin { return }
-        if ob.hub_state == "waiting" && ob.hub_pair_url.starts_with("https://") {
+        if ob.hub_state == "waiting" && (ob.hub_pair_url.starts_with("https://") || ob.hub_pair_url.starts_with("http://")) {
+            if !ob.hub_pair_code.is_empty() {
+                b.push_str("<div><p class=\"dim\">Check that ichor.run shows this code</p><code class=\"ucode\" tabindex=\"0\" aria-label=\"Pairing code\">")
+                escape_into(mut b, ob.hub_pair_code)
+                b.push_str("</code></div>")
+            }
             b.push_str("<div class=\"inline\"><a class=\"btn main\" target=\"_blank\" rel=\"noopener noreferrer\" href=\"")
             escape_into(mut b, ob.hub_pair_url)
-            b.push_str("\">Approve on ichor.run</a><a class=\"btn\" href=\"/onboarding\">I approved it</a></div>")
+            b.push_str("\">Approve on ichor.run</a><a class=\"btn\" href=\"/onboarding\">Check now</a></div><p class=\"dim sm\">This page checks by itself every few seconds.</p>")
         } else {
             one_click(mut b, "/onboarding/hub/pair", "", "", "btn main", "Pair with ichor.run")
         }

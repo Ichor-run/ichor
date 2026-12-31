@@ -1647,6 +1647,18 @@ test "a hub repo page offers fork, open and both clone commands" {
     assert !html.contains("Forked from")
 }
 
+test "the public pages link to the account and carry nothing about the visitor" {
+    let hero = render_ichor_hero_page(HubHeroStats {}, [])
+    let repo = render_hub_repo_page(test_hub_repo())
+    for html in [hero, repo] {
+        assert count_of(html, "href=\"/account\">Account</a>") == 1
+        assert html.split("</header>")[0].contains("href=\"/account\"")
+        assert !html.contains("type=\"hidden\"")
+        assert !html.contains("csrf")
+        assert !html.contains("Sign out")
+    }
+}
+
 test "a hub repo page is honest about a sleeping owner" {
     let r = test_hub_repo()
     let away = render_hub_repo_page(HubRepoPageView { live: false, synced_ago: "12s ago", forked_from: "lumen/flame", ..r.clone() })
@@ -1845,6 +1857,38 @@ test "publishing asks first, and a found secret stops it" {
         let hostile = step_of(render_onboarding_page(b, OnboardingStateView { hub_state: "waiting", hub_pair_url: "javascript:alert(1)", ..ready }, "", ""), 3)
         assert !hostile.contains("javascript:")
         assert hostile.contains("action=\"/onboarding/hub/pair\"")
+    }
+}
+
+test "onboarding reloads by itself only while pairing waits" {
+    provide { std.sys.MemFs } {
+        let b = viewer_badges(seeded_snapshot()?, true)
+        let ready = test_onboarding()
+        let refresh = "<meta http-equiv=\"refresh\" content=\"3\">"
+        for url in ["https://ichor.run/pair?code=ABCD-EFGH", "http://127.0.0.1:8090/pair"] {
+            let html = render_onboarding_page(b, OnboardingStateView { hub_state: "waiting", hub_pair_url: url.clone(), hub_pair_code: "ABCD-EFGH", ..ready.clone() }, "", "")
+            assert_document(html)
+            assert count_of(html, refresh) == 1
+            assert html.split("</head>")[0].contains(refresh)
+            let step = step_of(html, 3)
+            assert step.contains("href=\"$url\">Approve on ichor.run</a>")
+            assert step.contains("<a class=\"btn\" href=\"/onboarding\">Check now</a>")
+            assert step.contains("aria-label=\"Pairing code\">ABCD-EFGH</code>")
+        }
+        for state in ["off", "paired", "", EVIL] {
+            assert !render_onboarding_page(b, OnboardingStateView { hub_state: state.clone(), hub_pair_code: "ABCD-EFGH", ..ready.clone() }, "", "").contains("http-equiv=\"refresh\"")
+        }
+        for url in ["javascript:alert(1)", "data:text/html,x", "//evil.example", "httpx://evil.example", ""] {
+            let step = step_of(render_onboarding_page(b, OnboardingStateView { hub_state: "waiting", hub_pair_url: url.clone(), ..ready.clone() }, "", ""), 3)
+            assert !step.contains("Approve on ichor.run")
+            assert step.contains("action=\"/onboarding/hub/pair\"")
+        }
+        let bare = OnboardingStateView { hub_state: "waiting", hub_pair_url: "https://ichor.run/pair", ..ready.clone() }
+        assert !render_onboarding_page(b, bare, "", "").contains("aria-label=\"Pairing code\"")
+        let evil = render_onboarding_page(b, OnboardingStateView { hub_state: "waiting", hub_pair_url: "http://$EVIL", hub_pair_code: EVIL, ..ready }, "", "")
+        assert_document(evil)
+        assert !evil.contains("alert('x')")
+        assert step_of(evil, 3).contains(EVIL_SAFE)
     }
 }
 
@@ -2107,5 +2151,218 @@ test "a waiting job points at the cloud until there is one" {
         store.upsert_job(test_job(602, "", "queued"))?
         let mixed = store.snapshot(NOW)?
         assert overview_for(mixed, bare).contains("2 jobs waiting. Add Azure/AWS Spot in 2 clicks")
+    }
+}
+
+/// A dark ichor.run page behind sign-in: self-contained, ASCII, and kept out of search.
+priv fn assert_auth(html: str) {
+    assert_document(html)
+    assert_ascii(html)
+    assert count_of(html, "name=\"viewport\"") == 1
+    assert html.contains("<meta name=\"robots\" content=\"noindex\">")
+    assert count_of(html, "--black:#0a0a0a") == 1
+    for tag in ["dl", "dt", "dd", "footer", "option", "small", "em"] {
+        assert count_of(html, "<$tag>") + count_of(html, "<$tag ") == count_of(html, "</$tag>")
+    }
+    for outside in [" src=", "url(http", "url(/", "<link rel=\"preconnect", "<iframe"] { assert !html.contains(outside) }
+}
+
+test "sign-in asks for an email and offers github only when it is on" {
+    let html = render_hub_login_page(HubLoginView { next: "/hub/acme/flame/fork?a=1&b=2" })
+    assert_auth(html)
+    assert_form(html, "/login/email", ["next", "email"])
+    assert html.contains("name=\"next\" value=\"/hub/acme/flame/fork?a=1&amp;b=2\"")
+    assert html.contains("<input type=\"email\" name=\"email\" autocomplete=\"email\" required")
+    assert html.contains(">Send sign-in code</button>")
+    assert !html.contains("GitHub</a></p>")
+    assert !html.contains("/auth/github")
+    assert !html.contains("class=\"or\"")
+    let both = render_hub_login_page(HubLoginView { github_enabled: true, next: "/hub/acme/flame/fork?a=1&b=2" })
+    assert_auth(both)
+    assert both.contains("<p class=\"or\">or</p><a class=\"btn\" href=\"/auth/github?next=%2Fhub%2Facme%2Fflame%2Ffork%3Fa%3D1%26b%3D2\">Continue with GitHub</a>")
+    let only = render_hub_login_page(HubLoginView { github_enabled: true, email_enabled: false })
+    assert_auth(only)
+    assert only.contains("href=\"/auth/github?next=%2Faccount\"")
+    assert !only.contains("<form")
+    assert !only.contains("class=\"or\"")
+    let none = render_hub_login_page(HubLoginView { email_enabled: false })
+    assert_auth(none)
+    assert none.contains("Sign-in is not configured on this hub yet.")
+    assert !none.contains("<form")
+    assert !both.contains("Sign-in is not configured")
+}
+
+test "the code step names the email and posts the code with it" {
+    let html = render_hub_login_page(HubLoginView { step: "code", email: "robin+dev@example.com", next: "/pair?code=AB" })
+    assert_auth(html)
+    assert html.contains("We sent a 6-digit code to robin+dev@example.com.")
+    assert html.contains("10 minutes")
+    assert_form(html, "/login/verify", ["email", "next", "code"])
+    assert html.contains("name=\"email\" value=\"robin+dev@example.com\"")
+    assert html.contains("name=\"next\" value=\"/pair?code=AB\"")
+    for part in ["name=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" pattern=\"[0-9]{6}\" maxlength=\"6\" required placeholder=\"123456\"", ">Verify and sign in</button>", "href=\"/login?next=%2Fpair%3Fcode%3DAB\">Use a different email</a>"] {
+        assert html.contains(part)
+    }
+    assert !html.contains("aria-invalid=\"true\"")
+    let wrong = render_hub_login_page(HubLoginView { step: "code", email: "a@b.example", error_msg: "That code is wrong", notice_msg: "New code sent" })
+    assert_auth(wrong)
+    assert wrong.contains("id=\"problem\" role=\"alert\">That code is wrong</p>")
+    assert wrong.contains("role=\"status\">New code sent</p>")
+    assert wrong.contains("aria-invalid=\"true\" aria-describedby=\"problem\"")
+}
+
+test "the handle step suggests a name and explains it" {
+    let html = render_hub_login_page(HubLoginView { step: "handle", suggested_handle: "robin" })
+    assert_auth(html)
+    assert_form(html, "/login/handle", ["next", "handle"])
+    for part in ["name=\"handle\" required maxlength=\"39\" pattern=\"[A-Za-z0-9][A-Za-z0-9._\\-]*\"", "autocomplete=\"username\"", "spellcheck=\"false\"", " value=\"robin\"", "Your public ichor.run namespace (for example ichor.run/yourname/repo).", ">Claim handle</button>"] {
+        assert html.contains(part)
+    }
+}
+
+priv fn test_pairing() -> HubPairView {
+    HubPairView { handle: "robin", code: "ABCD-EFGH", label: "Studio shelf", machine_class: "mac-mini", same_network: true }
+}
+
+test "pairing starts with a code and approves in one click on the same network" {
+    let entry = render_hub_pair_page(HubPairView { handle: "robin" })
+    assert_auth(entry)
+    assert entry.contains("<form method=\"get\" action=\"/pair\">")
+    assert_form(entry, "/pair", ["code"])
+    assert entry.contains("name=\"code\" placeholder=\"ABCD-EFGH\" required autocomplete=\"off\"")
+    assert entry.contains("spellcheck=\"false\"")
+    assert entry.contains(">Continue</button>")
+    assert entry.contains("@robin")
+    assert !entry.contains("method=\"post\"")
+    assert_form(render_hub_pair_page(HubPairView { return_app: true }), "/pair", ["return_app", "code"])
+    let near = render_hub_pair_page(test_pairing())
+    assert_auth(near)
+    assert_form(near, "/pair", ["code", "return_app"])
+    for part in ["<form method=\"post\" action=\"/pair\">", "<p class=\"token\">ABCD-EFGH</p>", "name=\"code\" value=\"ABCD-EFGH\"", "name=\"return_app\" value=\"0\"", "<dd>Studio shelf</dd>", "<dd>Mac mini</dd>", "<dd>@robin</dd>", "<p class=\"badge ok\">Requested from this network</p>", ">Approve machine</button>"] {
+        assert near.contains(part)
+    }
+    assert !near.contains("different network")
+    assert !near.contains("back to the Ichor app")
+    let app = render_hub_pair_page(HubPairView { return_app: true, ..test_pairing() })
+    assert app.contains("name=\"return_app\" value=\"1\"")
+    assert app.contains("Approving takes you back to the Ichor app.")
+}
+
+test "pairing from another network needs an explicit yes" {
+    let far = render_hub_pair_page(HubPairView { same_network: false, ..test_pairing() })
+    assert_auth(far)
+    assert_form(far, "/pair", ["code", "return_app", "confirm_remote"])
+    assert far.contains("<p class=\"msg warn\">Requested from a different network. Only approve if you just started pairing on that machine.</p>")
+    assert far.contains("<input type=\"checkbox\" name=\"confirm_remote\" value=\"1\" required><span>I started this pairing request myself</span>")
+    assert !far.contains("Requested from this network")
+    assert render_hub_pair_page(HubPairView { code: "ABCD-EFGH" }).contains("name=\"confirm_remote\"")
+    let gone = render_hub_pair_page(HubPairView { error_msg: "That code expired" })
+    assert_auth(gone)
+    assert gone.contains("role=\"alert\">That code expired</p>")
+}
+
+priv fn test_nodes() -> Vec<HubAccountNodeRow> {
+    [HubAccountNodeRow { node_id: "node_1", label: "Studio shelf", machine_class: "mac-mini", last_seen: "3m ago" }, HubAccountNodeRow { node_id: "node/2", label: "Build box", machine_class: "linux" }, HubAccountNodeRow { node_id: "node_3", label: "Old laptop", machine_class: "macbook", active: false }]
+}
+
+test "the account page lists machines, revokes one and signs out" {
+    let html = render_hub_account_page(HubAccountView { handle: "robin", email: "robin@example.com", github_linked: true, nodes: test_nodes(), flash_kind: "ok", flash_msg: "Machine paired" })
+    assert_auth(html)
+    assert html.contains("<h1>@robin</h1>")
+    assert html.contains("robin@example.com")
+    assert html.contains("GitHub linked")
+    assert html.contains("role=\"status\">Machine paired</p>")
+    assert_form(html, "/logout", [])
+    assert_form(html, "/account/logout-all", [])
+    assert html.contains(">Sign out</button>")
+    assert html.contains(">Sign out all browsers</button>")
+    assert_form(html, "/account/nodes/node_1/revoke", [])
+    assert_form(html, "/account/nodes/node%2F2/revoke", [])
+    assert count_of(html, "/revoke\"") == 2
+    assert !html.contains("Old laptop")
+    assert html.contains("Mac mini. Last seen 3m ago")
+    assert html.contains("Linux. Not seen yet")
+    assert !html.contains("Download Ichor.dmg")
+    assert html.contains("No forks yet.")
+    let bad = render_hub_account_page(HubAccountView { handle: "robin", flash_kind: "err", flash_msg: "Try again" })
+    assert bad.contains("role=\"alert\">Try again</p>")
+}
+
+test "an account without machines shows how to pair and what waits" {
+    let html = render_hub_account_page(HubAccountView { handle: "robin", forks: [
+        HubAccountForkRow { source_slug: "acme/flame", target_slug: "robin/flame", status: "waiting", created_ago: "2m ago" },
+        HubAccountForkRow { source_slug: "acme/ember", target_slug: "robin/ember", status: "pending" },
+        HubAccountForkRow { source_slug: "acme/tide", target_slug: "robin/tide", status: "applied" },
+        HubAccountForkRow { source_slug: "acme/kite", target_slug: "robin/kite", status: "conflict" },
+        HubAccountForkRow { source_slug: "acme/odd", target_slug: "robin/odd", status: EVIL },
+    ] })
+    assert_auth(html)
+    assert !html.contains("GitHub linked")
+    assert !html.contains("/revoke\"")
+    for part in ["href=\"/download/Ichor.dmg\">Download Ichor.dmg</a>", ">ichor pair</code>", "href=\"/pair\">Enter your pairing code</a>"] { assert html.contains(part) }
+    let rows = html.split("aria-labelledby=\"forks\"")[1].split("</section>")[0].split("<li>")
+    assert rows.len() == 6
+    assert rows[1].contains("Will land automatically when you pair your first machine")
+    assert !rows[1].contains("href=\"/robin/flame\"")
+    assert rows[1].contains("href=\"/acme/flame\">acme/flame</a>, 2m ago")
+    for c in [(1u64, "warn", "Waiting"), (2, "warn", "Pending"), (3, "ok", "Applied"), (4, "bad", "Conflict"), (5, "", "Unknown")] {
+        assert rows[c.0].contains("<span class=\"pill ${c.1}\">${c.2}</span>")
+    }
+    assert rows[2].contains("href=\"/robin/ember\">robin/ember</a>")
+    assert count_of(html, "Will land automatically") == 1
+}
+
+test "a fork picks its machine, or waits for the first one" {
+    let nodes = test_nodes()
+    let base = HubForkConfirmView { handle: "robin", source_owner: "acme", source_name: "flame", default_target_name: "flame-2" }
+    let public_note = "This fork will be public on ichor.run. Automated checks stay off on forks until you enable them on your machine."
+    let none = render_hub_fork_confirm_page(base)
+    assert_auth(none)
+    assert_form(none, "/hub/acme/flame/fork", ["target_name"])
+    assert none.contains("No machine paired yet. We will save this fork and deliver it automatically when you pair a Mac or Linux node.")
+    assert none.contains(">Save fork for my first machine</button>")
+    assert none.contains(" value=\"flame-2\"")
+    assert none.contains(">acme/flame</a>")
+    assert none.contains("<span>robin</span>/<input name=\"target_name\"")
+    let one = render_hub_fork_confirm_page(HubForkConfirmView { nodes: [nodes[0].clone(), nodes[2].clone()], ..base.clone() })
+    assert_auth(one)
+    assert_form(one, "/hub/acme/flame/fork", ["target_name", "target_node_id"])
+    assert one.contains("type=\"hidden\" name=\"target_node_id\" value=\"node_1\"")
+    assert one.contains("Delivers to Studio shelf")
+    assert !one.contains("<select")
+    let many = render_hub_fork_confirm_page(HubForkConfirmView { nodes: nodes.clone(), error_msg: "That name is taken", ..base.clone() })
+    assert_auth(many)
+    assert_form(many, "/hub/acme/flame/fork", ["target_name", "target_node_id"])
+    assert many.contains("<select name=\"target_node_id\" required><option value=\"node_1\">Studio shelf</option><option value=\"node/2\">Build box</option></select>")
+    assert !many.contains("Old laptop")
+    assert many.contains("role=\"alert\">That name is taken</p>")
+    for html in [none, one.clone(), many.clone()] { assert html.contains(public_note) }
+    for html in [one, many] {
+        assert !html.contains("No machine paired yet")
+        assert html.contains(">Create fork</button>")
+    }
+    assert render_hub_fork_confirm_page(HubForkConfirmView { default_target_name: "", ..base }).contains(" value=\"flame\"")
+}
+
+test "every hub auth field is escaped" {
+    let node = HubAccountNodeRow { node_id: EVIL, label: EVIL, machine_class: EVIL, last_seen: EVIL }
+    let fork = HubForkConfirmView { handle: EVIL, source_owner: EVIL, source_name: EVIL, default_target_name: EVIL, error_msg: EVIL }
+    let pages: Vec<str> = []
+    for step in ["email", "code", "handle", EVIL] {
+        pages.push(render_hub_login_page(HubLoginView { step: step.clone(), email: EVIL, next: EVIL, github_enabled: true, error_msg: EVIL, notice_msg: EVIL, suggested_handle: EVIL }))
+    }
+    for near in [true, false] {
+        pages.push(render_hub_pair_page(HubPairView { handle: EVIL, code: EVIL, label: EVIL, machine_class: EVIL, same_network: near, return_app: true, error_msg: EVIL }))
+    }
+    pages.push(render_hub_pair_page(HubPairView { handle: EVIL, error_msg: EVIL }))
+    pages.push(render_hub_account_page(HubAccountView { handle: EVIL, email: EVIL, github_linked: true, nodes: [node.clone()], forks: [HubAccountForkRow { source_slug: EVIL, target_slug: EVIL, status: "waiting", created_ago: EVIL }, HubAccountForkRow { source_slug: EVIL, target_slug: EVIL, status: "applied", created_ago: EVIL }], flash_kind: EVIL, flash_msg: EVIL }))
+    pages.push(render_hub_fork_confirm_page(fork))
+    pages.push(render_hub_fork_confirm_page(HubForkConfirmView { nodes: [node.clone()], ..fork.clone() }))
+    pages.push(render_hub_fork_confirm_page(HubForkConfirmView { nodes: [node.clone(), node], ..fork }))
+    for html in pages {
+        assert_auth(html)
+        assert !html.contains(EVIL)
+        assert !html.contains("alert('x')")
+        assert html.contains(EVIL_SAFE)
     }
 }
