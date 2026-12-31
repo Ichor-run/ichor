@@ -8,7 +8,7 @@ test "store seeds defaults and tracks runner lifecycle and calendar cost" {
         store.seed_defaults(base_s)?
 
         let pools = store.list_pools()?
-        assert pools.len() == 8
+        assert pools.len() == 11
 
         // Seeded local nodes start offline until a real agent heartbeats
         let nodes = store.list_local_nodes()?
@@ -255,6 +255,45 @@ test "github included allowance allocates niche windows and rare flows then spil
         )
         assert d_rel_spill.target is .Ichor
         assert d_rel_spill.reason.contains("reserve")
+    }
+}
+
+test "Windows uses a free local slot then the cheapest available Windows Spot pool" {
+    provide { std.sys.MemFs } {
+        let store = Store.open_memory()?
+        defer store.close()
+        store.seed_defaults(1)?
+        let policy = store.load_policy()?
+        let costs = store.cost_summary(1)?
+        let req = parse_job_requirements(["self-hosted", "Windows", "x64", "ci-heavy"], "build")
+        let pools = store.list_pools()?
+        let nodes = store.list_local_nodes()?
+        let offline = effective_pools_for_nodes(pools, nodes)
+        for p in offline {
+            if p.id == "local-windows-x64" { assert !p.enabled && p.max_concurrency == 0 }
+        }
+        assert choose_pool(req, policy, costs, offline) is .Selected { pool_id: "azure-eus2-4vcpu-win-spot", .. }
+        let node = LocalNode { id: "win", os: "windows", arch: "x64", online: true, max_slots: 1, ..nodes[0].clone() }
+        let online = effective_pools_for_nodes(pools, [node.clone()])
+        assert choose_pool(req, policy, costs, online) is .Selected { pool_id: "local-windows-x64", .. }
+        node.active_slots = 1
+        let full = effective_pools_for_nodes(pools, [node])
+        assert choose_pool(req, policy, costs, full) is .Selected { pool_id: "azure-eus2-4vcpu-win-spot", .. }
+        for p in mut online {
+            if p.provider is .Local || p.provider is .Azure { p.active_count = p.max_concurrency }
+        }
+        assert choose_pool(req, policy, costs, online) is .Selected { pool_id: "aws-use1-4vcpu-win-spot", .. }
+        store.set_pool_enabled("azure-eus2-4vcpu-win-spot", false)?
+        store.update_pool_price("Standard_D4alds_v6", "eastus2", 101_000, "windows")?
+        store.update_pool_price("Standard_D4alds_v6", "eastus2", 32_000)?
+        store.seed_defaults(2)?
+        let reseeded = store.list_pools()?
+        assert reseeded.len() == 11
+        for p in reseeded {
+            if p.id == "azure-eus2-4vcpu-win-spot" { assert !p.enabled && p.hourly_usd_micros == 101_000 }
+            if p.id == "azure-eus2-4vcpu-spot" { assert p.hourly_usd_micros == 32_000 }
+        }
+        assert choose_pool(req, policy, costs, effective_pools_for_nodes(reseeded, [])) is .Selected { pool_id: "aws-use1-4vcpu-win-spot", .. }
     }
 }
 

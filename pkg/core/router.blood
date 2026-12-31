@@ -23,7 +23,7 @@ pub enum DispatchDecision {
 pub fn is_self_hosted_eligible(labels: Vec<str>) -> bool {
     for lbl in labels {
         let low = ascii_lower(lbl.trim())
-        if low == "self-hosted" || low == "ichor" || low == "local-mac" || low == "macos-arm64" || low == "ci-heavy" || low == "coolify" {
+        if low == "self-hosted" || low == "ichor" || low == "local-mac" || low == "local-windows" || low == "macos-arm64" || low == "ci-heavy" || low == "coolify" {
             return true
         }
     }
@@ -90,12 +90,22 @@ pub fn effective_pools_for_nodes(pools: [RunnerPool], nodes: [LocalNode]) -> Vec
     for pool in pools {
         let p = pool.clone()
         if p.provider is .Local {
-            let online = for node in nodes {
-                if node.online && node.os == p.os && node.arch == p.arch { break true }
-            } else { false }
+            let online = false
+            let slots: u64 = 0
+            let busy: u64 = 0
+            for node in nodes {
+                if !node.online || node.os != p.os || node.arch != p.arch { continue }
+                online = true
+                if p.os != "windows" { break }
+                slots += node.max_slots
+                busy += node.active_slots
+            }
             if !online {
                 p.enabled = false
                 p.max_concurrency = 0
+            } else if p.os == "windows" {
+                p.max_concurrency = std.num.min(p.max_concurrency, slots)
+                p.active_count = std.num.max(p.active_count, busy)
             }
         }
         effective.push(p)
@@ -140,10 +150,10 @@ pub fn choose_pool(
     let try_local_first = match req.force_provider {
         .Some(.Local) => true
         .Some(.Azure) | .Some(.Aws) | .Some(.Managed) => false
-        .None => !(policy.mode is .Performance && req.is_heavy)
+        .None => req.os == "windows" || !(policy.mode is .Performance && req.is_heavy)
     }
 
-    // 1. Try local Linux capacity first (respecting the concurrency cap)
+    // 1. Try local capacity first (respecting the concurrency cap)
     if try_local_first {
         for p in pools {
             if p.enabled && p.max_concurrency > 0 && p.provider is .Local && p.os == req.os && p.arch == req.arch && p.vcpu >= req.min_vcpu && p.ram_gb >= req.min_ram_gb {

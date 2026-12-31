@@ -70,17 +70,34 @@ priv fn aws_headers(creds: CloudCredentials, reg: str, body: str, now_s: i64) ->
     hdrs
 }
 
+priv fn aws_image(creds: CloudCredentials, spec: LaunchSpec) -> str fails { Error } {
+    if spec.pool.os != "windows" { return creds.aws_ami_id.clone() }
+    if creds.aws_windows_ami_id.trim().is_empty() {
+        fail Error.Config { detail: "missing aws_windows_ami_id for Windows pool" }
+    }
+    creds.aws_windows_ami_id.clone()
+}
+
+priv fn aws_user_data(spec: LaunchSpec) -> str {
+    let script = if spec.pool.os == "windows" {
+        "<powershell>\n${build_windows_bootstrap_ps1(spec)}\n</powershell>"
+    } else { build_cloud_init_script(spec) }
+    netffi.base64_encode(std.bytes.of_str(script))
+}
+
 pub fn launch_aws_fleet(creds: CloudCredentials, spec: LaunchSpec, now_s: i64, launch_template_id: str) -> LaunchResult needs { netffi.Transport } fails { Error } {
+    let image = aws_image(creds, spec)?
     if creds.aws_access_key_id.is_empty() || creds.aws_secret_access_key.is_empty() || launch_template_id.is_empty() {
         fail Error.Config { detail: "missing AWS credentials or launch template id" }
     }
     let reg = if spec.pool.cloud_region.is_empty() { creds.aws_region.clone() } else { spec.pool.cloud_region.clone() }
-    let data = netffi.base64_encode(std.bytes.of_str(build_cloud_init_script(spec)))
+    let data = aws_user_data(spec)
     let template = "LaunchTemplateConfigs.1.LaunchTemplateSpecification"
     let overrides = "LaunchTemplateConfigs.1.Overrides.1"
     let body = "Action=CreateFleet&Version=2016-11-15&Type=instant&ClientToken=${url_encode(spec.runner_id)}&TargetCapacitySpecification.TotalTargetCapacity=1&TargetCapacitySpecification.DefaultTargetCapacityType=spot&SpotOptions.AllocationStrategy=price-capacity-optimized"
     body.push("&$template.LaunchTemplateId=${url_encode(launch_template_id)}&$template.Version=%24Default&$template.LaunchTemplateSpecificationUserData=${url_encode(data)}")
     body.push("&$overrides.InstanceType=${url_encode(spec.pool.instance_type)}")
+    if spec.pool.os == "windows" { body.push("&$overrides.ImageId=${url_encode(image)}") }
     if !creds.aws_subnet_id.is_empty() { body.push("&$overrides.SubnetId=${url_encode(creds.aws_subnet_id)}") }
     let hdrs = aws_headers(creds, reg, body, now_s)?
     let reply = netffi.Transport.request("POST", "https://ec2.$reg.amazonaws.com/", hdrs, body, 20_000) catch {
@@ -99,12 +116,13 @@ pub fn launch_aws_instance(
     spec: LaunchSpec,
     now_s: i64,
 ) -> LaunchResult needs { netffi.Transport } fails { Error } {
-    if creds.aws_access_key_id.is_empty() || creds.aws_secret_access_key.is_empty() || creds.aws_ami_id.is_empty() {
+    let image = aws_image(creds, spec)?
+    if creds.aws_access_key_id.is_empty() || creds.aws_secret_access_key.is_empty() || image.is_empty() {
         fail Error.Config { detail: "missing AWS credentials or AWS_AMI_ID" }
     }
     let reg = if spec.pool.cloud_region.is_empty() { creds.aws_region.clone() } else { spec.pool.cloud_region.clone() }
-    let script = build_cloud_init_script(spec)
-    let user_data_b64 = netffi.base64_encode(std.bytes.of_str(script).view_of())
+    let user_data_b64 = aws_user_data(spec)
+    let volume_size = if spec.pool.os == "windows" { "" } else { "&BlockDeviceMapping.1.Ebs.VolumeSize=30" }
 
     let market_opts = if spec.pool.spot {
         "&InstanceMarketOptions.MarketType=spot&InstanceMarketOptions.SpotOptions.SpotInstanceType=one-time&InstanceMarketOptions.SpotOptions.InstanceInterruptionBehavior=terminate"
@@ -117,7 +135,7 @@ pub fn launch_aws_instance(
         "&NetworkInterface.1.Groups.1=${url_encode(creds.aws_security_group_id)}"
     }
 
-    let body = "Action=RunInstances&Version=2016-11-15&MinCount=1&MaxCount=1&ImageId=${url_encode(creds.aws_ami_id)}&InstanceType=${url_encode(spec.pool.instance_type)}&InstanceInitiatedShutdownBehavior=terminate&BlockDeviceMapping.1.DeviceName=%2Fdev%2Fsda1&BlockDeviceMapping.1.Ebs.VolumeSize=30&BlockDeviceMapping.1.Ebs.VolumeType=gp3&BlockDeviceMapping.1.Ebs.DeleteOnTermination=true&NetworkInterface.1.DeviceIndex=0&NetworkInterface.1.AssociatePublicIpAddress=true&NetworkInterface.1.SubnetId=${url_encode(creds.aws_subnet_id)}$sg_param$market_opts&TagSpecification.1.ResourceType=instance&TagSpecification.1.Tag.1.Key=ichor&TagSpecification.1.Tag.1.Value=true&TagSpecification.1.Tag.2.Key=ichor_runner_id&TagSpecification.1.Tag.2.Value=${url_encode(spec.runner_id)}&UserData=${url_encode(user_data_b64)}"
+    let body = "Action=RunInstances&Version=2016-11-15&MinCount=1&MaxCount=1&ImageId=${url_encode(image)}&InstanceType=${url_encode(spec.pool.instance_type)}&InstanceInitiatedShutdownBehavior=terminate&BlockDeviceMapping.1.DeviceName=%2Fdev%2Fsda1$volume_size&BlockDeviceMapping.1.Ebs.VolumeType=gp3&BlockDeviceMapping.1.Ebs.DeleteOnTermination=true&NetworkInterface.1.DeviceIndex=0&NetworkInterface.1.AssociatePublicIpAddress=true&NetworkInterface.1.SubnetId=${url_encode(creds.aws_subnet_id)}$sg_param$market_opts&TagSpecification.1.ResourceType=instance&TagSpecification.1.Tag.1.Key=ichor&TagSpecification.1.Tag.1.Value=true&TagSpecification.1.Tag.2.Key=ichor_runner_id&TagSpecification.1.Tag.2.Value=${url_encode(spec.runner_id)}&UserData=${url_encode(user_data_b64)}"
 
     let hdrs = aws_headers(creds, reg, body, now_s)?
     let reply = netffi.Transport.request("POST", "https://ec2.$reg.amazonaws.com/", hdrs, body, 20_000) catch {

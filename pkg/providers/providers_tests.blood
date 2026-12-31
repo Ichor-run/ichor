@@ -15,13 +15,21 @@ layer FakeCloudTransport: netffi.Transport {
         if url.contains("prices.azure.com") {
             return netffi.HttpReply {
                 status: 200,
-                body: "{\"Items\":[{\"productName\":\"Virtual Machines Dalv6 Series\",\"meterName\":\"D4alds v6 Spot\",\"retailPrice\":0.0351}]}",
+                body: r#"{"Items":[{"productName":"Virtual Machines Dalv6 Series","meterName":"D4alds v6 Spot","retailPrice":0.0351},{"productName":"Virtual Machines Dalv6 Series Windows","meterName":"D4alds v6 Spot","retailPrice":0.095},{"productName":"Windows","meterName":"D4alds v6","retailPrice":0.01}]}"#,
                 headers: "",
             }
         }
         if url.contains("management.azure.com") {
             if method == "DELETE" {
                 return netffi.HttpReply { status: 204, body: "", headers: "" }
+            }
+            if url.contains("/runCommands/ichor-bootstrap?") {
+                if method != "PUT" || !body.contains("CustomData.bin") || !body.contains("asyncExecution") || body.contains("JIT_TOKEN") {
+                    fail netffi.Error.Transport { code: 1, detail: "invalid Windows bootstrap request" }
+                }
+                if headers_nl.contains("Bearer denied") {
+                    return netffi.HttpReply { status: 403, body: "denied", headers: "" }
+                }
             }
             return netffi.HttpReply { status: 201, body: "{\"id\":\"/subscriptions/sub/vm/br-az-1\"}", headers: "" }
         }
@@ -83,7 +91,7 @@ test "aws runinstances parses exact instanceId and uses live utc timestamp" {
 }
 
 test "azure vm payload includes ssh key, 2020-11-01 network api, spot and nvme disk" {
-    provide { FakeCloudTransport } {
+    provide { netffi.RawNet, FakeCloudTransport } {
         let creds = CloudCredentials {
             azure_tenant_id: "t1",
             azure_client_id: "c1",
@@ -266,7 +274,7 @@ layer DispatchTransport: netffi.Transport {
 }
 
 test "temporary AWS keys sign the session header and native launch skips JIT for both clouds" {
-    provide { std.sys.MemFs, DispatchTransport } {
+    provide { std.sys.MemFs, netffi.RawNet, DispatchTransport } {
         let auth = sign_aws_sigv4("key", "secret", "us-east-1", "ec2", "POST", "ec2.us-east-1.amazonaws.com",
             "/", "", "Action=CreateFleet", "20260101T000000Z", "20260101", "session")
         assert auth.ends_with("Signature=644a914eba6dbb2c1e405cfd165b6e544eab87c0220da4aa17bb4fa049a58daf")
@@ -299,5 +307,103 @@ test "temporary AWS keys sign the session header and native launch skips JIT for
         for id in ["200", "204", "404"] { assert terminate_managed_runner(creds, id)? }
         assert !terminate_managed_runner(creds, "202")?
         assert (try terminate_managed_runner(creds, "503")).is_err()
+    }
+}
+
+priv fn windows_spec(provider: core.ProviderKind) -> LaunchSpec {
+    LaunchSpec {
+        runner_id: "r-01", runner_name: "ci_windows.runner-123456789", job_id: 42, repo: "org/project",
+        workflow: "CI", jit_config: "JIT_TOKEN", cache_url: "https://ci.test/", cache_token: "cache-token",
+        pool: core.RunnerPool {
+            id: "win", name: "Windows", provider, os: "windows", arch: "x64", vcpu: 4, ram_gb: 8,
+            cloud_region: if provider is .Aws { "us-east-1" } else { "eastus2" },
+            instance_type: if provider is .Aws { "c7i.xlarge" } else { "Standard_D4alds_v6" },
+            hourly_usd_micros: 95_000, spot: true, max_concurrency: 10, priority: 20, labels: "windows", enabled: true,
+        },
+    }
+}
+
+test "Azure Windows Spot chooses Windows prices and bootstraps JIT or Forge without SSH" {
+    provide { netffi.RawNet, FakeCloudTransport } {
+        let creds = CloudCredentials { azure_subscription_id: "sub", azure_gallery_image_id: "/images/linux" }
+        let spec = windows_spec(.Azure)
+        assert fetch_azure_spot_price_for_os("eastus2", spec.pool.instance_type, "windows")? == .Some(95_000)
+        assert fetch_azure_spot_price("eastus2", spec.pool.instance_type)? == .Some(35_100)
+        let jit = build_windows_bootstrap_ps1(spec)
+        assert jit.contains("actions-runner-win-x64") && jit.contains("run.cmd --jitconfig")
+        assert jit.contains("ACTIONS_CACHE_URL") && jit.contains("ACTIONS_RUNTIME_TOKEN")
+        assert jit.contains("Stop-Computer -Force") && !jit.contains("git clone")
+        let body = build_azure_vm_payload(creds, spec)?
+        let bytes = std.bytes.of_str(body)
+        let props = std.json.Cursor.new(bytes.view_of()).field("properties")?
+        let profile = props.field("osProfile")?
+        assert props.field("storageProfile")?.field("imageReference")?.field("publisher")?.as_str()? == "MicrosoftWindowsServer"
+        assert body.contains("2022-datacenter-azure-edition-core") && !body.contains("/images/linux")
+        assert body.contains("windowsConfiguration") && !body.contains("linuxConfiguration")
+        assert profile.field("customData")?.as_str()? == netffi.base64_encode(std.bytes.of_str(jit))
+        let name = profile.field("computerName")?.as_str()?
+        assert !name.is_empty() && name.len() <= 15 && !name.contains("_") && !name.contains(".")
+        let password = profile.field("adminPassword")?.as_str()?
+        assert password.len() >= 20 && !build_azure_vm_payload(creds, spec)?.contains(password)
+        assert launch_azure_vm(creds, "tok", spec)?.external_id == spec.runner_name
+        assert (try launch_azure_vm(creds, "denied", spec)) is .Err(Error.Http { status: 403, .. })
+
+        creds.azure_windows_gallery_image_id = "/images/win"
+        spec.forge_run_id = "run-1"
+        spec.forge_repo_url = "https://ci.test/org/project.git"
+        spec.forge_commit_sha = "0123456789012345678901234567890123456789"
+        spec.forge_job_token = "job-token"
+        spec.forge_script = "Write-Output 'ok'\nexit 42"
+        let forge = build_windows_bootstrap_ps1(spec)
+        assert !forge.contains("JIT_TOKEN") && !forge.contains("cache-token")
+        assert forge.contains("ichor-work") && forge.contains("Authorization: Bearer") && forge.contains("git checkout")
+        assert forge.contains("EnvironmentVariables.Clear()") && forge.contains(netffi.base64_encode(std.bytes.of_str(spec.forge_script)))
+        assert forge.contains("/api/v1/repos/org/project/checks/") && forge.contains("exit_code") && forge.contains("log =")
+        assert forge.contains("Remove-Item") && forge.contains("Stop-Computer -Force")
+        let custom = build_azure_vm_payload(creds, spec)?
+        assert custom.contains("/images/win") && !custom.contains("MicrosoftWindowsServer")
+        assert custom.contains(netffi.base64_encode(std.bytes.of_str(forge)))
+
+        let smart_quote = std.text.from_utf8([226, 128, 153])?
+        let hostile = windows_spec(.Aws)
+        hostile.cache_token = "tok${smart_quote};Write-Host PWN_SMART;${smart_quote}"
+        hostile.forge_run_id = "run${smart_quote};Write-Host PWN_RUN;${smart_quote}"
+        hostile.forge_repo_url = "https://ci.test/${smart_quote};Write-Host PWN_REPO;${smart_quote}"
+        hostile.forge_commit_sha = "0123456789012345678901234567890123456789"
+        let safe_forge = build_windows_bootstrap_ps1(hostile)
+        assert !safe_forge.contains("PWN_RUN") && !safe_forge.contains("PWN_REPO")
+        assert safe_forge.contains("FromBase64String(")
+        hostile.forge_run_id = ""
+        let safe_jit = build_windows_bootstrap_ps1(hostile)
+        assert !safe_jit.contains("PWN_SMART") && safe_jit.contains("FromBase64String(")
+    }
+}
+
+layer WindowsEc2Transport: netffi.Transport {
+    fn request(method: str, url: str, headers_nl: str, body: str, timeout_ms: u64) -> netffi.HttpReply fails { netffi.Error } {
+        let _ = (method.len(), url.len(), headers_nl.len(), timeout_ms)
+        let ps = build_windows_bootstrap_ps1(windows_spec(.Aws))
+        let data = url_encode(netffi.base64_encode(std.bytes.of_str("<powershell>\n$ps\n</powershell>")))
+        if body.starts_with("Action=RunInstances&") && body.contains("&ImageId=ami-windows&") && body.contains("&UserData=$data") {
+            return netffi.HttpReply { status: 200, body: "<instanceId>i-win</instanceId>", headers: "" }
+        }
+        if body.starts_with("Action=CreateFleet&") && body.contains(".Overrides.1.ImageId=ami-windows") &&
+            body.contains(".LaunchTemplateSpecificationUserData=$data") {
+            return netffi.HttpReply { status: 200, body: "<instanceIds><item>i-fleet</item></instanceIds>", headers: "" }
+        }
+        fail netffi.Error.Transport { code: 1, detail: "unexpected Windows EC2 payload" }
+    }
+}
+
+test "Windows EC2 and Fleet require a Windows AMI and send PowerShell UserData" {
+    provide { WindowsEc2Transport } {
+        let spec = windows_spec(.Aws)
+        let creds = CloudCredentials { aws_access_key_id: "key", aws_secret_access_key: "secret", aws_ami_id: "ami-linux" }
+        assert (try launch_aws_instance(creds, spec, 1)) is .Err(Error.Config { detail: "missing aws_windows_ami_id for Windows pool" })
+        assert (try launch_aws_fleet(creds, spec, 1, "lt-win")) is .Err(Error.Config { detail: "missing aws_windows_ami_id for Windows pool" })
+        creds.aws_windows_ami_id = "ami-windows"
+        assert launch_aws_instance(creds, spec, 1)?.external_id == "i-win"
+        creds.aws_ami_id = ""
+        assert launch_aws_fleet(creds, spec, 1, "lt-win")?.external_id == "i-fleet"
     }
 }

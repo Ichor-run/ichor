@@ -569,6 +569,9 @@ test "rules toggle to the opposite value and escape their text" {
 test "workflow mix offers only cheaper moves that have a pool" {
     provide { std.sys.MemFs } {
         let base = seeded_snapshot()?
+        let available: Vec<core.RunnerPool> = []
+        for pool in base.pools { if pool.os != "windows" { available.push(pool.clone()) } }
+        base.pools = available
         let mix: Vec<core.WorkflowMixRow> = [
             test_mix("CI $EVIL", "linux", "github_hosted", .Ichor),
             test_mix("Docs", "linux", "ichor", .GithubHosted),
@@ -978,9 +981,14 @@ test "nothing claims to be connected, online or metered before it is" {
 
         let pools = render_pools_v2(test_badges(idle), idle, "", "")
         assert_page(pools, "/pools")
-        assert count_of(pools, "<span class=\"st bad\">Offline</span>") == 2
-        assert count_of(pools, "<span>0 of 0 slots</span>") == 2
+        let offline = "<span class=\"st bad\">Offline</span>"
+        assert count_of(pools, offline) == 3
+        assert count_of(pools, "<span>0 of 0 slots</span>") == 3
+        assert count_of(render_pools_v2(test_badges(base), base, "", ""), offline) == 1
+        let win = core.LocalNode { id: "win", name: "Windows host", os: "windows", arch: "x64", ..base.nodes[0].clone() }
+        base.nodes.push(win)
         assert !render_pools_v2(test_badges(base), base, "", "").contains("Offline")
+        assert runner_place(test_runner("win", "local-windows-x64", .Local, .Running, 0), base.pools) == "Local Windows"
 
         let credit = render_github_v2(test_badges(idle), idle, no_route_test(), "", "")
         assert_page(credit, "/github")
@@ -1352,9 +1360,9 @@ priv fn test_connections(on: bool, source: str) -> SettingsPageView {
         github_connected: on, mirror_connected: on, github_org: x.clone(), github_app_id: x.clone(), github_installation_id: x.clone(),
         github_private_key_source: source.clone(), github_webhook_secret_source: source.clone(), github_token_source: source.clone(),
         azure_connected: on, azure_cache_connected: on, azure_tenant_id: x.clone(), azure_client_id: x.clone(), azure_client_secret_source: source.clone(),
-        azure_subscription_id: x.clone(), azure_resource_group: x.clone(), azure_vmss_id: x.clone(), azure_subnet_id: x.clone(), azure_gallery_image_id: x.clone(),
+        azure_subscription_id: x.clone(), azure_resource_group: x.clone(), azure_vmss_id: x.clone(), azure_subnet_id: x.clone(), azure_gallery_image_id: x.clone(), azure_windows_gallery_image_id: x.clone(),
         azure_ssh_public_key_source: source.clone(), azure_storage_account: x.clone(), azure_storage_container: x.clone(), azure_storage_key_source: source.clone(),
-        aws_connected: on, aws_access_key_id: x.clone(), aws_secret_access_key_source: source.clone(), aws_region: x.clone(), aws_subnet_id: x.clone(), aws_security_group_id: x.clone(), aws_ami_id: x.clone(),
+        aws_connected: on, aws_access_key_id: x.clone(), aws_secret_access_key_source: source.clone(), aws_region: x.clone(), aws_subnet_id: x.clone(), aws_security_group_id: x.clone(), aws_ami_id: x.clone(), aws_windows_ami_id: x.clone(),
         oidc_connected: on, oidc_issuer: x.clone(), oidc_client_id: x.clone(), oidc_client_secret_source: source.clone(), oidc_display_name: x.clone(),
         admins: x.clone(), default_owner: x.clone(), cache_token_source: source.clone(), agent_token_source: source.clone(), enable_image_runner: on,
     }
@@ -1382,8 +1390,8 @@ test "each settings form posts only its own section and never holds a secret" {
             assert html.contains("Saved $EVIL_SAFE")
             let forms: Vec<(str, Vec<str>, Vec<str>)> = [
                 ("github", ["github_org", "github_app_id", "github_installation_id"], ["github_private_key_pem", "github_webhook_secret", "github_token"]),
-                ("azure", ["azure_tenant_id", "azure_client_id", "azure_subscription_id", "azure_resource_group", "azure_vmss_id", "azure_subnet_id", "azure_gallery_image_id", "azure_storage_account", "azure_storage_container"], ["azure_client_secret", "azure_ssh_public_key", "azure_storage_key"]),
-                ("aws", ["aws_access_key_id", "aws_region", "aws_subnet_id", "aws_security_group_id", "aws_ami_id"], ["aws_secret_access_key"]),
+                ("azure", ["azure_tenant_id", "azure_client_id", "azure_subscription_id", "azure_resource_group", "azure_vmss_id", "azure_subnet_id", "azure_gallery_image_id", "azure_windows_gallery_image_id", "azure_storage_account", "azure_storage_container"], ["azure_client_secret", "azure_ssh_public_key", "azure_storage_key"]),
+                ("aws", ["aws_access_key_id", "aws_region", "aws_subnet_id", "aws_security_group_id", "aws_ami_id", "aws_windows_ami_id"], ["aws_secret_access_key"]),
                 ("auth", ["oidc_issuer", "oidc_client_id", "oidc_display_name", "admins", "default_owner"], ["oidc_client_secret"]),
                 ("runtime", ["enable_image_runner"], ["cache_token", "agent_token"]),
             ]
@@ -1866,9 +1874,11 @@ test "a new machine is one confirmed click or one pasted line" {
         assert html.contains("Ichor signs in as robin@linux-runner.local over SSH")
         assert count_of(html, "action=\"/onboarding/machines/add\"") == 1
         assert html.contains("Offline")
-        assert !html.contains("pair.sh")
+        assert !html.contains("pair.sh") && !html.contains("pair.ps1")
         let coded = step_of(render_onboarding_page(b, OnboardingStateView { hosts: [], portal_url: "http://ichor.example.org:8080", pairing_code: "7F3K-Q2", ..ready }, "", ""), 5)
         assert coded.contains(">curl -fsSL http://ichor.example.org:8080/pair.sh | sh -s -- --code 7F3K-Q2</code>")
+        assert coded.contains(">irm http://ichor.example.org:8080/pair.ps1?code=7F3K-Q2 | iex</code>")
+        assert coded.contains("Windows PowerShell") && !coded.contains("<script")
         assert !coded.contains("From your SSH config")
         assert !coded.contains("On your tailnet")
         assert !coded.contains("action=\"/onboarding/machines/code\"")

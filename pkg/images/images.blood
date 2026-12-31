@@ -193,3 +193,131 @@ priv fn truncate_tail(s: str, max_len: u64) -> str {
     let tail: view str = s[start..s.len()]
     tail.to_owned()
 }
+
+test "Windows image templates use Server 2022 and install the build toolchain" {
+    let azure = render_windows_packer_template("azure", "1.2.3", "eastus2")
+    let aws = render_windows_packer_template("aws", "1.2.3", "us-east-1")
+    assert azure.contains("azure-arm") && azure.contains("eastus2") && azure.contains("2022-datacenter-azure-edition-core")
+    assert aws.contains("amazon-ebs") && aws.contains("us-east-1") && aws.contains("Windows_Server-2022-English-Full-Base")
+    for tpl in [azure, aws] {
+        assert tpl.contains("1.2.3") && tpl.contains("Git-") && tpl.contains("Microsoft.VisualStudio.Workload.VCTools")
+        assert tpl.contains("winrm") && tpl.contains("sysprep")
+    }
+}
+
+priv fn hcl_string(value: str) -> str {
+    std.json.encode(value).replace(r#"${"#, r#"$${"#).replace("%{", "%%{")
+}
+
+pub fn render_windows_packer_template(provider: str, tag: str, cloud_region: str) -> str {
+    let azure = provider == "azure" || provider == "azure_gallery"
+    if !azure && provider != "aws" && provider != "aws_ami" { return "" }
+    let plugin = if azure { "azure" } else { "amazon" }
+    let version = if azure { "2.1.0" } else { "1.3.0" }
+    let builder = if azure { "azure-arm" } else { "amazon-ebs" }
+    let location = hcl_string(cloud_region)
+    let source = if azure {
+        """
+  use_azure_cli_auth = true
+  location           = $location
+  vm_size            = "Standard_D4alds_v6"
+  os_type            = "Windows"
+  image_publisher    = "MicrosoftWindowsServer"
+  image_offer        = "WindowsServer"
+  image_sku          = "2022-datacenter-azure-edition-core"
+  winrm_username     = "packer"
+  shared_image_gallery_destination {
+    resource_group      = "ichor-rg"
+    gallery_name        = "ichor"
+    image_name          = "windows2022-runner"
+    image_version       = ${hcl_string(tag)}
+    replication_regions = [$location]
+  }
+"""
+    } else {
+        """
+  region         = $location
+  instance_type  = "c7i.xlarge"
+  ami_name       = ${hcl_string("ichor-windows2022-$tag")}
+  winrm_username = "Administrator"
+  winrm_use_ntlm = true
+  source_ami_filter {
+    filters = {
+      name                = "Windows_Server-2022-English-Full-Base-*"
+      root-device-type    = "ebs"
+      virtualization-type = "hvm"
+    }
+    owners      = ["amazon"]
+    most_recent = true
+  }
+  launch_block_device_mappings {
+    device_name           = "/dev/sda1"
+    volume_size           = 80
+    volume_type           = "gp3"
+    delete_on_termination = true
+  }
+  user_data = <<-WINRM
+    <powershell>
+    $$ErrorActionPreference = 'Stop'
+    Enable-PSRemoting -Force -SkipNetworkProfileCheck
+    $$cert = New-SelfSignedCertificate -DnsName $$env:COMPUTERNAME -CertStoreLocation Cert:\\LocalMachine\\My
+    New-Item WSMan:\\localhost\\Listener -Transport HTTPS -Address * -CertificateThumbPrint $$cert.Thumbprint -Force
+    New-NetFirewallRule -DisplayName 'Packer WinRM' -Direction Inbound -Protocol TCP -LocalPort 5986 -Action Allow
+    </powershell>
+  WINRM
+"""
+    }
+    let generalize = if azure {
+        r#"foreach ($svc in Get-Service RdAgent,WindowsAzureGuestAgent) { $svc.WaitForStatus('Running') }
+      & $env:SystemRoot\System32\Sysprep\sysprep.exe /oobe /generalize /quiet /quit /mode:vm
+      if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      while ((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Setup\State').ImageState -ne 'IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE') { Start-Sleep 5 }"#
+    } else {
+        r#"& 'C:\Program Files\Amazon\EC2Launch\EC2Launch.exe' sysprep --shutdown=false
+      if ($LASTEXITCODE) { exit $LASTEXITCODE }"#
+    }
+    """
+packer {
+  required_plugins {
+    $plugin = { version = ">= $version", source = "github.com/hashicorp/$plugin" }
+  }
+}
+
+source "$builder" "ichor_windows" {
+  communicator   = "winrm"
+  winrm_use_ssl  = true
+  winrm_insecure = true
+  winrm_timeout  = "15m"
+
+$source
+}
+
+build {
+  sources = ["source.$builder.ichor_windows"]
+  provisioner "powershell" {
+    inline = [<<-INSTALL
+      $$ErrorActionPreference = 'Stop'
+      $$ProgressPreference = 'SilentlyContinue'
+      Set-Location $$env:TEMP
+      Invoke-WebRequest -UseBasicParsing 'https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/Git-2.56.1.2-64-bit.exe' -OutFile git.exe
+      if ((Get-FileHash git.exe).Hash -ne '4666c08263a3d9e2b2631cc27a4b4b4fac67ce9815470b8fe10219dc09bd8b1f') { throw 'Invalid Git installer' }
+      $$git = Start-Process .\\git.exe -ArgumentList '/VERYSILENT /NORESTART /SP-' -Wait -PassThru
+      if ($$git.ExitCode) { throw "Git install failed: $$($$git.ExitCode)" }
+      Invoke-WebRequest -UseBasicParsing 'https://aka.ms/vs/17/release/vs_BuildTools.exe' -OutFile vs_BuildTools.exe
+      $$vs = Start-Process .\\vs_BuildTools.exe -ArgumentList '--quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended' -Wait -PassThru
+      if ($$vs.ExitCode -notin 0,3010) { throw "Build Tools install failed: $$($$vs.ExitCode)" }
+      Remove-Item .\\git.exe,.\\vs_BuildTools.exe
+    INSTALL
+    ]
+  }
+  provisioner "windows-restart" {}
+  provisioner "powershell" {
+    inline = [<<-GENERALIZE
+      $$ErrorActionPreference = 'Stop'
+      $generalize
+    GENERALIZE
+    ]
+  }
+}
+"""
+}

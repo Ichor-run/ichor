@@ -44,7 +44,7 @@ test "portal router compiles cleanly with all public endpoints" {
     let b = http.RouterBuilder.new()
     register_routes(mut b)?
     let r = b.compile()?
-    assert r.len() == 138
+    assert r.len() == 139
 }
 
 test "form parsing and url decoding handle special chars" {
@@ -56,7 +56,7 @@ test "form parsing and url decoding handle special chars" {
 }
 
 test "drain_queued_jobs preserves unique burst ids, spills to azure, and retains draining on 202 delete" {
-    provide { std.sys.MemFs, FakePortalTransport, FakePortalRs256 } {
+    provide { std.sys.MemFs, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
         let store = core.Store.open_memory()?
         defer store.close()
         let now_s = 1_798_560_000i64
@@ -1376,6 +1376,58 @@ test "portal settings hot reload all providers, SSO, default owner and runtime i
     }
 }
 
+layer PortalPriceTransport: netffi.Transport {
+    fn request(method: str, url: str, headers_nl: str, body: str, timeout_ms: u64) -> netffi.HttpReply fails { netffi.Error } {
+        let _ = (headers_nl.len(), body.len(), timeout_ms)
+        assert method == "GET" && url.starts_with("https://prices.azure.com/")
+        let rates = r#"{"Items":[{"productName":"Virtual Machines","meterName":"Spot","retailPrice":0.125},{"productName":"Virtual Machines Windows","meterName":"Spot","retailPrice":0.25}]}"#
+        netffi.HttpReply { status: 200, body: rates, headers: "" }
+    }
+}
+
+test "Azure price sync separates Windows and Linux rates for the same SKU" {
+    provide { std.sys.Host, netffi.RawNet, PortalPriceTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        provide { PortalApp(cfg.clone()) } {
+            let response = http.call(.Post, "/pools/sync-prices", SETTINGS_ADMIN)
+            assert response.header("Location") == .Some("/pools?ok=prices_synced")
+            let store = core.Store.open(cfg.db_path)?
+            defer store.close()
+            let pools = store.list_pools()?
+            assert find_pool_by_id(pools, "azure-eus2-4vcpu-spot") is .Some(linux) && linux.hourly_usd_micros == 125000
+            assert find_pool_by_id(pools, "azure-eus2-4vcpu-win-spot") is .Some(win) && win.hourly_usd_micros == 250000
+        }
+    }
+}
+
+test "Windows image settings default empty, persist, reload and clear independently" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        provide { PortalApp(cfg.clone()) } {
+            let file = ci_file(cfg, "settings.json")
+            std.sys.Fs.write_atomic(file, r#"{"azure_saved":true,"aws_saved":true,"aws_ami_id":"ami-linux"}"#)?
+            let initial = effective_portal_config(cfg)
+            assert !initial.settings_unavailable && initial.cloud_creds.azure_windows_gallery_image_id.is_empty() && initial.cloud_creds.aws_windows_ami_id.is_empty()
+            assert settings_save("azure", "azure_windows_gallery_image_id=%2Fgallery%2Fwin").starts_with("ok|")
+            assert settings_save("aws", "aws_windows_ami_id=ami-windows").starts_with("ok|")
+            let plain = std.sys.Fs.read_text(file)?
+            let page = test_body(http.call(.Get, "/settings", SETTINGS_ADMIN))
+            for value in ["/gallery/win", "ami-windows", "ami-linux"] {
+                assert plain.contains(value) && page.contains(value)
+            }
+            let cloud = effective_portal_config(cfg).cloud_creds
+            assert cloud.azure_windows_gallery_image_id == "/gallery/win" && cloud.aws_windows_ami_id == "ami-windows"
+            assert settings_save("aws", "aws_windows_ami_id=").starts_with("ok|")
+            let cleared = effective_portal_config(cfg).cloud_creds
+            assert cleared.aws_windows_ami_id.is_empty() && cleared.aws_ami_id == "ami-linux" && cleared.azure_windows_gallery_image_id == "/gallery/win"
+        }
+    }
+}
+
 test "portal settings preserve blanks, reject conflicts atomically and clear back to env or empty" {
     provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
         let dir = std.r#test.TempDir.new()?
@@ -1647,6 +1699,51 @@ priv fn portal_job(labels: str, now: i64) -> core.JobRecord {
     }
 }
 
+test "Windows pairing script filters code and a paired node claims a queued Windows job" {
+    provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        let store = core.Store.open(cfg.db_path)?
+        defer store.close()
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        provide { PortalApp(cfg.clone()) } {
+            let script = http.call(.Get, "/pair.ps1?code=ABCD-1234")
+            assert script.status == 200 && script.content_type == "text/plain; charset=utf-8"
+            assert script.header("Cache-Control") == .Some("no-store")
+            assert test_body(script) == onboarding.render_windows_pair_script(cfg.public_url, "ABCD-1234")
+            let dirty = http.call(.Get, "/pair.ps1?code=A%27B%3BC%0AD-%2412%2834%29_")
+            assert dirty.status == 200 && test_body(dirty) == test_body(script)
+            let minted = test_body(http.call(.Post, "/onboarding/machines/code", SETTINGS_ADMIN))
+            assert minted.contains("id=\"step-5\" open>") && !minted.contains("id=\"step-1\" open>")
+            let code = minted.split("pair.ps1?code=")[1][0..9].clone()
+            let body = "{\"code\":\"$code\",\"hostname\":\"WIN-CI\",\"os\":\"windows\",\"arch\":\"x64\",\"max_slots\":1,\"mem_total_gb\":16,\"advertised_endpoint\":\"\"}"
+            let pair = http.call(.Post, "/api/agent/pair", "", body)
+            assert pair.status == 200
+            let keys = std.json.decode<Map<str, str>>(test_body(pair))?
+            let auth = "Authorization: Bearer ${form_get(keys, "node_token", "")}"
+            let id = form_get(keys, "node_id", "")
+            let nodes = store.list_local_nodes()?
+            let node = nodes[0].clone()
+            for row in nodes { if row.id == id { node = row.clone() } }
+            assert node.id == id && node.name == "WIN-CI" && node.mem_total_gb == 16
+            assert node.os == "windows" && node.arch == "x64" && node.endpoint == "outbound"
+            let hb = http.call(.Post, "/api/agent/heartbeat", auth, std.json.encode(node))
+            assert hb.status == 200 && test_body(hb).contains("\"max_job_secs\":${store.load_policy()?.max_job_secs}")
+            assert store.enqueue_job_if_new(portal_job("self-hosted,windows,local", now))?
+            assert drain_queued_jobs(mut store, cfg, now, now, 1) == 1
+            let response = http.call(.Get, "/api/agent/next-job", auth)
+            assert response.status == 200
+            let job = std.json.decode<core.AgentJobDispatch>(test_body(response))?
+            assert job.node_id == node.id && job.status == "claimed"
+            assert store.get_runner(job.id)?.pool_id == "local-windows-x64"
+            assert std.json.decode<providers.LocalDispatchRequest>(job.payload_json)?.job_id == 445
+            assert http.call(.Post, "/api/agent/complete", auth, "{\"id\":\"${job.id}\"}").status == 200
+            assert store.get_runner(job.id)?.state is .Terminated
+        }
+    }
+}
+
 test "onboarding single use codes authenticate outbound claims and completion" {
     provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
         let dir = std.r#test.TempDir.new()?
@@ -1722,7 +1819,7 @@ layer ManagedPortalTransport(deleted: bool): netffi.Transport {
 }
 
 test "managed dispatch persists the launch and retries deletion until confirmed" {
-    provide { std.sys.Host, FakePortalRs256 } {
+    provide { std.sys.Host, netffi.RawNet, FakePortalRs256 } {
         let dir = std.r#test.TempDir.new()?
         defer dir.close_quiet()
         let cfg = settings_test_config(dir.path())?

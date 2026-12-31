@@ -147,6 +147,28 @@ test "render_pair_install_script emits posix sh script with quoted portal and co
     assert !script.contains("$$$$")
 }
 
+test "Windows pairing quotes literals and confines the outbound job environment" {
+    let script = render_windows_pair_script("https://portal.example.org/a'b/", "A'B'$$x")
+    assert script.contains(r#"$PortalUrl = 'https://portal.example.org/a''b'"#)
+    assert script.contains(r#"$Code = 'A''B''$x'"#)
+    for route in ["pair", "heartbeat", "next-job", "complete"] {
+        assert script.contains("/api/agent/$route")
+    }
+    for part in ["icacls", "/inheritance:r", "/grant:r", "agent.json", "ichor-agent.ps1", "Register-ScheduledTask", "schtasks",
+        "ProcessStartInfo", "UseShellExecute = $$false", "EnvironmentVariables.Clear()", "ICHOR_RUNNER_ID", "ICHOR_JOB_",
+        "taskkill /T /F /PID", "payload_json", "report_url", "Remove-Item", "--jitconfig"] {
+        assert script.contains(part)
+    }
+    assert script.contains(r#"'SYSTEMROOT','SYSTEMDRIVE','COMSPEC','WINDIR','PATH','PATHEXT','TEMP','TMP','PROGRAMDATA','PROGRAMFILES','PROGRAMFILES(X86)','PROCESSOR_ARCHITECTURE'"#)
+    assert script.contains(r#"$psi.EnvironmentVariables['USERPROFILE'] = $jobHome"#)
+    assert script.contains(r#"$psi.EnvironmentVariables['LOCALAPPDATA'] = $jobHome"#)
+    assert script.contains(r#"$entry -cmatch '^(ICHOR_JOB_"#)
+    assert !script.contains("Get-ChildItem Env:")
+    let multiline = render_windows_pair_script("https://portal.example/", "code\n'bad'")
+    assert !multiline.contains("bad") && multiline.contains("FromBase64String")
+    for i in 0..script.len() { assert script.byte(i) < 128 }
+}
+
 test "azure device code start and poll cover pending, slow_down, AADSTS53003, and success" {
     provide { FakeAzureTransport } {
         let started = start_azure_device_code("client-abc")

@@ -136,7 +136,7 @@ pub layer PortalApp(defaults: PortalConfig): http.App needs { std.sys.Fs, std.sy
         }
         let user = resolve_session(cfg, req, now_s)
         if rid >= ROUTE_API_CI_CHECKS && rid <= ROUTE_API_CI_STATS { return ci_api(cfg, req, user, now_s) }
-        if rid == ROUTE_PAIR_SCRIPT { return pair_script(cfg, req) }
+        if rid == ROUTE_PAIR_SCRIPT || rid == ROUTE_WINDOWS_PAIR_SCRIPT { return pair_script(cfg, req) }
         if rid >= ROUTE_AGENT_PAIR && rid <= ROUTE_AGENT_COMPLETE {
             let store = core.Store.open(cfg.db_path) ?? return http.Response.status(500)
             defer store.close()
@@ -287,9 +287,9 @@ pub layer PortalApp(defaults: PortalConfig): http.App needs { std.sys.Fs, std.sy
                 let updated: u64 = 0
                 for pool in store.list_pools() ?? [] {
                     if !(pool.provider is .Azure) || !pool.spot || pool.cloud_region != pol.azure_region { continue }
-                    let price = providers.fetch_azure_live_spot_micros(pol.azure_region, pool.instance_type) ?? continue
+                    let price = providers.fetch_azure_spot_price_for_os(pol.azure_region, pool.instance_type, pool.os) ?? continue
                     let .Some(micros) = price else { continue }
-                    store.update_pool_price(pool.instance_type, pol.azure_region, micros) ?? continue
+                    store.update_pool_price(pool.instance_type, pol.azure_region, micros, pool.os) ?? continue
                     updated += 1
                 }
                 if updated == 0 {
@@ -677,7 +677,7 @@ pub fn drain_queued_jobs(
     now_ns: i64,
     now_s: i64,
     max_jobs: u64,
-) -> u64 needs { std.sys.Fs, netffi.Transport, netffi.Rs256 } {
+) -> u64 needs { std.sys.Fs, netffi.RawNet, netffi.Transport, netffi.Rs256 } {
     let queued = store.list_queued_jobs(max_jobs) catch { _ => return 0 }
     let dispatched: u64 = 0
     for idx in 0..queued.len() {
@@ -809,7 +809,7 @@ priv fn dispatch_queued_job(
     labels: Vec<str>,
     unique_seq: i64,
     now_s: i64,
-) -> bool needs { std.sys.Fs, netffi.Transport, netffi.Rs256 } {
+) -> bool needs { std.sys.Fs, netffi.RawNet, netffi.Transport, netffi.Rs256 } {
     let pol = store.load_policy() catch { _ => core.default_policy() }
     let costs = store.cost_summary(now_s) catch { _ => return false }
     let nodes = store.list_local_nodes() ?? return false
@@ -1065,6 +1065,10 @@ priv fn handle_agent_heartbeat(
     let updated = core.LocalNode { last_heartbeat_s: now_s, online: true, ..node }
     store.upsert_local_node(updated) catch {
         _ => return http.Response.error_json(500, "db_error", "failed to save node heartbeat")
+    }
+    if updated.os == "windows" {
+        let policy = store.load_policy() ?? return http.Response.status(500)
+        return http.Response.text(200, "{\"ok\":true,\"max_job_secs\":${policy.max_job_secs}}").with_content_type("application/json")
     }
     http.Response.text(200, "{\"ok\":true}").with_content_type("application/json")
 }
@@ -1367,6 +1371,8 @@ priv fn cache_put(cfg: PortalConfig, file: str, query: Map<str, str>, body: [u8]
 priv struct NodePairInput {
     code: str
     name: str = "Local runner"
+    hostname: str = ""
+    mem_total_gb: u64 = 0
     os: str = "linux"
     arch: str = "x64"
     max_slots: u64 = 1
@@ -1390,10 +1396,11 @@ priv fn agent_route(mut store: core.Store, req: http.Request, now: i64) -> http.
         let token = netffi.random_hex(32) ?? return http.Response.status(500)
         let code = store.consume_pairing_code(core.agent_token_hash(input.code.trim()), now) ?? return http.Response.status(500)
         let .Some(pair) = code else { return http.Response.error_json(401, "bad_code", "Invalid or expired pairing code.") }
+        let name = if input.hostname.is_empty() { input.name.clone() } else { input.hostname.clone() }
         let node = core.LocalNode {
-            id: id.clone(), name: if pair.label.is_empty() { input.name.clone() } else { pair.label.clone() },
+            id: id.clone(), name: if pair.label.is_empty() { name } else { pair.label.clone() },
             os: input.os.clone(), arch: input.arch.clone(), endpoint: "outbound", max_slots: std.num.max(input.max_slots, 1),
-            active_slots: 0, cpu_pct: 0, mem_used_gb: 0, mem_total_gb: 0, load_1m_x100: 0, last_heartbeat_s: now, online: true,
+            active_slots: 0, cpu_pct: 0, mem_used_gb: 0, mem_total_gb: input.mem_total_gb, load_1m_x100: 0, last_heartbeat_s: now, online: true,
         }
         store.set_node_token_hash(id, core.agent_token_hash(token)) ?? return http.Response.status(500)
         store.upsert_local_node(node) ?? return http.Response.status(500)

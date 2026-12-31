@@ -175,6 +175,224 @@ exec ichor-agent pair --portal "$$PORTAL_URL" --code "$$PAIR_CODE"
 """
 }
 
+priv fn powershell_literal(value: str) -> str {
+    for i in 0..value.len() {
+        if value.byte(i) < 32 || value.byte(i) > 126 {
+            let encoded = netffi.base64_encode(std.bytes.of_str(value))
+            return "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$encoded'))"
+        }
+    }
+    let escaped = value.replace("'", "''")
+    "'$escaped'"
+}
+
+pub fn render_windows_pair_script(portal_url: str, code: str) -> str {
+    let url = powershell_literal(strip_trailing_chars(portal_url.trim(), '/'))
+    let key = powershell_literal(code.trim())
+    let script = "& {\n$$PortalUrl = $url\n$$Code = $key\n"
+    script.push(r#"$ErrorActionPreference = 'Stop'
+if (!$PortalUrl -or !$Code) { throw 'Portal URL and pairing code are required.' }
+if (![Environment]::Is64BitOperatingSystem) { throw 'This agent requires Windows x64.' }
+$dir = Join-Path $env:LOCALAPPDATA 'Ichor'
+$cfgPath = Join-Path $dir 'agent.json'
+$agentPath = Join-Path $dir 'ichor-agent.ps1'
+$null = New-Item -ItemType Directory -Path $dir -Force
+$mem = [int]((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
+$pair = @{
+    code = $Code; hostname = $env:COMPUTERNAME; os = 'windows'; arch = 'x64'
+    max_slots = 1; mem_total_gb = $mem; advertised_endpoint = ''
+}
+if (!(Test-Path -LiteralPath $cfgPath)) { $null = New-Item -ItemType File -Path $cfgPath }
+icacls "$cfgPath" /inheritance:r /grant:r "$($env:USERNAME):(R,W)" | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'Could not secure agent.json.' }
+$keys = Invoke-RestMethod -Method Post -Uri "$PortalUrl/api/agent/pair" -ContentType 'application/json' -Body ($pair | ConvertTo-Json) -TimeoutSec 15
+if (!$keys.node_id -or !$keys.node_token) { throw 'Missing node credentials.' }
+@{ portal_url = $PortalUrl; node_id = $keys.node_id; node_token = $keys.node_token; mem_total_gb = $mem } |
+    ConvertTo-Json | Set-Content -LiteralPath $cfgPath -Encoding UTF8
+
+$agent = @'
+$ErrorActionPreference = 'Stop'
+$cfg = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'agent.json') | ConvertFrom-Json
+$PortalUrl = $cfg.portal_url
+$NodeToken = $cfg.node_token
+$headers = @{ Authorization = "Bearer $NodeToken" }
+$MaxJobSecs = 5400
+$clock = [Diagnostics.Stopwatch]::StartNew()
+$nextBeat = 0
+
+function Send-Heartbeat($runner) {
+    $script:nextBeat = $clock.Elapsed.TotalSeconds + 15
+    $body = @{
+        id = $cfg.node_id; name = $env:COMPUTERNAME; os = 'windows'; arch = 'x64'; endpoint = 'outbound'
+        max_slots = 1; active_slots = [int][bool]$runner; cpu_pct = 0; mem_used_gb = 0
+        mem_total_gb = $cfg.mem_total_gb; load_1m_x100 = 0; last_heartbeat_s = 0; online = $true
+    }
+    $reply = Invoke-RestMethod -Method Post -Uri "$PortalUrl/api/agent/heartbeat" -Headers $headers -ContentType 'application/json' -Body ($body | ConvertTo-Json) -TimeoutSec 5
+    if ($reply.max_job_secs -gt 0) { $script:MaxJobSecs = $reply.max_job_secs }
+    if ($runner) {
+        $null = Invoke-RestMethod -Method Post -Uri "$PortalUrl/api/runners/$runner/heartbeat" -Headers $headers -TimeoutSec 5
+    }
+}
+
+function Invoke-Step($text, $data) {
+    Set-Content -LiteralPath "$work/step.ps1" -Encoding UTF8 -Value $text
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+    $psi.WorkingDirectory = "$work/tree"
+    $psi.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -Command "try { & ../step.ps1 *> ../step.log; $ok = $?; if ($LASTEXITCODE) { exit $LASTEXITCODE }; if (!$ok) { exit 1 } } catch { $_.Exception.Message >> ../step.log; exit 1 }"'
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.EnvironmentVariables.Clear()
+    $jobHome = Join-Path $work 'home'
+    $null = New-Item -ItemType Directory -Path $jobHome -Force
+    foreach ($key in 'SYSTEMROOT','SYSTEMDRIVE','COMSPEC','WINDIR','PATH','PATHEXT','TEMP','TMP','PROGRAMDATA','PROGRAMFILES','PROGRAMFILES(X86)','PROCESSOR_ARCHITECTURE') {
+        $val = [Environment]::GetEnvironmentVariable($key)
+        if ($val) { $psi.EnvironmentVariables[$key] = $val }
+    }
+    if (!$psi.EnvironmentVariables['PATHEXT']) { $psi.EnvironmentVariables['PATHEXT'] = '.COM;.EXE;.BAT;.CMD;.PS1' }
+    $psi.EnvironmentVariables['USERPROFILE'] = $jobHome
+    $psi.EnvironmentVariables['HOME'] = $jobHome
+    $psi.EnvironmentVariables['APPDATA'] = $jobHome
+    $psi.EnvironmentVariables['LOCALAPPDATA'] = $jobHome
+    $psi.EnvironmentVariables['ICHOR_RUNNER_ID'] = $row.id
+    foreach ($entry in $job.extra_env_vars) {
+        if ($entry -cmatch '^(ICHOR_JOB_[A-Za-z0-9_]+)=(.*)$') { $psi.EnvironmentVariables[$Matches[1]] = $Matches[2] }
+    }
+    $proc = [Diagnostics.Process]::Start($psi)
+    try {
+        if ($data) { $proc.StandardInput.WriteLine(($data | ConvertTo-Json -Compress)) }
+        $proc.StandardInput.Close()
+        while (!$proc.WaitForExit(250)) {
+            if ($clock.Elapsed.TotalSeconds -ge $deadline) { return 124 }
+            if ($clock.Elapsed.TotalSeconds -ge $nextBeat) {
+                try { Send-Heartbeat $row.id } catch { Write-Warning 'Heartbeat failed.' }
+            }
+        }
+        return $proc.ExitCode
+    } finally {
+        if (!$proc.HasExited) {
+            taskkill /T /F /PID $proc.Id | Out-Null
+            $null = $proc.WaitForExit(5000)
+        }
+        $proc.Dispose()
+    }
+}
+
+function Invoke-Build {
+    if ($job.kind -eq 'forge') {
+        if ($job.env_hash -or $job.overlay_files.Count -or $job.deleted_paths.Count) { throw 'This job requires a sandbox.' }
+        if ($job.clone_url) {
+            if ($job.commit_sha -notmatch '\A[0-9a-f]{40}([0-9a-f]{24})?\z' -or $job.clone_url -notmatch '^https?://') { throw 'Invalid Git checkout.' }
+            $fetch = @{ url = $job.clone_url; sha = $job.commit_sha }
+            if ($job.clone_url.StartsWith("$PortalUrl/")) { $fetch.token = $job.auth_token }
+            $code = Invoke-Step {
+                $ErrorActionPreference = 'Stop'
+                $git = [Console]::ReadLine() | ConvertFrom-Json
+                git init -q
+                if ($LASTEXITCODE) { exit $LASTEXITCODE }
+                $options = @()
+                if ($git.token) { $options = @('-c', "http.extraHeader=Authorization: Bearer $($git.token)") }
+                git @options fetch -q --depth=1 -- $git.url $git.sha
+                if ($LASTEXITCODE) { exit $LASTEXITCODE }
+                git checkout -q --detach FETCH_HEAD
+                if ($LASTEXITCODE -or (git rev-parse HEAD) -ne $git.sha) { throw 'Git checkout failed.' }
+            } $fetch
+            if ($code) { return $code }
+        }
+        $text = if ($job.commands.Count) { $job.commands -join [Environment]::NewLine } else { $job.script }
+        if (!$text) { throw 'Missing Forge commands.' }
+        return Invoke-Step ('$ErrorActionPreference = "Stop"' + [Environment]::NewLine + $text) $null
+    }
+    if ($job.jit_config -notmatch '\A[A-Za-z0-9_+/=-]+\z') { throw 'Missing or invalid GitHub JIT configuration.' }
+    return Invoke-Step {
+        $ErrorActionPreference = 'Stop'
+        $ProgressPreference = 'SilentlyContinue'
+        $jit = [Console]::ReadLine() | ConvertFrom-Json
+        $release = Invoke-RestMethod 'https://api.github.com/repos/actions/runner/releases/latest'
+        $zip = $release.assets | Where-Object { $_.name -like 'actions-runner-win-x64-*.zip' } | Select-Object -First 1
+        if (!$zip.digest) { throw 'Missing Windows runner digest.' }
+        Invoke-WebRequest -UseBasicParsing -Uri $zip.browser_download_url -OutFile runner.zip
+        if ("sha256:$((Get-FileHash runner.zip -Algorithm SHA256).Hash)" -ne $zip.digest) { throw 'Windows runner digest mismatch.' }
+        Expand-Archive -LiteralPath runner.zip -DestinationPath .
+        & .\run.cmd --jitconfig $jit.config
+        exit $LASTEXITCODE
+    } @{ config = $job.jit_config }
+}
+
+function Invoke-Dispatch($row) {
+    $job = $null
+    $work = $null
+    $result = @{ state = 'failure'; exit_code = 1; log = '' }
+    try {
+        $job = $row.payload_json | ConvertFrom-Json
+        if ($row.id -cnotmatch '\A[a-zA-Z0-9_-]+\z' -or $job.runner_id -cne $row.id) { throw 'Invalid runner ID.' }
+        $work = (New-Item -ItemType Directory -Path (Join-Path $env:TEMP "ichor-job-$($row.id)")).FullName
+        $null = New-Item -ItemType Directory -Path "$work/tree"
+        Send-Heartbeat $row.id
+        $limit = $MaxJobSecs
+        if ($job.timeout_secs -gt 0) { $limit = [Math]::Min([long]$limit, [long]$job.timeout_secs) }
+        $deadline = $clock.Elapsed.TotalSeconds + $limit
+        $result.exit_code = Invoke-Build
+        if ($result.exit_code -eq 0) { $result.state = 'success' }
+        if (Test-Path -LiteralPath "$work/step.log") {
+            $tail = (Get-Content -LiteralPath "$work/step.log" -Tail 120) -join [Environment]::NewLine
+            $result.log = $tail.Substring([Math]::Max(0, $tail.Length - 16384))
+        }
+        if ($result.exit_code -eq 124) { $result.log += ' Job timed out.' }
+    } catch {
+        $result.log = $_.Exception.Message
+    } finally {
+        if ($work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Continue }
+    }
+    try {
+        if ($job.kind -eq 'forge' -and $job.report_url.StartsWith("$PortalUrl/")) {
+            $result.context = $job.context
+            $body = [Text.Encoding]::UTF8.GetBytes(($result | ConvertTo-Json -Compress))
+            $auth = @{ Authorization = "Bearer $($job.auth_token)" }
+            $null = Invoke-RestMethod -Method Post -Uri $job.report_url -Headers $auth -ContentType 'application/json; charset=utf-8' -Body $body -TimeoutSec 10
+        }
+    } finally {
+        $body = @{ id = $row.id } | ConvertTo-Json
+        $null = Invoke-RestMethod -Method Post -Uri "$PortalUrl/api/agent/complete" -Headers $headers -ContentType 'application/json' -Body $body -TimeoutSec 5
+    }
+}
+
+while ($true) {
+    try {
+        Send-Heartbeat ''
+        $row = Invoke-RestMethod -Method Get -Uri "$PortalUrl/api/agent/next-job" -Headers $headers -TimeoutSec 5
+        if ($row.status -eq 'claimed' -and $row.node_id -ceq $cfg.node_id) {
+            Invoke-Dispatch $row
+            continue
+        }
+    } catch { Write-Warning 'Agent request failed. Retrying.' }
+    Start-Sleep -Milliseconds ([Math]::Max(1000, ($nextBeat - $clock.Elapsed.TotalSeconds) * 1000))
+}
+'@
+Set-Content -LiteralPath $agentPath -Encoding UTF8 -Value $agent
+$user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$task = "Ichor Agent - $env:USERNAME"
+$exe = Join-Path $env:SYSTEMROOT 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$arguments = '-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "' + $agentPath + '"'
+try {
+    $action = New-ScheduledTaskAction -Execute $exe -Argument $arguments
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    $null = Register-ScheduledTask -TaskName $task -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force
+    Start-ScheduledTask -TaskName $task
+} catch {
+    schtasks /Create /SC ONLOGON /TN $task /TR ("$exe " + $arguments) /RU $user /IT /RL LIMITED /F
+    if ($LASTEXITCODE) { throw 'Could not register the Ichor agent.' }
+    schtasks /Run /TN $task
+    if ($LASTEXITCODE) { throw 'Could not start the Ichor agent.' }
+}
+Write-Output 'Paired. The Ichor agent runs at logon.'
+}
+"#)
+    script
+}
+
 priv fn hex_nibble(b: u8) -> u64 {
     if b >= '0' && b <= '9' {
         return (b - '0').to_u64()

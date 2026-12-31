@@ -357,6 +357,13 @@ pub fn Store.seed_defaults(mut s: Store, now_s: i64) needs { std.sys.Fs } fails 
         })?
     }
 
+    exec_sql(mut s.db, """
+INSERT OR IGNORE INTO pools (id, name, provider, os, arch, cloud_region, instance_type, vcpu, ram_gb, hourly_usd_micros, spot, max_concurrency, priority, labels, enabled) VALUES
+    ('local-windows-x64', 'Local Windows', 'local', 'windows', 'x64', 'local', 'windows-x64', 4, 16, 0, 0, 2, 10, 'self-hosted,windows,x64,ichor,local-windows', 1),
+    ('azure-eus2-4vcpu-win-spot', 'Azure East US 2 Windows Spot', 'azure', 'windows', 'x64', 'eastus2', 'Standard_D4alds_v6', 4, 8, 95000, 1, 10, 20, 'self-hosted,windows,x64,ichor,azure,ci-heavy', 1),
+    ('aws-use1-4vcpu-win-spot', 'AWS us-east-1 Windows Spot', 'aws', 'windows', 'x64', 'us-east-1', 'c7i.xlarge', 4, 8, 110000, 1, 10, 30, 'self-hosted,windows,x64,ichor,aws,ci-heavy', 1);
+""")?
+
     // Seed local nodes offline until a real `ichor-agent` heartbeat arrives.
     let node_rows = query_sql(mut s.db, "SELECT COUNT(*) FROM local_nodes")?
     if cell_i64(node_rows, 0, 0) == 0 {
@@ -539,15 +546,16 @@ pub fn Store.set_pool_enabled(mut s: Store, id: str, enabled: bool) needs { std.
     exec_params_sql(mut s.db, "UPDATE pools SET enabled = ? WHERE id = ?", params.view_of())?
 }
 
-pub fn Store.update_pool_price(mut s: Store, instance_type: str, cloud_region: str, hourly_usd_micros: u64) needs { std.sys.Fs } fails { StoreError } {
+pub fn Store.update_pool_price(mut s: Store, instance_type: str, cloud_region: str, hourly_usd_micros: u64, os: str = "linux") needs { std.sys.Fs } fails { StoreError } {
     let params: Vec<bsqlite.OwnedVal> = [
         val_int(hourly_usd_micros.to_i64()),
         val_text(instance_type),
         val_text(cloud_region),
+        val_text(os),
     ]
     exec_params_sql(
         mut s.db,
-        "UPDATE pools SET hourly_usd_micros = ? WHERE instance_type = ? AND cloud_region = ?",
+        "UPDATE pools SET hourly_usd_micros = ? WHERE instance_type = ? AND cloud_region = ? AND os = ?",
         params.view_of(),
     )?
 }

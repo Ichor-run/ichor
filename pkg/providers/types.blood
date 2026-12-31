@@ -16,6 +16,7 @@ pub struct CloudCredentials {
     pub azure_vmss_id: str = ""
     pub azure_subnet_id: str = ""
     pub azure_gallery_image_id: str = ""
+    pub azure_windows_gallery_image_id: str = ""
     pub azure_ssh_public_key: str = ""
     pub aws_access_key_id: str = ""
     pub aws_secret_access_key: str = ""
@@ -26,6 +27,7 @@ pub struct CloudCredentials {
     pub aws_subnet_id: str = ""
     pub aws_security_group_id: str = ""
     pub aws_ami_id: str = ""
+    pub aws_windows_ami_id: str = ""
     pub portal_public_url: str = "http://localhost:8080"
     pub cache_token: str = ""
 }
@@ -177,5 +179,147 @@ runuser -u ichor-job -- env GIT_TERMINAL_PROMPT=0 $fetch_auth git fetch -q --dep
 runuser -u ichor-job -- git checkout -q --detach FETCH_HEAD
 test "$$(runuser -u ichor-job -- git rev-parse HEAD)" = ${shell_arg(spec.forge_commit_sha)}
 printf '%s' '$script' | base64 -d | runuser -u ichor-job -- env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/ichor-job ICHOR_RUNNER_ID=${shell_arg(spec.runner_id)} /bin/sh -e
+"""
+}
+
+priv fn ps_arg(value: str) -> str {
+    for i in 0..value.len() {
+        if value.byte(i) < 32 || value.byte(i) > 126 {
+            let encoded = netffi.base64_encode(std.bytes.of_str(value))
+            return "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$encoded'))"
+        }
+    }
+    "'${value.replace("'", "''")}'"
+}
+
+pub fn build_windows_bootstrap_ps1(spec: LaunchSpec) -> str {
+    let base = spec.cache_url.strip_suffix("/") ?? spec.cache_url.clone()
+    let runner = "$base/api/runners/${url_encode(spec.runner_id)}"
+    let job = if !spec.forge_run_id.is_empty() {
+        windows_forge_job(spec, base)
+    } else if !spec.jit_config.is_empty() {
+        windows_jit_job(spec)
+    } else {
+        "throw 'Missing Forge run or JIT configuration'"
+    }
+    """
+$$ErrorActionPreference = 'Stop'
+$$ProgressPreference = 'SilentlyContinue'
+$$runner = ${ps_arg(runner)}
+$$heartbeat = $$null
+try {
+    $$heartbeat = Start-Job -ArgumentList $$runner -ScriptBlock {
+        param($$url)
+        while ($$true) {
+            try { Invoke-RestMethod -Method Post -Uri "$$url/heartbeat" -TimeoutSec 10 | Out-Null } catch {}
+            Start-Sleep -Seconds 45
+        }
+    }
+$job
+} finally {
+    if ($$heartbeat) { Remove-Job -Job $$heartbeat -Force -ErrorAction SilentlyContinue }
+    try { Invoke-RestMethod -Method Post -Uri "$$runner/finished" -TimeoutSec 15 | Out-Null } catch {}
+    Stop-Computer -Force
+}
+"""
+}
+
+priv fn windows_jit_job(spec: LaunchSpec) -> str {
+    let cache = if spec.cache_url.is_empty() { "" } else {
+        "$$env:ACTIONS_CACHE_URL = ${ps_arg(spec.cache_url)}\n    $$env:ACTIONS_RESULTS_URL = $$env:ACTIONS_CACHE_URL\n    $$env:ACTIONS_CACHE_SERVICE_V2 = 'true'"
+    }
+    let token = if spec.cache_token.is_empty() { "" } else {
+        "$$env:ACTIONS_RUNTIME_TOKEN = ${ps_arg(spec.cache_token)}"
+    }
+    """
+    $$jit = ${ps_arg(spec.jit_config)}
+    if ($$jit -notmatch '\\A[A-Za-z0-9_+/=-]+\\z') { throw 'Invalid JIT configuration' }
+    $$dir = 'C:\\actions-runner'
+    if (!(Test-Path "$$dir\\run.cmd")) {
+        $$zip = "$$env:TEMP\\actions-runner.zip"
+        Invoke-WebRequest -UseBasicParsing 'https://github.com/actions/runner/releases/download/v2.339.1/actions-runner-win-x64-2.339.1.zip' -OutFile $$zip
+        if ((Get-FileHash $$zip).Hash -ne 'f9db00513c1fd98332b2a58c3a4ddc9598074e90f729f465c71a3057048ec54d') { throw 'Invalid runner archive' }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($$zip, $$dir)
+        Remove-Item $$zip
+    }
+    $cache
+    $token
+    Set-Location $$dir
+    .\\run.cmd --jitconfig $$jit
+"""
+}
+
+priv fn windows_forge_job(spec: LaunchSpec, base: str) -> str {
+    let repo = url_encode(spec.repo).replace("%2F", "/")
+    let check = "$base/api/v1/repos/$repo/checks/${url_encode(spec.forge_commit_sha)}"
+    let script = netffi.base64_encode(std.bytes.of_str(spec.forge_script))
+    let auth = if !base.is_empty() && spec.forge_repo_url.starts_with("$base/") {
+        r#"$env:GIT_CONFIG_COUNT = '1'
+            $env:GIT_CONFIG_KEY_0 = 'http.extraHeader'
+            $env:GIT_CONFIG_VALUE_0 = "Authorization: Bearer $token""#
+    } else { "" }
+    """
+    $$run = ${ps_arg(spec.forge_run_id)}
+    $$repo = ${ps_arg(spec.forge_repo_url)}
+    $$sha = ${ps_arg(spec.forge_commit_sha)}
+    $$check = ${ps_arg(check)}
+    $$token = ${ps_arg(spec.forge_job_token)}
+    $$headers = @{ Authorization = "Bearer $$token" }
+    $$runnerId = ${ps_arg(spec.runner_id)}
+    $$script = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$script'))
+    $$rc = 1
+    $$tail = ''
+    $$work = $$null
+    try {
+        if ($$run -notmatch '\\A[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\\z') { throw 'Invalid run id' }
+        if ($$sha -notmatch '\\A[0-9a-f]{40}\\z|\\A[0-9a-f]{64}\\z') { throw 'Invalid commit' }
+        $$work = (New-Item -ItemType Directory -Path "C:\\ichor-work\\$$run").FullName
+        if (!(Get-Command git.exe -ErrorAction SilentlyContinue)) {
+            Invoke-WebRequest -UseBasicParsing 'https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/MinGit-2.56.1.2-64-bit.zip' -OutFile "$$work\\git.zip"
+            if ((Get-FileHash "$$work\\git.zip").Hash -ne 'e9a9cad9be796c049d2bf709aadb728d85615011675b8e0c67548bda66f30d28') { throw 'Invalid Git archive' }
+            Expand-Archive "$$work\\git.zip" "$$work\\git"
+            $$env:Path = "$$work\\git\\cmd;$$env:Path"
+        }
+        $$env:GIT_TERMINAL_PROMPT = '0'
+        try {
+            $auth
+            git clone --no-checkout -- $$repo "$$work\\src"
+            if ($$LASTEXITCODE) { throw 'Git clone failed' }
+        } finally {
+            Remove-Item Env:GIT_CONFIG_COUNT,Env:GIT_CONFIG_KEY_0,Env:GIT_CONFIG_VALUE_0 -ErrorAction SilentlyContinue
+        }
+        Push-Location -LiteralPath "$$work\\src"
+        try {
+            git checkout --detach $$sha
+            if ($$LASTEXITCODE -or (git rev-parse HEAD) -ne $$sha) { throw 'Git checkout failed' }
+        } finally { Pop-Location }
+        $$code = '$$ErrorActionPreference = ''Stop''' + [Environment]::NewLine + $$script + [Environment]::NewLine + 'exit $$LASTEXITCODE'
+        [IO.File]::WriteAllText("$$work\\build.ps1", $$code, [Text.Encoding]::UTF8)
+        $$start = New-Object System.Diagnostics.ProcessStartInfo
+        $$start.WorkingDirectory = "$$work\\src"
+        $$start.FileName = $$env:ComSpec
+        $$start.Arguments = '/d /s /c "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ..\\build.ps1 > ..\\job.log 2>&1"'
+        $$start.UseShellExecute = $$false
+        $$start.EnvironmentVariables.Clear()
+        foreach ($$k in 'SystemRoot','SystemDrive','windir','ComSpec','Path','PATHEXT','TEMP','TMP','USERPROFILE','APPDATA','LOCALAPPDATA','ProgramData','ProgramFiles','ProgramFiles(x86)','PROCESSOR_ARCHITECTURE') {
+            $$start.EnvironmentVariables[$$k] = [Environment]::GetEnvironmentVariable($$k)
+        }
+        $$start.EnvironmentVariables['ICHOR_RUNNER_ID'] = $$runnerId
+        $$start.EnvironmentVariables['CI'] = 'true'
+        $$proc = [Diagnostics.Process]::Start($$start)
+        $$proc.WaitForExit()
+        $$rc = $$proc.ExitCode
+        $$tail = (Get-Content -LiteralPath "$$work\\job.log" -Tail 80) -join [Environment]::NewLine
+    } catch {
+        $$tail = $$_.Exception.Message
+        $$rc = 1
+    } finally {
+        if ($$work) { Remove-Item -LiteralPath $$work -Recurse -Force -ErrorAction SilentlyContinue }
+        $$state = if ($$rc -eq 0) { 'success' } else { 'failure' }
+        $$tail = $$tail.Substring([Math]::Max(0, $$tail.Length - 8192))
+        $$body = @{ context = $$run; state = $$state; exit_code = $$rc; log = $$tail } | ConvertTo-Json -Compress
+        Invoke-RestMethod -Method Post -Uri $$check -Headers $$headers -ContentType 'application/json' -Body ([Text.Encoding]::UTF8.GetBytes($$body)) -TimeoutSec 30 | Out-Null
+    }
 """
 }

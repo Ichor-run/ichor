@@ -32,12 +32,14 @@ priv struct PortalSettings {
     azure_subnet_id: str = ""
     azure_vmss_id: str = ""
     azure_gallery_image_id: str = ""
+    azure_windows_gallery_image_id: str = ""
     azure_storage_account: str = ""
     azure_storage_container: str = ""
     aws_saved: bool = false
     aws_access_key_id: str = ""
     aws_region: str = ""
     aws_ami_id: str = ""
+    aws_windows_ami_id: str = ""
     aws_subnet_id: str = ""
     aws_security_group_id: str = ""
     auth_saved: bool = false
@@ -91,6 +93,7 @@ pub fn effective_portal_config(cfg: PortalConfig) -> PortalConfig needs { std.sy
         live.cloud_creds.azure_subnet_id = s.azure_subnet_id.clone()
         live.cloud_creds.azure_vmss_id = s.azure_vmss_id.clone()
         live.cloud_creds.azure_gallery_image_id = s.azure_gallery_image_id.clone()
+        live.cloud_creds.azure_windows_gallery_image_id = s.azure_windows_gallery_image_id.clone()
         live.cache_storage.azure_account = s.azure_storage_account.clone()
         live.cache_storage.azure_container = s.azure_storage_container.clone()
     }
@@ -98,6 +101,7 @@ pub fn effective_portal_config(cfg: PortalConfig) -> PortalConfig needs { std.sy
         live.cloud_creds.aws_access_key_id = s.aws_access_key_id.clone()
         live.cloud_creds.aws_region = s.aws_region.clone()
         live.cloud_creds.aws_ami_id = s.aws_ami_id.clone()
+        live.cloud_creds.aws_windows_ami_id = s.aws_windows_ami_id.clone()
         live.cloud_creds.aws_subnet_id = s.aws_subnet_id.clone()
         live.cloud_creds.aws_security_group_id = s.aws_security_group_id.clone()
     }
@@ -150,13 +154,15 @@ priv fn settings_view(cfg: PortalConfig, viewer: ViewerContext, keys: Map<str, s
         azure_tenant_id: cloud.azure_tenant_id.clone(), azure_subscription_id: cloud.azure_subscription_id.clone(),
         azure_client_id: cloud.azure_client_id.clone(), azure_resource_group: cloud.azure_resource_group.clone(),
         azure_vmss_id: cloud.azure_vmss_id.clone(), azure_subnet_id: cloud.azure_subnet_id.clone(),
-        azure_gallery_image_id: cloud.azure_gallery_image_id.clone(), azure_storage_account: storage.azure_account.clone(),
+        azure_gallery_image_id: cloud.azure_gallery_image_id.clone(),
+        azure_windows_gallery_image_id: cloud.azure_windows_gallery_image_id.clone(), azure_storage_account: storage.azure_account.clone(),
         azure_storage_container: storage.azure_container.clone(),
         azure_client_secret_source: secret_source(keys, "azure_client_secret", cloud.azure_client_secret),
         azure_ssh_public_key_source: secret_source(keys, "azure_ssh_public_key", cloud.azure_ssh_public_key),
         azure_storage_key_source: secret_source(keys, "azure_storage_key", storage.azure_account_key_b64),
         aws_connected: viewer.aws_connected, aws_access_key_id: cloud.aws_access_key_id.clone(),
         aws_region: cloud.aws_region.clone(), aws_ami_id: cloud.aws_ami_id.clone(),
+        aws_windows_ami_id: cloud.aws_windows_ami_id.clone(),
         aws_subnet_id: cloud.aws_subnet_id.clone(), aws_security_group_id: cloud.aws_security_group_id.clone(),
         aws_secret_access_key_source: secret_source(keys, "aws_secret_access_key", cloud.aws_secret_access_key),
         oidc_connected: oidc_enabled(cfg), oidc_issuer: cfg.oidc_issuer.clone(), oidc_client_id: cfg.oidc_client_id.clone(),
@@ -203,6 +209,7 @@ priv fn update_section(mut s: PortalSettings, rid: u32, form: Map<str, str>, cfg
             s.azure_subnet_id = form_get(form, "azure_subnet_id", cloud.azure_subnet_id)
             s.azure_vmss_id = form_get(form, "azure_vmss_id", cloud.azure_vmss_id)
             s.azure_gallery_image_id = form_get(form, "azure_gallery_image_id", cloud.azure_gallery_image_id)
+            s.azure_windows_gallery_image_id = form_get(form, "azure_windows_gallery_image_id", cloud.azure_windows_gallery_image_id)
             s.azure_storage_account = form_get(form, "azure_storage_account", cfg.cache_storage.azure_account)
             s.azure_storage_container = form_get(form, "azure_storage_container", cfg.cache_storage.azure_container)
             .Ok(["azure_client_secret", "azure_ssh_public_key", "azure_storage_key"])
@@ -212,6 +219,7 @@ priv fn update_section(mut s: PortalSettings, rid: u32, form: Map<str, str>, cfg
             s.aws_access_key_id = form_get(form, "aws_access_key_id", cloud.aws_access_key_id)
             s.aws_region = form_get(form, "aws_region", cloud.aws_region)
             s.aws_ami_id = form_get(form, "aws_ami_id", cloud.aws_ami_id)
+            s.aws_windows_ami_id = form_get(form, "aws_windows_ami_id", cloud.aws_windows_ami_id)
             s.aws_subnet_id = form_get(form, "aws_subnet_id", cloud.aws_subnet_id)
             s.aws_security_group_id = form_get(form, "aws_security_group_id", cloud.aws_security_group_id)
             .Ok(["aws_secret_access_key"])

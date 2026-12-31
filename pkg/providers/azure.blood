@@ -23,15 +23,40 @@ pub fn fetch_azure_token(creds: CloudCredentials) -> str needs { netffi.Transpor
     }
 }
 
-/// Builds the Azure ARM VM JSON payload using Spot + free local NVMe Ephemeral OS Disk + valid SSH key + 2020-11-01 network API version.
-pub fn build_azure_vm_payload(creds: CloudCredentials, spec: LaunchSpec) -> str fails { Error } {
+priv fn windows_computer_name(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(15)
+    out.push_byte('w')
+    let bytes = std.bytes.of_str(name)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+            out.push_byte(b)
+            if out.len() == 15 { break }
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "ichor" }
+}
+
+priv fn azure_os_profile(creds: CloudCredentials, spec: LaunchSpec) -> str needs { netffi.RawNet } fails { Error } {
+    if spec.pool.os == "windows" {
+        let random = netffi.random_hex(24) catch { _ => fail Error.Config { detail: "Windows admin password generation failed" } }
+        let password = "Az!7$random"
+        let data = netffi.base64_encode(std.bytes.of_str(build_windows_bootstrap_ps1(spec)))
+        return """
+{"computerName":${std.json.encode(windows_computer_name(spec.runner_name))},"adminUsername":"ichor","adminPassword":${std.json.encode(password)},"customData":"$data","windowsConfiguration":{"provisionVMAgent":true,"enableAutomaticUpdates":false}}
+"""
+    }
     if creds.azure_ssh_public_key.is_empty() {
         fail Error.Config { detail: "missing AZURE_SSH_PUBLIC_KEY required when disablePasswordAuthentication is true" }
     }
-    let script = build_cloud_init_script(spec)
-    let script_b = std.bytes.of_str(script)
-    let custom_data_b64 = netffi.base64_encode(script_b.view_of())
-    let ssh_key_json = std.json.encode(creds.azure_ssh_public_key)
+    let data = netffi.base64_encode(std.bytes.of_str(build_cloud_init_script(spec)))
+    """
+{"computerName":${std.json.encode(spec.runner_name)},"adminUsername":"ichor","customData":"$data","linuxConfiguration":{"disablePasswordAuthentication":true,"ssh":{"publicKeys":[{"path":"/home/ichor/.ssh/authorized_keys","keyData":${std.json.encode(creds.azure_ssh_public_key)}}]}}}
+"""
+}
+
+pub fn build_azure_vm_payload(creds: CloudCredentials, spec: LaunchSpec) -> str needs { netffi.RawNet } fails { Error } {
+    let profile = azure_os_profile(creds, spec)?
     let repo_json = std.json.encode(spec.repo)
     let runner_id_json = std.json.encode(spec.runner_id)
     let priority_line = if spec.pool.spot {
@@ -44,30 +69,51 @@ pub fn build_azure_vm_payload(creds: CloudCredentials, spec: LaunchSpec) -> str 
     } else {
         "\"virtualMachineScaleSet\":{\"id\":${std.json.encode(creds.azure_vmss_id)}},"
     }
-    let img_ref = if creds.azure_gallery_image_id.is_empty() {
-        "\"publisher\":\"Canonical\",\"offer\":\"ubuntu-24_04-lts\",\"sku\":\"server\",\"version\":\"latest\""
+    let windows = spec.pool.os == "windows"
+    let gallery = if windows { creds.azure_windows_gallery_image_id.clone() } else { creds.azure_gallery_image_id.clone() }
+    let img_ref = if !gallery.is_empty() {
+        "\"id\":${std.json.encode(gallery)}"
+    } else if windows {
+        r#""publisher":"MicrosoftWindowsServer","offer":"WindowsServer","sku":"2022-datacenter-azure-edition-core","version":"latest""#
     } else {
-        "\"id\":${std.json.encode(creds.azure_gallery_image_id)}"
+        r#""publisher":"Canonical","offer":"ubuntu-24_04-lts","sku":"server","version":"latest""#
     }
     """
-{"location":${std.json.encode(spec.pool.cloud_region)},"tags":{"ichor":"true","ichor_runner_id":$runner_id_json,"ichor_repo":$repo_json},"properties":{$priority_line$vmss_block"hardwareProfile":{"vmSize":${std.json.encode(spec.pool.instance_type)}},"storageProfile":{"imageReference":{$img_ref},"osDisk":{"createOption":"FromImage","caching":"ReadOnly","diffDiskSettings":{"option":"Local","placement":"NvmeDisk"},"deleteOption":"Delete"}},"osProfile":{"computerName":${std.json.encode(spec.runner_name)},"adminUsername":"ichor","customData":"$custom_data_b64","linuxConfiguration":{"disablePasswordAuthentication":true,"ssh":{"publicKeys":[{"path":"/home/ichor/.ssh/authorized_keys","keyData":$ssh_key_json}]}}},"networkProfile":{"networkApiVersion":"2020-11-01","networkInterfaceConfigurations":[{"name":${std.json.encode("nic-${spec.runner_name}")},"properties":{"primary":true,"deleteOption":"Delete","ipConfigurations":[{"name":"ipcfg","properties":{"primary":true,"subnet":{"id":${std.json.encode(creds.azure_subnet_id)}},"publicIPAddressConfiguration":{"name":${std.json.encode("pip-${spec.runner_name}")},"properties":{"deleteOption":"Delete","publicIPAllocationMethod":"Static"},"sku":{"name":"Standard"}}}}]}}]}}}
+{"location":${std.json.encode(spec.pool.cloud_region)},"tags":{"ichor":"true","ichor_runner_id":$runner_id_json,"ichor_repo":$repo_json},"properties":{$priority_line$vmss_block"hardwareProfile":{"vmSize":${std.json.encode(spec.pool.instance_type)}},"storageProfile":{"imageReference":{$img_ref},"osDisk":{"createOption":"FromImage","caching":"ReadOnly","diffDiskSettings":{"option":"Local","placement":"NvmeDisk"},"deleteOption":"Delete"}},"osProfile":$profile,"networkProfile":{"networkApiVersion":"2020-11-01","networkInterfaceConfigurations":[{"name":${std.json.encode("nic-${spec.runner_name}")},"properties":{"primary":true,"deleteOption":"Delete","ipConfigurations":[{"name":"ipcfg","properties":{"primary":true,"subnet":{"id":${std.json.encode(creds.azure_subnet_id)}},"publicIPAddressConfiguration":{"name":${std.json.encode("pip-${spec.runner_name}")},"properties":{"deleteOption":"Delete","publicIPAllocationMethod":"Static"},"sku":{"name":"Standard"}}}}]}}]}}}
 """
 }
 
 /// Launches an ephemeral Azure Spot VM (with free local NVMe Ephemeral OS disk) via ARM REST API.
-pub fn launch_azure_vm(creds: CloudCredentials, bearer_token: str, spec: LaunchSpec) -> LaunchResult needs { netffi.Transport } fails { Error } {
+pub fn launch_azure_vm(creds: CloudCredentials, bearer_token: str, spec: LaunchSpec) -> LaunchResult needs { netffi.RawNet, netffi.Transport } fails { Error } {
     if creds.azure_subscription_id.is_empty() {
         fail Error.Config { detail: "missing AZURE_SUBSCRIPTION_ID" }
     }
     let vm_name = spec.runner_name.clone()
-    let url = "https://management.azure.com/subscriptions/${creds.azure_subscription_id}/resourceGroups/${creds.azure_resource_group}/providers/Microsoft.Compute/virtualMachines/$vm_name?api-version=2024-07-01"
+    let vm_url = "https://management.azure.com/subscriptions/${creds.azure_subscription_id}/resourceGroups/${creds.azure_resource_group}/providers/Microsoft.Compute/virtualMachines/$vm_name"
     let payload = build_azure_vm_payload(creds, spec)?
     let hdrs = "Authorization: Bearer $bearer_token\nContent-Type: application/json"
-    let reply = netffi.Transport.request("PUT", url, hdrs, payload, 25_000) catch {
+    let reply = netffi.Transport.request("PUT", "$vm_url?api-version=2024-07-01", hdrs, payload, 25_000) catch {
         _ => fail Error.Http { status: 0, detail: "Azure ARM VM PUT request failed" }
     }
     if reply.status < 200 || reply.status >= 300 {
         fail Error.Http { status: reply.status, detail: reply.body }
+    }
+    if spec.pool.os == "windows" {
+        errdefer { let _ = try delete_azure_vm(creds, bearer_token, vm_name) }
+        let start = r#"$ErrorActionPreference = 'Stop'
+$file = 'C:\AzureData\CustomData.bin'
+$script = [IO.File]::ReadAllText($file)
+Remove-Item -LiteralPath $file -Force
+& ([ScriptBlock]::Create($script))"#
+        let command = """
+{"location":${std.json.encode(spec.pool.cloud_region)},"properties":{"asyncExecution":true,"source":{"script":${std.json.encode(start)}}}}
+"""
+        let run = netffi.Transport.request("PUT", "$vm_url/runCommands/ichor-bootstrap?api-version=2026-03-01", hdrs, command, 25_000) catch {
+            _ => fail Error.Http { status: 0, detail: "Azure Windows bootstrap request failed" }
+        }
+        if run.status < 200 || run.status >= 300 {
+            fail Error.Http { status: run.status, detail: run.body }
+        }
     }
     LaunchResult {
         external_id: vm_name,
@@ -94,7 +140,15 @@ pub fn delete_azure_vm(creds: CloudCredentials, bearer_token: str, vm_name: str)
 
 /// Fetches live Azure Linux Spot price (in USD micros/hr) from Microsoft's public Retail Prices API.
 pub fn fetch_azure_live_spot_micros(cloud_region: str, sku_name: str) -> Option<u64> needs { netffi.Transport } fails { Error } {
-    let filter = "armRegionName eq '$cloud_region' and serviceName eq 'Virtual Machines' and priceType eq 'Consumption' and armSkuName eq '$sku_name'"
+    fetch_azure_spot_price(cloud_region, sku_name)?
+}
+
+pub fn fetch_azure_spot_price(cloud_region: str, vm_size: str) -> Option<u64> needs { netffi.Transport } fails { Error } {
+    fetch_azure_spot_price_for_os(cloud_region, vm_size, "linux")?
+}
+
+pub fn fetch_azure_spot_price_for_os(cloud_region: str, vm_size: str, os: str) -> Option<u64> needs { netffi.Transport } fails { Error } {
+    let filter = "armRegionName eq '$cloud_region' and serviceName eq 'Virtual Machines' and priceType eq 'Consumption' and armSkuName eq '$vm_size'"
     let url = "https://prices.azure.com/api/retail/prices?$$filter=${url_encode(filter)}"
     let reply = netffi.Transport.request("GET", url, "Accept: application/json", "", 15_000) catch {
         _ => fail Error.Http { status: 0, detail: "failed to reach Azure Retail Prices API" }
@@ -111,7 +165,7 @@ pub fn fetch_azure_live_spot_micros(cloud_region: str, sku_name: str) -> Option<
         let item = arr.index(i) catch { _ => break }
         let prod = read_cursor_str(item, "productName") ?? ""
         let meter = read_cursor_str(item, "meterName") ?? ""
-        if !prod.contains("Windows") && meter.contains("Spot") {
+        if prod.contains("Windows") == (os == "windows") && meter.contains("Spot") {
             if (try item.field("retailPrice")) is .Ok(pf) {
                 if (try pf.as_f64()) is .Ok(price_usd) && price_usd > 0.0 {
                     let micros = (price_usd * 1_000_000.0).to_u64()

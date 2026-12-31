@@ -26,6 +26,7 @@ const ROUTE_AGENT_COMPLETE: u32 = 133
 const ROUTE_SYNC_PUBLISH: u32 = 134
 const ROUTE_SYNC_PULL: u32 = 135
 const ROUTE_SYNC_STATUS: u32 = 136
+const ROUTE_WINDOWS_PAIR_SCRIPT: u32 = 139
 
 priv fn register_onboarding_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/onboarding", ROUTE_ONBOARDING)?
@@ -48,6 +49,7 @@ priv fn register_onboarding_routes(mut b: http.RouterBuilder) fails { http.Route
     b.add(.Get, "/shell/state", ROUTE_SHELL_STATE)?
     b.add(.Get, "/live/strip", ROUTE_LIVE_STRIP)?
     b.add(.Get, "/pair.sh", ROUTE_PAIR_SCRIPT)?
+    b.add(.Get, "/pair.ps1", ROUTE_WINDOWS_PAIR_SCRIPT)?
     b.add(.Post, "/api/agent/pair", ROUTE_AGENT_PAIR)?
     b.add(.Get, "/api/agent/next-job", ROUTE_AGENT_NEXT)?
     b.add(.Post, "/api/agent/complete", ROUTE_AGENT_COMPLETE)?
@@ -72,6 +74,15 @@ WHERE ?='' OR f.owner||'/'||f.name=?
 
 priv fn pair_script(cfg: PortalConfig, req: http.Request) -> http.Response {
     let code = form_get(parse_form(std.text.from_utf8_slice(req.query()) ?? ""), "code", "")
+    if req.route_id() == ROUTE_WINDOWS_PAIR_SCRIPT {
+        let clean = std.bytes.Bytes.with_capacity(code.len())
+        for i in 0..code.len() {
+            let ch = code.byte(i)
+            if std.text.is_ascii_alnum(ch) || ch == '-' { clean.push_byte(ch) }
+        }
+        let script = onboarding.render_windows_pair_script(cfg.public_url, clean.to_str() ?? "")
+        return http.Response.text(200, move script).with_content_type("text/plain; charset=utf-8").with_header("Cache-Control", "no-store")
+    }
     if invalid_reviewer_field(code) { return http.Response.status(400) }
     let script = onboarding.render_pair_install_script(cfg.public_url, code)
     if code.is_empty() {
