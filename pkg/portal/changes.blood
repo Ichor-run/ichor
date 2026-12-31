@@ -8,15 +8,7 @@ priv fn load_cr_row(mut s: forge.ForgeStore, repo: forge.Repo, cr: forge.ChangeR
         if s.get_cr(cr.stack_parent_id)? is .Some(parent) { stack = "After #${parent.number}" }
     }
     let checks = s.list_check_runs(repo.id, rev.commit_sha)?
-    let passed: i64 = 0
-    let failed = false
-    for run in checks {
-        match run.state {
-            "success" | "passed" | "skipped" => passed += 1
-            "failed" | "failure" | "error" | "cancelled" => failed = true
-            _ => ()
-        }
-    }
+    let (passed, failed) = check_counts(checks)
     let verdict = ""
     for item in s.list_verdicts(cr.id)? {
         if item.rev_num == rev_num && item.state != "comment" { verdict = item.state.clone() }
@@ -58,7 +50,7 @@ priv fn triage_page(mut s: forge.ForgeStore, badges: RailBadges, repos: Vec<forg
     html_response(render_cr_triage_page(badges, filter, rows, depth, kind, flash))
 }
 
-priv fn change_page(mut s: forge.ForgeStore, repo: forge.Repo, cr: forge.ChangeRequest, badges: RailBadges, url: str,
+priv fn change_page(mut s: forge.ForgeStore, mut ci: ci_control.CiStore, repo: forge.Repo, cr: forge.ChangeRequest, badges: RailBadges, url: str,
     q: Map<str, str>, now: i64, kind: str, flash: str) -> http.Response needs { std.sys.Fs, netffi.RawNet } fails { forge.Error } {
     let num = form_i64(q, "rev", cr.current_rev)
     let base = form_i64(q, "base_rev", 0)
@@ -85,12 +77,26 @@ priv fn change_page(mut s: forge.ForgeStore, repo: forge.Repo, cr: forge.ChangeR
         comments.push(CrCommentView { id: "${item.id}", actor_kind: item.actor_kind.clone(), actor_label: item.actor_label.clone(),
             path: item.path.clone(), line_num: item.line_num, body: item.body.clone(), resolved: item.resolved, age: age_text(now, item.created_at) })
     }
-    html_response(render_cr_detail_page(badges, card, row, num, cr.current_rev, base, diff.raw_unified, checks, comments, kind, flash))
+    let summary = review_summary(mut s, repo, cr, num)?
+    if badges.viewer.is_admin {
+        let spent = ci.sum_reviewer_spend_micros_since(now - now % 86400) ?? return http.Response.status(500)
+        summary.daily_usd = review_dollars(nat(spent))
+    }
+    html_response(render_cr_detail_page(badges, card, row, num, cr.current_rev, base, diff.raw_unified, checks, comments, kind, flash, .Some(summary)))
 }
 
-priv fn change_action(mut s: forge.ForgeStore, cfg: PortalConfig, repo: forge.Repo, cr: forge.ChangeRequest, rid: u32, form: Map<str, str>, now: i64, actor_label: str)
+priv fn change_action(mut s: forge.ForgeStore, cfg: PortalConfig, repo: forge.Repo, cr: forge.ChangeRequest,
+    req: http.Request, form: Map<str, str>, now: i64, user: SessionUser)
     -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { forge.Error } {
     let root = "/repos/${repo.owner}/${repo.name}/crs/${cr.number}"
+    let rid = req.route_id()
+    let actor_label = user.username
+    if rid >= ROUTE_CR_REVIEW_TRIGGER && rid <= ROUTE_CR_REVIEW_OVERRIDE {
+        return review_action(mut s, cfg, repo, cr, req, form, now, user, root) catch {
+            forge.Error.Invalid { detail } => banner(cfg, root, "err", review_problem(detail))
+            _ => ?
+        }
+    }
     let rev = form_i64(form, "rev_num", cr.current_rev)
     if cr.state != "open" && (rid == ROUTE_REVIEW || rid == ROUTE_COMMENT) {
         return banner(cfg, root, "err", "Cannot review or comment on a ${cr.state} change request.")
@@ -101,6 +107,12 @@ priv fn change_action(mut s: forge.ForgeStore, cfg: PortalConfig, repo: forge.Re
         ROUTE_APPROVE | ROUTE_REVIEW => {
             let verdict = if rid == ROUTE_APPROVE { "approve" } else { form_get(form, "verdict", "comment") }
             if verdict != "comment" && verdict != "approve" && verdict != "changes_requested" { return http.Response.status(400) }
+            if rid == ROUTE_APPROVE {
+                let gate = forge_cr.review_gate(mut s, repo, cr, rev)?
+                if !gate.can_land {
+                    return banner(cfg, root, "err", "Merge blocked by review gate: ${gate_reason(mut s, gate)?}")
+                }
+            }
             let _ = forge_cr.submit_atomic_review(mut s, cr.id, forge_cr.AtomicReviewInput {
                 rev_num: rev, verdict_state: verdict, actor_label: actor_label.clone(), body,
             })?
@@ -132,4 +144,179 @@ priv fn change_action(mut s: forge.ForgeStore, cfg: PortalConfig, repo: forge.Re
         _ => return http.Response.status(404)
     }
     banner(cfg, root, "ok", "Change updated.")
+}
+
+priv fn check_counts(checks: Vec<forge.CheckRun>) -> (i64, bool) {
+    let passed: i64 = 0
+    let failed = false
+    for run in checks {
+        match run.state {
+            "success" | "passed" | "skipped" => passed += 1
+            "failed" | "failure" | "error" | "cancelled" => failed = true
+            _ => ()
+        }
+    }
+    (passed, failed)
+}
+
+priv fn gate_reason(mut s: forge.ForgeStore, gate: forge_cr.ReviewGateResult) -> str needs { std.sys.Fs } fails { forge.Error } {
+    if !gate.blocking_ids.is_empty() && s.get_review_finding(gate.blocking_ids[0])? is .Some(f) {
+        return "${f.severity} finding #${f.id}, ${clip(f.title, 140)}"
+    }
+    if gate.pending_reasons.is_empty() { return "" }
+    gate.pending_reasons[0].replace("_", " ")
+}
+
+priv fn review_summary(mut s: forge.ForgeStore, repo: forge.Repo, cr: forge.ChangeRequest, rev_num: i64)
+    -> CrReviewSummaryView needs { std.sys.Fs } fails { forge.Error } {
+    let gate = forge_cr.review_gate(mut s, repo, cr, rev_num)?
+    let summary = CrReviewSummaryView {
+        has_review: gate.latest_run_id != 0, state: gate.latest_run_state.clone(), round_no: gate.round_no,
+        max_rounds: gate.max_rounds, can_land: gate.can_land, rev_num, head_sha: gate.head_sha.clone(),
+        open_p0_p1: gate.open_p0_p1, open_p2_p3: gate.open_p2_p3, reason: gate_reason(mut s, gate)?,
+    }
+    if gate.latest_run_id != 0 && s.get_review_run(gate.latest_run_id)? is .Some(run) {
+        if !run.reason.is_empty() && run.verdict != "PASS" && !gate.can_land && gate.blocking_ids.is_empty() {
+            summary.reason = run.reason.replace("_", " ")
+        }
+    }
+    let anchors: Map<i64, forge.CrReviewAnchor> = Map.new()
+    for a in s.list_review_anchors(cr.id, rev_num)? { anchors.insert(a.finding_id, a.clone()) }
+    let tasks: Map<i64, i64> = Map.new()
+    for task in s.list_review_tasks(cr.id)? { tasks.insert(task.finding_id, task.id) }
+    for f in s.list_review_findings(cr.id)? {
+        if f.origin_rev > rev_num { continue }
+        let row = CrReviewFindingView {
+            id: f.id, severity: f.severity.clone(), state: f.state.clone(), version: f.version,
+            source: f.source.clone(), rule_id: f.rule_id.clone(), title: f.title.clone(), impact: f.impact.clone(),
+            reproduction: f.reproduction.clone(), expected: f.expected.clone(), task_id: tasks.lookup(f.id) ?? 0,
+            waiver_reason: if gate.waived_ids.contains(f.id) { f.waiver_reason.clone() } else { "" },
+        }
+        if anchors.get_view(f.id) is .Some(a) && a.head_sha == gate.head_sha {
+            row.path = a.path.clone()
+            row.side = a.side.clone()
+            row.start_line = a.start_line
+            row.end_line = a.end_line
+            row.match_kind = a.match_kind.clone()
+        }
+        summary.findings.push(row)
+    }
+    let pending = gate.latest_run_state == "queued" || gate.latest_run_state == "running"
+    if gate.verdict == "FAIL" || (!pending && (summary.has_review || !gate.can_land)) {
+        summary.verdict = gate.verdict.clone()
+    }
+    summary
+}
+
+priv fn loopback_origin_match(expected: str, origin: str) -> bool {
+    if origin == expected { return true }
+    if expected == "http://localhost" || expected == "http://127.0.0.1" || expected == "http://[::1]" {
+        return origin == "http://localhost" || origin == "http://127.0.0.1" || origin == "http://[::1]"
+    }
+    for prefix in ["http://localhost:", "http://127.0.0.1:", "http://[::1]:"] {
+        let port = expected.strip_prefix(prefix) ?? ""
+        if port.is_empty() { continue }
+        let n = std.num.parse_i64(port) ?? 0
+        if n <= 0 || n > 65535 || "$n" != port { return false }
+        return origin == "http://localhost:$port" || origin == "http://127.0.0.1:$port" || origin == "http://[::1]:$port"
+    }
+    false
+}
+
+priv fn interactive_admin(cfg: PortalConfig, req: http.Request, user: SessionUser) -> bool {
+    if !user.authenticated || !user.is_admin || req.header("authorization").is_some() { return false }
+    let local = !oidc_enabled(cfg) && cfg.admin_token.is_empty()
+    if !local && !user.via_oidc && (cfg.session_id.is_empty() || !std.crypto.ct_eq(cookie_value(req, "ichor_session"), cfg.session_id)) { return false }
+    let site = req.header("sec-fetch-site") ?? ""
+    let origin = req.header("origin") ?? ""
+    if !site.is_empty() && site != "same-origin" { return false }
+    let expected = cfg.public_url.strip_suffix("/") ?? cfg.public_url.clone()
+    if !origin.is_empty() { return if local { loopback_origin_match(expected, origin) } else { origin == expected } }
+    site == "same-origin"
+}
+
+priv fn review_problem(detail: str) -> str {
+    match detail {
+        "forbidden" => "You do not have permission to make this review decision."
+        "stale_head" | "stale_finding" => "The revision or finding changed. Reload before trying again."
+        "round_limit" => "All three review rounds have been used. A person must decide."
+        "blocking_findings" => "Resolve or waive the open P0 and P1 findings before recording a pass."
+        "review_active" => "Wait for the active review run to finish before recording a human pass."
+        "invalid_anchor" => "Choose a changed line range in the selected file or leave the line blank."
+        "invalid_transition" => "That action is no longer available for this finding."
+        "reason_required" => "Give a reason or proof for this decision."
+        _ => "Could not update the review. Check the finding and revision."
+    }
+}
+
+priv fn review_action(mut s: forge.ForgeStore, cfg: PortalConfig, repo: forge.Repo, cr: forge.ChangeRequest,
+    req: http.Request, form: Map<str, str>, now: i64, user: SessionUser, root: str)
+    -> http.Response needs { std.sys.Fs, netffi.RawNet } fails { forge.Error } {
+    let rid = req.route_id()
+    if rid == ROUTE_CR_REVIEW_OVERRIDE && !interactive_admin(cfg, req, user) { return http.Response.status(403) }
+    let number = form_i64(form, "rev_num", 0)
+    if cr.state != "open" || number != cr.current_rev { fail forge.Error.Invalid { detail: "stale_head" } }
+    let .Some(rev) = s.get_revision(cr.id, number)? else { fail forge.Error.Invalid { detail: "stale_head" } }
+    if form_get(form, "head_sha", "") != rev.commit_sha { fail forge.Error.Invalid { detail: "stale_head" } }
+    let reason = form_get(form, "reason", "").trim()
+    let version = form_i64(form, "expected_version", 0)
+    let id = std.num.parse_i64(req.param(3) ?? "") ?? 0
+    let actor = user.username
+    let message = match rid {
+        ROUTE_CR_REVIEW_TRIGGER => {
+            let key = netffi.random_hex(24) ?? return http.Response.status(500)
+            let (_, joined) = match forge_cr.schedule_review_run(mut s, cr, rev, "review-v1", "manual", actor, key, now) {
+                .Ok(result) => result
+                .Err(e) => fail e
+            }
+            if joined { "Review already in progress." } else { "Review requested." }
+        }
+        ROUTE_CR_FINDINGS => {
+            let path = form_get(form, "path", "").trim()
+            let from = form_get(form, "start_line", "").trim()
+            let unplaced = path.is_empty() || from.is_empty()
+            let side = if unplaced { "unplaced" } else { form_get(form, "side", "new") }
+            let start = if unplaced { 0i64 } else { std.num.parse_i64(from) ?? -1 }
+            let to = form_get(form, "end_line", "").trim()
+            let end = if unplaced || to.is_empty() { start } else { std.num.parse_i64(to) ?? -1 }
+            let diff = forge_cr.compute_cr_diff(mut s, repo, cr.id, number, 0, "")?
+            let result = forge_cr.open_review_finding(mut s, cr, rev, diff, "human", actor, "", form_get(form, "severity", "P2"),
+                form_get(form, "title", "").trim(), form_get(form, "impact", "").trim(), form_get(form, "reproduction", "").trim(),
+                form_get(form, "expected", "").trim(), path, side, start, end, 0, now)
+            if result is .Err(e) { fail e }
+            "Finding added."
+        }
+        ROUTE_CR_FINDING_RESOLVE => {
+            let action = form_get(form, "action", "")
+            let decision = action == "verified_fixed" || action == "wont_fix"
+            let can_review = if decision { interactive_admin(cfg, req, user) } else { user.is_admin }
+            if decision && !can_review { return http.Response.status(403) }
+            if reason.is_empty() { fail forge.Error.Invalid { detail: "reason_required" } }
+            let result = forge_cr.transition_review_finding(mut s, cr, rev, id, version, action, actor, false, user.is_admin, can_review, reason, now)
+            if result is .Err(e) { fail e }
+            "Finding updated."
+        }
+        ROUTE_CR_FINDING_TASK => {
+            let .Some(f) = s.get_review_finding(id)? else { fail forge.Error.Invalid { detail: "stale_finding" } }
+            if f.cr_id != cr.id || f.version != version { fail forge.Error.Invalid { detail: "stale_finding" } }
+            if f.state != "deferred" || (f.severity != "P2" && f.severity != "P3") { fail forge.Error.Invalid { detail: "invalid_transition" } }
+            let result = forge_cr.create_followup_task(mut s, cr, rev, id, actor, form_get(form, "assignee", "").trim(), now)
+            if result is .Err(e) { fail e }
+            "Follow-up task created."
+        }
+        ROUTE_CR_REVIEW_OVERRIDE => {
+            if reason.is_empty() { return http.Response.text(400, "A reason is required.") }
+            if form_get(form, "action", "") == "human_complete" {
+                let result = forge_cr.record_human_review_pass(mut s, cr, rev, actor, reason, now)
+                if result is .Err(e) { fail e }
+                "Human review pass recorded for this revision."
+            } else {
+                let result = forge_cr.record_review_waiver(mut s, cr, rev, form_i64(form, "finding_id", 0), version, actor, reason, now)
+                if result is .Err(e) { fail e }
+                "Exception recorded for this revision."
+            }
+        }
+        _ => return http.Response.status(404)
+    }
+    banner(cfg, root, "ok", message)
 }

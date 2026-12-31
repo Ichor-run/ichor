@@ -157,7 +157,7 @@ td .ln2{display:flex;justify-content:space-between;gap:10px;margin-bottom:5px}.l
 .path{overflow-wrap:anywhere;min-width:0}.refs{display:flex;gap:8px;align-items:center;min-width:0}.refs select{height:34px;max-width:240px;min-width:0;padding:0 8px;border:1px solid var(--ctl);border-radius:6px;background:var(--panel)}
 .nm{display:flex;align-items:center;gap:10px;text-decoration:none;overflow-wrap:anywhere}.nm:hover{text-decoration:underline}.nm svg{color:var(--dim)}.nm.dir svg{color:var(--gold-ink)}
 .readme{border:0;background:none;padding:0;max-height:none;font-size:13px}
-.code{table-layout:fixed;font:12.5px/20px var(--mono)}.code td{height:auto;padding:0 12px;border:0;vertical-align:top;white-space:pre-wrap;overflow-wrap:anywhere}.code .ln{width:52px;padding:0 8px;text-align:right;color:var(--dim);user-select:none;-webkit-user-select:none}.code .ln a{text-decoration:none}.code tr:hover td{background:none}.code tr:target td{background:var(--gold-wash)}
+.code{table-layout:fixed;font:12.5px/20px var(--mono)}.code td{height:auto;padding:0 12px;border:0;vertical-align:top;white-space:pre-wrap;overflow-wrap:anywhere}.code .ln{width:52px;padding:0 8px;text-align:right;color:var(--dim);user-select:none;-webkit-user-select:none}.code .ln a{text-decoration:none}:where(.code) tr:hover td{background:none}.code tr:target td{background:var(--gold-wash)}
 .code .add td{background:light-dark(#1d7a4617,#5cc98a1c)}.code .del td{background:light-dark(#b4232a12,#ff7a7017)}.code .hunk td{background:var(--well);color:var(--dim);padding-block:4px}.code .cm td{font:14px/1.45 var(--sans);white-space:normal;padding:10px 12px}
 .pane{overflow:hidden;padding:6px 0}
 .file+.file{margin-top:var(--s4)}.file>summary{position:sticky;top:calc(var(--bar) + 51px);z-index:2;display:flex;align-items:center;gap:10px;padding:10px 16px;list-style:none;background:var(--panel);border-radius:8px}.file[open]>summary{border-bottom:1px solid var(--line);border-radius:8px 8px 0 0}.file>summary::-webkit-details-marker{display:none}.file>summary::before{content:"";width:7px;height:7px;border:solid var(--dim);border-width:0 1.6px 1.6px 0;rotate:-45deg;flex:none}.file[open]>summary::before{rotate:45deg}.file summary .mono{overflow-wrap:anywhere;min-width:0}
@@ -251,6 +251,17 @@ td .ln2{display:flex;justify-content:space-between;gap:10px;margin-bottom:5px}.l
 .rail .brand,.nav b,.nav .dup,.foot .acct{display:none}.acct-m{display:flex}.acct .quiet{margin:0;padding:0 14px}.nav{display:grid;grid-template-columns:1fr 1fr;gap:4px 8px;flex:none}.nav>div{display:contents}.rail .nav a{height:44px}.foot{position:static;margin:0;padding:var(--s4) 0 0;gap:var(--s4);border-top:1px solid var(--line)}
 .dock{position:fixed;inset:auto 0 0;z-index:6;display:grid;grid-template-columns:repeat(6,minmax(0,1fr));background:var(--rail);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom)}
 .dock a{position:relative}.dock em{position:absolute;top:4px;left:calc(50% + 5px);min-width:16px;padding:0 4px;font-size:11px;line-height:16px}.dock a,.dock summary{display:grid;justify-items:center;align-content:center;gap:3px;height:56px;font-size:12px;text-decoration:none;color:var(--dim);cursor:pointer;list-style:none}.dock summary::-webkit-details-marker{display:none}.dock [aria-current],.more[open] summary{color:var(--gold-ink);font-weight:600}.more[open] summary::before{content:"";position:fixed;inset:0 0 var(--dock);background:#0006}}
+"""
+
+/// The code review panel of a change request.
+const REVIEW_CSS: str = """
+.rgate{display:grid;gap:10px;padding:14px 16px}.rgate>p{overflow-wrap:anywhere;max-width:80ch}.rgate>.acts:empty{display:none}.finds .top,.rgate .top{display:flex;flex-wrap:wrap;align-items:center;gap:4px 14px}.rgate .top b{font-weight:650}
+.finds,.rgate .acts,.finds .acts{justify-content:flex-start}.finds{margin-top:var(--s4)}.finds>li{padding:14px 16px;border-top:1px solid var(--line);scroll-margin-top:calc(var(--bar) + 60px)}.finds>li:first-child{border-top:0}.finds>li:target{background:var(--gold-wash)}.finds h3{min-width:0;overflow-wrap:anywhere}.finds .st{margin-left:auto}
+.sev{border-radius:4px;padding:1px 7px;font:650 12px/18px var(--mono);border:1px solid var(--ctl)}.sev.hi{background:var(--bad);border-color:var(--bad);color:light-dark(#fff,#1c0604)}
+.finds details,.finds .acts,.waived{margin-top:10px}.finds details>summary{color:var(--dim);font-size:12.5px}.finds dl{display:grid;grid-template-columns:88px minmax(0,1fr);gap:4px 12px;margin-top:6px;max-width:92ch}.finds dt{color:var(--dim)}.finds dd{white-space:pre-wrap;overflow-wrap:anywhere}.waived{padding:8px 12px;border-left:3px solid var(--gf);background:var(--gold-wash);overflow-wrap:anywhere}
+.finds .acts{align-items:flex-start}.finds .acts details{margin:0}.fresh>summary{display:inline-flex;align-items:center;min-height:34px;padding:0 13px;border:1px solid var(--ctl);border-radius:6px;background:var(--panel);list-style:none;font-size:13.5px!important;font-weight:550;color:var(--ink)!important}.fresh>summary::-webkit-details-marker{display:none}.fresh>summary:hover{background:linear-gradient(var(--hover),var(--hover)) var(--panel)}.fresh[open]{flex-basis:100%}.fresh[open]>summary{border-color:var(--gf)}.fresh>form{margin-top:12px;max-width:760px}.span2{display:grid;grid-template-columns:1fr 1fr;gap:var(--s4)}
+@container page (max-width:760px){.finds .st{margin-left:0;flex-basis:100%}.finds dl{grid-template-columns:minmax(0,1fr)}.finds dd+dt{margin-top:6px}.rgate .fields{grid-template-columns:minmax(0,1fr)}}
+@media (max-width:759px){.fresh>summary{min-height:44px}.finds details:not(.fresh)>summary{min-height:44px;align-content:center}.finds .top>a{display:inline-flex;align-items:center;justify-content:center;min-width:44px;min-height:44px;margin:-10px 0}}
 """
 
 /// The live strip's own sheet. It reloads every few seconds, so it carries no more than it draws.
@@ -408,23 +419,6 @@ pub struct RepoCardView {
     pub ci_enabled: bool = true
 }
 
-/// `kind` is `tree` or `blob`; `path` is the full path from the repo root.
-pub struct TreeRowView {
-    pub name: str
-    pub kind: str
-    pub path: str
-    pub size_bytes: i64
-}
-
-pub struct CommitRowView {
-    pub sha: str
-    pub short_sha: str
-    pub change_id: str
-    pub summary: str
-    pub author: str
-    pub age: str
-}
-
 pub struct BranchRowView {
     pub name: str
     pub sha: str
@@ -476,6 +470,47 @@ pub struct CrCommentView {
     pub body: str
     pub resolved: bool
     pub age: str
+}
+
+/// One review finding. `side` is `new`, `old` or `unplaced`; `version` guards every post against a
+/// change made since the page loaded. `task_id` is 0 until a follow-up task exists.
+pub struct CrReviewFindingView {
+    pub id: i64
+    pub severity: str
+    pub state: str
+    pub version: i64 = 1
+    pub source: str = ""
+    pub rule_id: str = ""
+    pub title: str = ""
+    pub impact: str = ""
+    pub reproduction: str = ""
+    pub expected: str = ""
+    pub path: str = ""
+    pub side: str = "unplaced"
+    pub start_line: i64 = 0
+    pub end_line: i64 = 0
+    pub match_kind: str = ""
+    pub task_id: i64 = 0
+    pub waiver_reason: str = ""
+}
+
+/// The live review gate of one revision. `verdict` is `PASS`, `FAIL`, `NEEDS_HUMAN` or empty while
+/// a run is `queued` or `running`. The costs show only to admins, and only when they are set.
+pub struct CrReviewSummaryView {
+    pub has_review: bool = false
+    pub verdict: str = ""
+    pub state: str = ""
+    pub round_no: i64 = 0
+    pub max_rounds: i64 = 3
+    pub can_land: bool = true
+    pub open_p0_p1: i64 = 0
+    pub open_p2_p3: i64 = 0
+    pub cost_usd: str = ""
+    pub daily_usd: str = ""
+    pub reason: str = ""
+    pub rev_num: i64 = 1
+    pub head_sha: str = ""
+    pub findings: Vec<CrReviewFindingView> = []
 }
 
 pub struct TokenRowView {
@@ -549,6 +584,7 @@ pub struct ReviewerSettingsView {
     pub spent_today_usd: str = "0.00"
     pub spent_pct: i64 = 0
     pub api_key_source: str = ""
+    pub cr_review_enabled: bool = false
 }
 
 /// Everything the admin Settings page shows. No secret reaches it: each `*_source` only says where
@@ -1135,10 +1171,10 @@ pub fn render_repos_page(badges: RailBadges, repos: Vec<RepoCardView>, base_url:
 /// Route `GET /repos/{owner}/{name}`: files, commits, branches, change requests and settings.
 /// `active_tab` is `code`, `commits`, `branches`, `crs` or `settings`. The code tab shows a file
 /// when `blob_content` is set or `tree` is empty under a path. With `is_anonymous_public` the page
-/// drops the rail, every form, and the change request and settings tabs.
-pub fn render_repo_detail_page(badges: RailBadges, repo: RepoCardView, active_tab: str, current_ref: str, current_path: str, tree: Vec<TreeRowView>, blob_content: str, readme_text: str, commits: Vec<CommitRowView>, branches: Vec<BranchRowView>, crs: Vec<CrRowView>, is_anonymous_public: bool, flash_kind: str, flash_msg: str) -> str {
+/// drops the rail, every form, and the change request and settings tabs. `browse_routes` points the
+/// tabs at the pages `render_local_browse_page` serves and adds Checks.
+pub fn render_repo_detail_page(badges: RailBadges, repo: RepoCardView, active_tab: str, current_ref: str, current_path: str, tree: Vec<TreeRowView>, blob_content: str, readme_text: str, commits: Vec<CommitRowView>, branches: Vec<BranchRowView>, crs: Vec<CrRowView>, is_anonymous_public: bool, flash_kind: str, flash_msg: str, sync_label: str = "", browse_routes: bool = false) -> str {
     let b = std.bytes.Bytes.with_capacity(98_304)
-    let slug = "${repo.owner}/${repo.name}"
     let href = repo_href(repo)
     let guest = is_anonymous_public
     let tab = match active_tab {
@@ -1146,74 +1182,23 @@ pub fn render_repo_detail_page(badges: RailBadges, repo: RepoCardView, active_ta
         "crs" | "settings" => if guest { "code" } else { active_tab.clone() }
         _ => "code"
     }
-    let v = badges.viewer
-    let admin = v.is_admin
-    if guest {
-        open_guest_bar(mut b, slug, v.theme)
-        if v.authenticated && !v.username.is_empty() {
-            b.push_str("<a class=\"btn push\" href=\"$href\">Leave preview</a>")
-        } else {
-            b.push_str("<a class=\"btn push\" href=\"${login_href(v, href)}\">Sign in</a>")
-        }
-        open_main(mut b, "", "")
+    let admin = badges.viewer.is_admin
+    open_repo(mut b, badges, repo, guest, flash_kind, flash_msg, "")
+    repo_lead(mut b, repo, guest, admin, sync_label, false)
+    if !guest { fork_gate(mut b, repo, admin) }
+    if browse_routes {
+        repo_tabs(mut b, repo, tab, guest, "$href/commits/${url_part(repo.default_branch, true)}", "")
     } else {
-        open_page(mut b, badges, slug, "/repos")
-        b.push_str("<span class=\"push\"></span>")
-        if admin {
-            visibility_form(mut b, repo, "btn")
-            if has_mirror(repo) {
-                b.push_str("<form method=\"post\" action=\"$href/mirror-sync\"><button class=\"btn\">Sync<span class=\"opt\">mirror</span></button></form>")
-            }
+        b.push_str("<nav class=\"tabs\" aria-label=\"Repo\">")
+        repo_tab(mut b, "$href?tab=code", tab == "code", "Code", 0)
+        repo_tab(mut b, "$href?tab=commits", tab == "commits", "Commits", 0)
+        repo_tab(mut b, "$href?tab=branches", tab == "branches", "Branches", if guest { 0 } else { repo.branch_count })
+        if !guest {
+            repo_tab(mut b, "$href?tab=crs", tab == "crs", "CRs", repo.open_cr_count)
+            repo_tab(mut b, "$href?tab=settings", tab == "settings", "Settings", 0)
         }
-        open_main(mut b, flash_kind, flash_msg)
+        b.push_str("</nav>")
     }
-
-    b.push_str("<div class=\"lead\"><div>")
-    if !repo.description.is_empty() {
-        b.push_str("<p>")
-        escape_into(mut b, repo.description)
-        b.push_str("</p>")
-    }
-    b.push_str("<p class=\"facts\">")
-    visibility_tag(mut b, repo.visibility)
-    if repo.lfs_count > 0 {
-        b.push_str("<span>Git LFS, <b>${count_text(nat(repo.lfs_count), "object", "objects")}</b>, ${core.format_bytes(nat(repo.lfs_bytes))}</span>")
-    }
-    if !guest { mirror_fact(mut b, repo) }
-    if !repo.updated_ago.is_empty() {
-        b.push_str("<span>Updated ")
-        escape_into(mut b, repo.updated_ago)
-        b.push_str("</span>")
-    }
-    b.push_str("</p>")
-    let fork = !guest && !repo.fork_of_id.is_empty()
-    if fork && repo.ci_enabled && admin {
-        b.push_str("<form class=\"gated\" method=\"post\" action=\"$href/ci-toggle\">")
-        hidden(mut b, "ci_enabled", "0")
-        status(mut b, "ok", "Checks are on for this fork")
-        b.push_str("<button class=\"quiet\">Disable checks</button></form>")
-    }
-    b.push_str("</div>")
-    clone_box(mut b, repo.clone_url)
-    b.push_str("</div>")
-    if fork && !repo.ci_enabled {
-        b.push_str("<div class=\"note hold gate\">${icon("info")}<div><h2>Checks are off on this fork</h2><p>Forked code stays off until an admin approves it, so nothing here runs on your machines yet.</p></div>")
-        if admin {
-            b.push_str("<form method=\"post\" action=\"$href/ci-toggle\">")
-            hidden(mut b, "ci_enabled", "1")
-            b.push_str("<button class=\"btn\">Enable checks</button></form>")
-        }
-        b.push_str("</div>")
-    }
-    b.push_str("<nav class=\"tabs\" aria-label=\"Repo\">")
-    repo_tab(mut b, href, tab, "code", "Code", 0)
-    repo_tab(mut b, href, tab, "commits", "Commits", 0)
-    repo_tab(mut b, href, tab, "branches", "Branches", if guest { 0 } else { repo.branch_count })
-    if !guest {
-        repo_tab(mut b, href, tab, "crs", "CRs", repo.open_cr_count)
-        repo_tab(mut b, href, tab, "settings", "Settings", 0)
-    }
-    b.push_str("</nav>")
 
     match tab {
         "commits" => {
@@ -1275,11 +1260,12 @@ pub fn render_cr_triage_page(badges: RailBadges, active_filter: str, crs: Vec<Cr
 }
 
 /// Route `GET /repos/{owner}/{name}/crs/{number}`: checks, revisions, diff and review.
-/// `base_rev` of 0 compares against the base branch; `diff_text` is one unified diff.
-pub fn render_cr_detail_page(badges: RailBadges, repo: RepoCardView, cr: CrRowView, rev_num: i64, max_rev: i64, base_rev: i64, diff_text: str, checks: Vec<CrCheckView>, comments: Vec<CrCommentView>, flash_kind: str, flash_msg: str) -> str {
+/// `base_rev` of 0 compares against the base branch; `diff_text` is one unified diff. `review` adds
+/// the code review gate and its findings.
+pub fn render_cr_detail_page(badges: RailBadges, repo: RepoCardView, cr: CrRowView, rev_num: i64, max_rev: i64, base_rev: i64, diff_text: str, checks: Vec<CrCheckView>, comments: Vec<CrCommentView>, flash_kind: str, flash_msg: str, review: Option<CrReviewSummaryView> = .None) -> str {
     let b = std.bytes.Bytes.with_capacity(131_072)
     let href = "${repo_href(repo)}/crs/${cr.number}"
-    open_page(mut b, badges, "#${cr.number} ${cr.title}", "/crs")
+    open_page(mut b, badges, "#${cr.number} ${cr.title}", "/crs", "$BROWSE_CSS$REVIEW_CSS")
     open_main(mut b, flash_kind, flash_msg)
     let open = !is_final(cr)
     cr_actions(mut b, repo, cr, href, rev_num, badges.viewer.is_admin)
@@ -1333,8 +1319,11 @@ pub fn render_cr_detail_page(badges: RailBadges, repo: RepoCardView, cr: CrRowVi
     }
     b.push_str("</section>")
 
-    b.push_str("<section id=\"diff\"><div class=\"sec\"><h2>Changes</h2><span class=\"dim\">${count_text(nat(cr.files_changed), "file", "files")} <span class=\"plus\">+${grouped(nat(cr.insertions))}</span> <span class=\"minus\">-${grouped(nat(cr.deletions))}</span></span>")
+    if review is .Some(gate) { render_cr_review_panel(mut b, href, gate, badges.viewer.is_admin, open && rev_num == max_rev) }
+
+    b.push_str("<section id=\"diff\" class=\"dvw\"><div class=\"sec\"><h2>Changes</h2><span class=\"dim\">${count_text(nat(cr.files_changed), "file", "files")} <span class=\"plus\">+${grouped(nat(cr.insertions))}</span> <span class=\"minus\">-${grouped(nat(cr.deletions))}</span></span>")
     revision_picker(mut b, href, cr.base_branch, rev_num, max_rev, base_rev)
+    if cr.files_changed > 0 { diff_toggle(mut b, if max_rev < 2 { "seg push" } else { "seg" }) }
     b.push_str("</div>")
     let placed: Vec<str> = []
     diff_view(mut b, diff_text, comments, href, rev_num, open, mut placed)
@@ -1530,6 +1519,7 @@ pub fn render_ci_reviewer_page(badges: RailBadges, settings: ReviewerSettingsVie
     if !admin { return close_page(mut b) }
     open_drawer(mut b, "reviewer", "Configure reviewer", "/ci/reviewer/settings")
     tick_field(mut b, "enabled", settings.enabled, "Review CI failures", "It reads and proposes. It can never merge, approve or change a check.")
+    tick_field(mut b, "cr_review_enabled", settings.cr_review_enabled, "Allow AI reviewer to inspect Change Request diffs", "Off by default. Changed code goes to the provider below, within the same caps.")
     select_field(mut b, "", "provider", "Provider", [("openai_compat", provider_label("openai_compat")), ("anthropic", provider_label("anthropic"))], settings.provider, "")
     text_field(mut b, "", "endpoint_url", "Endpoint", settings.endpoint_url, "https://api.example.com/v1", true, "")
     secret_field(mut b, "api_key", "API key", match settings.api_key_source {
@@ -2126,7 +2116,8 @@ priv fn here(v: ViewerContext, page: str) -> str {
     if page.is_empty() { "/" } else { page.clone() }
 }
 
-priv fn open_head(mut b: std.bytes.Bytes, title: str, theme: str) {
+/// `css` holds the rules only this page needs.
+priv fn open_head(mut b: std.bytes.Bytes, title: str, theme: str, css: str = "") {
     b.push_str("<!doctype html><html lang=\"en\"")
     if theme == "light" || theme == "dark" { b.push_str(" data-theme=\"$theme\"") }
     b.push_str("><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\"><title>")
@@ -2136,14 +2127,15 @@ priv fn open_head(mut b: std.bytes.Bytes, title: str, theme: str) {
     b.push_str("<style>")
     b.push_str(TOKENS)
     b.push_str(CSS)
+    b.push_str(css)
     b.push_str("</style></head>")
 }
 
 /// Writes the rail and leaves the top bar open for page actions; `open_main` closes it.
-priv fn open_page(mut b: std.bytes.Bytes, r: RailBadges, title: str, active: str) {
+priv fn open_page(mut b: std.bytes.Bytes, r: RailBadges, title: str, active: str, css: str = "") {
     let v = r.viewer
     let next = here(v, active)
-    open_head(mut b, title, v.theme)
+    open_head(mut b, title, v.theme, css)
     b.push_str("<body class=\"app\"><a class=\"skip\" href=\"#main\">Skip to content</a><nav class=\"dock\" aria-label=\"Quick\">")
     dock_link(mut b, "/", "Overview", 0, active)
     dock_link(mut b, "/repos", "Repos", 0, active)
@@ -2259,8 +2251,8 @@ priv fn open_guest(mut b: std.bytes.Bytes, title: str) {
 }
 
 /// Leaves the top bar open, as `open_page` does.
-priv fn open_guest_bar(mut b: std.bytes.Bytes, title: str, theme: str) {
-    open_head(mut b, title, theme)
+priv fn open_guest_bar(mut b: std.bytes.Bytes, title: str, theme: str, css: str = "") {
+    open_head(mut b, title, theme, css)
     b.push_str("<body><a class=\"skip\" href=\"#main\">Skip to content</a><div class=\"guest\"><header class=\"bar\">")
     home_mark(mut b, "")
     b.push_str("<h1>")
@@ -3969,9 +3961,103 @@ priv fn new_repo_drawer(mut b: std.bytes.Bytes) {
     close_drawer(mut b, "Create repo")
 }
 
-priv fn repo_tab(mut b: std.bytes.Bytes, href: str, active: str, tab: str, label: str, count: i64) {
-    let current = if tab == active { " aria-current=\"true\"" } else { "" }
-    b.push_str("<a href=\"$href?tab=$tab\"$current>$label")
+/// The shell of a repo page: the rail for people here, a plain bar for guests.
+priv fn open_repo(mut b: std.bytes.Bytes, badges: RailBadges, repo: RepoCardView, guest: bool, flash_kind: str, flash_msg: str, css: str) {
+    let slug = "${repo.owner}/${repo.name}"
+    let href = repo_href(repo)
+    let v = badges.viewer
+    if guest {
+        open_guest_bar(mut b, slug, v.theme, css)
+        if v.authenticated && !v.username.is_empty() {
+            b.push_str("<a class=\"btn push\" href=\"$href\">Leave preview</a>")
+        } else {
+            b.push_str("<a class=\"btn push\" href=\"${login_href(v, href)}\">Sign in</a>")
+        }
+        open_main(mut b, "", "")
+        return
+    }
+    open_page(mut b, badges, slug, "/repos", css)
+    b.push_str("<span class=\"push\"></span>")
+    if v.is_admin {
+        visibility_form(mut b, repo, "btn")
+        if has_mirror(repo) {
+            b.push_str("<form method=\"post\" action=\"$href/mirror-sync\"><button class=\"btn\">Sync<span class=\"opt\">mirror</span></button></form>")
+        }
+    }
+    open_main(mut b, flash_kind, flash_msg)
+}
+
+/// What the repo is and how to clone it. `sync_label` says where it is published; empty leaves it
+/// out. `publish` offers to put it on ichor.run.
+priv fn repo_lead(mut b: std.bytes.Bytes, repo: RepoCardView, guest: bool, admin: bool, sync_label: str, publish: bool) {
+    b.push_str("<div class=\"lead\"><div>")
+    if !repo.description.is_empty() {
+        b.push_str("<p>")
+        escape_into(mut b, repo.description)
+        b.push_str("</p>")
+    }
+    b.push_str("<p class=\"facts\">")
+    visibility_tag(mut b, repo.visibility)
+    if !guest && !sync_label.is_empty() {
+        status(mut b, if sync_label.contains("waiting") { "busy" } else if sync_label.starts_with("On ichor.run") { "ok" } else { "off" }, sync_label)
+    }
+    if repo.lfs_count > 0 {
+        b.push_str("<span>Git LFS, <b>${count_text(nat(repo.lfs_count), "object", "objects")}</b>, ${core.format_bytes(nat(repo.lfs_bytes))}</span>")
+    }
+    if !guest { mirror_fact(mut b, repo) }
+    if !repo.updated_ago.is_empty() {
+        b.push_str("<span>Updated ")
+        escape_into(mut b, repo.updated_ago)
+        b.push_str("</span>")
+    }
+    b.push_str("</p>")
+    if !guest && !repo.fork_of_id.is_empty() && repo.ci_enabled && admin {
+        b.push_str("<form class=\"gated\" method=\"post\" action=\"${repo_href(repo)}/ci-toggle\">")
+        hidden(mut b, "ci_enabled", "0")
+        status(mut b, "ok", "Checks are on for this fork")
+        b.push_str("<button class=\"quiet\">Disable checks</button></form>")
+    }
+    if publish {
+        b.push_str("<div class=\"gap-s\">")
+        publish_ask(mut b, "Publish to ichor.run", "${repo.owner}/${repo.name}")
+        b.push_str("</div>")
+    }
+    b.push_str("</div>")
+    clone_box(mut b, repo.clone_url)
+    b.push_str("</div>")
+}
+
+/// A new fork runs nothing until an admin allows it.
+priv fn fork_gate(mut b: std.bytes.Bytes, repo: RepoCardView, admin: bool) {
+    if repo.fork_of_id.is_empty() || repo.ci_enabled { return }
+    b.push_str("<div class=\"note hold gate\">${icon("info")}<div><h2>Checks are off on this fork</h2><p>Forked code stays off until an admin approves it, so nothing here runs on your machines yet.</p></div>")
+    if admin {
+        b.push_str("<form method=\"post\" action=\"${repo_href(repo)}/ci-toggle\">")
+        hidden(mut b, "ci_enabled", "1")
+        b.push_str("<button class=\"btn\">Enable checks</button></form>")
+    }
+    b.push_str("</div>")
+}
+
+/// Both addresses are markup-safe. An empty `code_href` is the default branch.
+priv fn repo_tabs(mut b: std.bytes.Bytes, repo: RepoCardView, active: str, guest: bool, commits_href: str, code_href: str) {
+    let href = repo_href(repo)
+    b.push_str("<nav class=\"tabs\" aria-label=\"Repo\">")
+    repo_tab(mut b, if code_href.is_empty() { href } else { code_href }, active == "code", "Code", 0)
+    repo_tab(mut b, commits_href, active == "commits", "Commits", 0)
+    repo_tab(mut b, "$href/branches", active == "branches", "Branches", if guest { 0 } else { repo.branch_count })
+    if !guest {
+        repo_tab(mut b, "$href?tab=crs", active == "crs", "CRs", repo.open_cr_count)
+        repo_tab(mut b, "$href/checks", active == "checks", "Checks", 0)
+        repo_tab(mut b, "$href?tab=settings", active == "settings", "Settings", 0)
+    }
+    b.push_str("</nav>")
+}
+
+/// `href` is markup-safe.
+priv fn repo_tab(mut b: std.bytes.Bytes, href: str, on: bool, label: str, count: i64) {
+    let current = if on { " aria-current=\"true\"" } else { "" }
+    b.push_str("<a href=\"$href\"$current>$label")
     if count > 0 { b.push_str("<em>${grouped(nat(count))}</em>") }
     b.push_str("</a>")
 }
@@ -4481,60 +4567,7 @@ priv fn diff_view(mut b: std.bytes.Bytes, diff_text: str, comments: Vec<CrCommen
         b.push_str("</span>")
         if !file.note.is_empty() { b.push_str("<span class=\"tag\">${file.note}</span>") }
         b.push_str("<span class=\"push sm n\"><span class=\"plus\">+${file.added}</span> <span class=\"minus\">-${file.removed}</span></span></summary>")
-        if file.added + file.removed > 0 {
-            b.push_str("<table class=\"code\" aria-label=\"Diff\"><colgroup><col class=\"old\" style=\"width:52px\"><col style=\"width:52px\"><col></colgroup><tbody>")
-            let old_at: u64 = 0
-            let new_at: u64 = 0
-            let old_left: u64 = 0
-            let new_left: u64 = 0
-            for i in file.start..file.end {
-                let line = lines[i]
-                if old_left == 0 && new_left == 0 {
-                    if line.starts_with("@@ ") {
-                        let h = hunk_header(line)
-                        old_at = h.0
-                        old_left = h.1
-                        new_at = h.2
-                        new_left = h.3
-                        b.push_str("<tr class=\"hunk\"><td class=\"ln old\"></td><td class=\"ln\"></td><td>")
-                        escape_into(mut b, line)
-                        b.push_str("</td></tr>")
-                    }
-                    continue
-                }
-                let first = if line.is_empty() { ' ' } else { line.byte(0) }
-                if first == '\\' { continue }
-                let has_old = first != '+'
-                let has_new = first != '-'
-                let class = if !has_old { " class=\"add\"" } else if !has_new { " class=\"del\"" } else { "" }
-                b.push_str("<tr$class")
-                if has_new { b.push_str(" id=\"d$f-$new_at\"") }
-                b.push_str("><td class=\"ln old\">")
-                if has_old { b.push_str("$old_at") }
-                b.push_str("</td><td class=\"ln\">")
-                if has_new { b.push_str("<a href=\"#d$f-$new_at\">$new_at</a>") }
-                b.push_str("</td><td>")
-                escape_into(mut b, line)
-                b.push_str("</td></tr>")
-                if has_new {
-                    for c in comments {
-                        if c.line_num > 0 && nat(c.line_num) == new_at && c.path == file.path {
-                            b.push_str("<tr class=\"cm\"><td colspan=\"3\">")
-                            comment(mut b, c, href, open)
-                            b.push_str("</td></tr>")
-                            placed.push(c.id.clone())
-                        }
-                    }
-                    new_at += 1
-                    new_left -= std.num.min(new_left, 1)
-                }
-                if has_old {
-                    old_at += 1
-                    old_left -= std.num.min(old_left, 1)
-                }
-            }
-            b.push_str("</tbody></table>")
-        }
+        diff_table(mut b, lines, file, f, comments, href, open, mut placed)
         if open {
             b.push_str("<details class=\"say\"><summary>Comment on this file</summary><form method=\"post\" action=\"$href/comments\">")
             number_field(mut b, "", "line_num", "Line", 1, 1, "", "")
@@ -4545,6 +4578,82 @@ priv fn diff_view(mut b: std.bytes.Bytes, diff_text: str, comments: Vec<CrCommen
         }
         b.push_str("</details>")
     }
+}
+
+/// The rows of one file. Each run of changed lines is its own group, so the forked layout can put
+/// removals beside additions; a comment sits in a full-width group of its own. The layout changes
+/// `display`, which would drop the table's meaning without the roles.
+priv fn diff_table(mut b: std.bytes.Bytes, lines: Vec<str>, file: DiffFile, f: u64, comments: Vec<CrCommentView>, href: str, open: bool, mut placed: Vec<str>) {
+    if file.added + file.removed == 0 { return }
+    b.push_str("<table class=\"code\" role=\"table\" aria-label=\"Diff\"><colgroup><col class=\"old\" style=\"width:52px\"><col style=\"width:52px\"><col></colgroup>")
+    let group: str = ""
+    let old_at: u64 = 0
+    let new_at: u64 = 0
+    let old_left: u64 = 0
+    let new_left: u64 = 0
+    for i in file.start..file.end {
+        let line = lines[i]
+        if old_left == 0 && new_left == 0 {
+            if line.starts_with("@@ ") {
+                let h = hunk_header(line)
+                old_at = h.0
+                old_left = h.1
+                new_at = h.2
+                new_left = h.3
+                diff_group(mut b, mut group, "ctx")
+                b.push_str("<tr class=\"hunk\" role=\"row\"><td class=\"ln old\" role=\"cell\"></td><td class=\"ln\" role=\"cell\"></td><td role=\"cell\">")
+                escape_into(mut b, line)
+                b.push_str("</td></tr>")
+            }
+            continue
+        }
+        let first = if line.is_empty() { ' ' } else { line.byte(0) }
+        if first == '\\' { continue }
+        let has_old = first != '+'
+        let has_new = first != '-'
+        diff_group(mut b, mut group, if has_old && has_new { "ctx" } else { "chg" })
+        let class = if !has_old { " class=\"add\"" } else if !has_new { " class=\"del\"" } else { "" }
+        b.push_str("<tr$class role=\"row\"")
+        if has_new { b.push_str(" id=\"d$f-$new_at\"") }
+        b.push_str("><td class=\"ln old\" role=\"cell\">")
+        if has_old { b.push_str("$old_at") }
+        b.push_str("</td><td class=\"ln\" role=\"cell\">")
+        if has_new { b.push_str("<a href=\"#d$f-$new_at\">$new_at</a>") }
+        b.push_str("</td><td role=\"cell\">")
+        escape_into(mut b, line)
+        b.push_str("</td></tr>")
+        if has_new {
+            for c in comments {
+                if c.line_num > 0 && nat(c.line_num) == new_at && c.path == file.path {
+                    diff_group(mut b, mut group, "ctx")
+                    b.push_str("<tr class=\"cm\" role=\"row\"><td colspan=\"3\" role=\"cell\">")
+                    comment(mut b, c, href, open)
+                    b.push_str("</td></tr>")
+                    placed.push(c.id.clone())
+                }
+            }
+            new_at += 1
+            new_left -= std.num.min(new_left, 1)
+        }
+        if has_old {
+            old_at += 1
+            old_left -= std.num.min(old_left, 1)
+        }
+    }
+    if !group.is_empty() { b.push_str("</tbody>") }
+    b.push_str("</table>")
+}
+
+priv fn diff_group(mut b: std.bytes.Bytes, mut group: str, want: str) {
+    if group == want { return }
+    if !group.is_empty() { b.push_str("</tbody>") }
+    b.push_str("<tbody class=\"$want\" role=\"rowgroup\">")
+    group = want.clone()
+}
+
+/// Switches every diff inside the nearest `.dvw` between one column and two, without a request.
+priv fn diff_toggle(mut b: std.bytes.Bytes, class: str) {
+    b.push_str("<div class=\"$class\" role=\"radiogroup\" aria-label=\"Diff layout\"><label><input type=\"radio\" name=\"dv\" id=\"dv-one\" checked>Unified</label><label><input type=\"radio\" name=\"dv\" id=\"dv-two\">Forked</label></div>")
 }
 
 priv fn comment(mut b: std.bytes.Bytes, c: CrCommentView, href: str, open: bool) {
@@ -4576,6 +4685,202 @@ priv fn comment(mut b: std.bytes.Bytes, c: CrCommentView, href: str, open: bool)
     escape_into(mut b, c.body)
     b.push_str("</p>")
     b.push_str(if c.resolved { "</details>" } else { "</div>" })
+}
+
+/// The code review of a change request: the gate, then every finding with what a person may do about
+/// it. `cr_base` is the change request's own address. Without `open_cr` it only reads.
+pub fn render_cr_review_panel(mut b: std.bytes.Bytes, cr_base: str, review: CrReviewSummaryView, is_admin: bool, open_cr: bool) {
+    let r = review
+    let pending = r.state == "queued" || r.state == "running"
+    b.push_str("<section id=\"code-review\"><div class=\"sec\"><h2>Code review</h2><span class=\"dim\">Revision ${r.rev_num}")
+    if !r.head_sha.is_empty() {
+        b.push_str(", <span class=\"mono\">")
+        escape_into(mut b, clip(r.head_sha, 8))
+        b.push_str("</span>")
+    }
+    b.push_str("</span></div><div class=\"panel rgate\"><div class=\"top\"><b>")
+    match r.verdict {
+        "PASS" => status(mut b, "ok", "PASS")
+        "FAIL" => status(mut b, "bad", "FAIL")
+        "NEEDS_HUMAN" => status(mut b, "warn", "NEEDS HUMAN")
+        _ => status(mut b, if pending { "busy" } else { "off" }, if pending { r.state } else { "Not reviewed" })
+    }
+    b.push_str("</b>")
+    if pending && !r.verdict.is_empty() { status(mut b, "busy", r.state) }
+    if r.round_no > 0 { b.push_str("<span>Round ${r.round_no} of ${r.max_rounds}</span>") }
+    if r.open_p0_p1 > 0 { b.push_str("<span class=\"minus\">${count_text(nat(r.open_p0_p1), "blocker", "blockers")} open</span>") }
+    if r.open_p2_p3 > 0 { b.push_str("<span class=\"dim\">${grouped(nat(r.open_p2_p3))} minor open</span>") }
+    if open_cr { status(mut b, if r.can_land { "ok" } else { "wait" }, if r.can_land { "Can land" } else { "Held from landing" }) }
+    b.push_str("</div>")
+    if !r.reason.is_empty() {
+        b.push_str("<p>")
+        escape_into(mut b, r.reason)
+        b.push_str("</p>")
+    }
+    if is_admin && !(r.cost_usd.is_empty() && r.daily_usd.is_empty()) {
+        b.push_str("<p class=\"dim sm\">")
+        if !r.cost_usd.is_empty() {
+            b.push_str("This review ")
+            push_usd(mut b, r.cost_usd)
+        }
+        if !r.daily_usd.is_empty() {
+            b.push_str(if r.cost_usd.is_empty() { "Today " } else { ", today " })
+            push_usd(mut b, r.daily_usd)
+        }
+        b.push_str("</p>")
+    }
+    let rows = r.findings.clone()
+    rows.sort_by(|x: CrReviewFindingView, y: CrReviewFindingView| -> Ordering {
+        let by_rank = finding_rank(x).cmp(finding_rank(y))
+        if by_rank != .Equal { return by_rank }
+        x.id.cmp(y.id)
+    })
+    b.push_str("<div class=\"acts\">")
+    if open_cr && !pending && r.round_no < r.max_rounds {
+        b.push_str("<form method=\"post\" action=\"$cr_base/review-trigger\">")
+        review_subject(mut b, r)
+        b.push_str("<button class=\"btn\">${if r.has_review { "Request re-review" } else { "Request review" }}</button></form>")
+    } else if open_cr && !pending {
+        b.push_str("<span class=\"dim sm\">All ${r.max_rounds} automatic rounds are used. A person decides from here.</span>")
+    }
+    if !rows.is_empty() && finding_blocks(rows[0]) { b.push_str("<a class=\"btn\" href=\"#finding-${rows[0].id}\">Jump to blocker</a>") }
+    b.push_str("</div>")
+    if open_cr && is_admin && r.verdict == "NEEDS_HUMAN" && r.open_p0_p1 == 0 {
+        b.push_str("<details class=\"fresh\"><summary>Confirm human review</summary><form method=\"post\" action=\"$cr_base/review-override\">")
+        review_subject(mut b, r)
+        hidden(mut b, "action", "human_complete")
+        b.push_str("<p class=\"dim sm\">This pass covers revision ${r.rev_num} only. A new push requires another review.</p><label class=\"f\"><span>What you verified</span><textarea name=\"reason\" required></textarea></label><div class=\"acts\"><button class=\"btn\">Record human review pass</button></div></form></details>")
+    }
+    if open_cr {
+        b.push_str("<details class=\"fresh\"><summary>Add finding</summary><form class=\"fields\" method=\"post\" action=\"$cr_base/findings\">")
+        review_subject(mut b, r)
+        text_field(mut b, "w", "title", "What is wrong", "", "", true, "")
+        select_field(mut b, "", "severity", "Severity", [("P0", "P0, stops a release"), ("P1", "P1, breaks something"), ("P2", "P2, has a workaround"), ("P3", "P3, small improvement")], "P2", "P0 and P1 hold the change until a person confirms the fix.")
+        text_field(mut b, "", "path", "File", "", "Optional, src/main.blood", false, "")
+        select_field(mut b, "", "side", "Side", [("new", "New lines"), ("old", "Removed lines")], "new", "")
+        b.push_str("<div class=\"span2\"><label class=\"f\"><span>From line</span><input name=\"start_line\" type=\"number\" min=\"1\" step=\"1\" inputmode=\"numeric\"></label><label class=\"f\"><span>To line</span><input name=\"end_line\" type=\"number\" min=\"1\" step=\"1\" inputmode=\"numeric\"></label></div>")
+        b.push_str("<label class=\"f w\"><span>What it breaks</span><textarea name=\"impact\" required></textarea></label><label class=\"f\"><span>How to see it</span><textarea name=\"reproduction\"></textarea></label><label class=\"f\"><span>What should happen</span><textarea name=\"expected\"></textarea></label><div><button class=\"btn\">Add finding</button></div></form></details>")
+    }
+    b.push_str("</div>")
+    if rows.is_empty() {
+        if r.has_review && !pending { b.push_str("<p class=\"dim gap-m\">No findings on this revision.</p>") }
+    } else {
+        b.push_str("<ul class=\"panel finds\">")
+        for f in rows { finding_row(mut b, cr_base, r, f, is_admin, open_cr) }
+        b.push_str("</ul>")
+    }
+    b.push_str("</section>")
+}
+
+/// The revision a post acts on, so one made from a stale page is refused.
+priv fn review_subject(mut b: std.bytes.Bytes, r: CrReviewSummaryView) {
+    hidden(mut b, "rev_num", "${r.rev_num}")
+    hidden(mut b, "head_sha", r.head_sha)
+}
+
+priv fn finding_major(f: CrReviewFindingView) -> bool { f.severity == "P0" || f.severity == "P1" }
+
+/// A claimed fix still blocks until a person confirms it.
+priv fn finding_active(f: CrReviewFindingView) -> bool { f.state == "open" || f.state == "fixed" }
+
+priv fn finding_blocks(f: CrReviewFindingView) -> bool {
+    finding_major(f) && finding_active(f) && f.waiver_reason.is_empty()
+}
+
+/// Blockers first, then what is still open, then what is settled, each by severity.
+priv fn finding_rank(f: CrReviewFindingView) -> u64 {
+    let group: u64 = if finding_blocks(f) { 0 } else if finding_active(f) { 10 } else { 20 }
+    group + match f.severity { "P0" => 0u64, "P1" => 1u64, "P2" => 2u64, _ => 3u64 }
+}
+
+priv fn finding_row(mut b: std.bytes.Bytes, cr_base: str, r: CrReviewSummaryView, f: CrReviewFindingView, admin: bool, open_cr: bool) {
+    let major = finding_major(f)
+    let (tone, word) = match f.state {
+        "open" => (if major { "bad" } else { "wait" }, "Open")
+        "fixed" => ("busy", "Fixed, needs confirming")
+        "verified_fixed" => ("ok", "Fix confirmed")
+        "deferred" => ("off", "Deferred")
+        "wont_fix" => ("off", "Won't fix")
+        _ => ("wait", f.state.clone())
+    }
+    b.push_str("<li id=\"finding-${f.id}\"><div class=\"top\"><span class=\"sev${if major { " hi" } else { "" }}\">")
+    escape_into(mut b, f.severity)
+    b.push_str("</span><h3>")
+    escape_into(mut b, f.title)
+    b.push_str("</h3><a class=\"dim\" href=\"#finding-${f.id}\" aria-label=\"Link to finding ${f.id}\">#${f.id}</a>")
+    status(mut b, tone, word)
+    b.push_str("</div><p class=\"facts\">")
+    if f.path.is_empty() {
+        b.push_str("<span>Unplaced</span>")
+    } else {
+        b.push_str("<span class=\"mono brk\">")
+        escape_into(mut b, f.path)
+        if f.side != "unplaced" && f.start_line > 0 {
+            b.push_str(":${f.start_line}")
+            if f.end_line > f.start_line { b.push_str("-${f.end_line}") }
+        }
+        b.push_str("</span>")
+        if f.side == "unplaced" { b.push_str("<span>Unplaced</span>") } else if f.side == "old" { b.push_str("<span>Removed lines</span>") }
+    }
+    if f.match_kind == "shifted" { b.push_str("<span>Moved since it was found</span>") }
+    if !f.source.is_empty() {
+        b.push_str("<span>From ")
+        escape_into(mut b, f.source)
+        if !f.rule_id.is_empty() { escape_into(mut b, ", ${f.rule_id}") }
+        b.push_str("</span>")
+    }
+    if f.task_id > 0 { b.push_str("<span>Follow-up task #${f.task_id}</span>") }
+    b.push_str("</p>")
+    if !(f.impact.is_empty() && f.reproduction.is_empty() && f.expected.is_empty()) {
+        b.push_str("<details${if finding_active(f) { " open" } else { "" }}><summary>Evidence</summary><dl>")
+        for part in [("Breaks", f.impact.clone()), ("To see it", f.reproduction.clone()), ("Expected", f.expected.clone())] {
+            if part.1.is_empty() { continue }
+            b.push_str("<dt>${part.0}</dt><dd>")
+            escape_into(mut b, part.1)
+            b.push_str("</dd>")
+        }
+        b.push_str("</dl></details>")
+    }
+    if !f.waiver_reason.is_empty() {
+        b.push_str("<p class=\"waived\"><b>Exception for this revision.</b> ")
+        escape_into(mut b, f.waiver_reason)
+        b.push_str("</p>")
+    }
+    if open_cr { finding_actions(mut b, cr_base, r, f, admin) }
+    b.push_str("</li>")
+}
+
+/// P0 and P1 can never be deferred, and only an admin may dismiss one or let it land.
+priv fn finding_actions(mut b: std.bytes.Bytes, cr_base: str, r: CrReviewSummaryView, f: CrReviewFindingView, admin: bool) {
+    let major = finding_major(f)
+    let moves: Vec<(str, str)> = []
+    if f.state == "open" { moves.push(("fixed", "Mark fixed")) }
+    if f.state == "fixed" { moves.push(("verified_fixed", "Confirm fix")) }
+    if finding_active(f) {
+        if !major { moves.push(("deferred", "Defer")) }
+        if !major || admin { moves.push(("wont_fix", "Won't fix")) }
+    }
+    if f.state != "open" { moves.push(("reopen", "Reopen")) }
+    b.push_str("<div class=\"acts\"><details class=\"fresh\"><summary aria-label=\"Resolve finding ${f.id}\">Resolve</summary><form method=\"post\" action=\"$cr_base/findings/${f.id}/resolve\">")
+    review_subject(mut b, r)
+    hidden(mut b, "expected_version", "${f.version}")
+    b.push_str("<label class=\"f\"><span>Reason or proof</span><textarea name=\"reason\" required></textarea></label><div class=\"acts\">")
+    for m in moves { b.push_str("<button class=\"btn\" name=\"action\" value=\"${m.0}\">${m.1}</button>") }
+    b.push_str("</div></form></details>")
+    if !major && f.state == "deferred" && f.task_id == 0 {
+        b.push_str("<form method=\"post\" action=\"$cr_base/findings/${f.id}/task\">")
+        review_subject(mut b, r)
+        hidden(mut b, "expected_version", "${f.version}")
+        b.push_str("<button class=\"btn\">Create follow-up task</button></form>")
+    }
+    if admin && finding_blocks(f) {
+        b.push_str("<details class=\"fresh\"><summary aria-label=\"Allow landing with finding ${f.id}\">Allow landing anyway</summary><form method=\"post\" action=\"$cr_base/review-override\">")
+        review_subject(mut b, r)
+        hidden(mut b, "finding_id", "${f.id}")
+        hidden(mut b, "expected_version", "${f.version}")
+        b.push_str("<p class=\"dim sm\">Covers finding #${f.id} on revision ${r.rev_num} only. A new push cancels it, and your name goes in the audit log.</p><label class=\"f\"><span>Why this is safe to land</span><textarea name=\"reason\" required></textarea></label><div class=\"acts\"><button class=\"btn bad\">Record exception</button></div></form></details>")
+    }
+    b.push_str("</div>")
 }
 
 priv fn token_row(mut b: std.bytes.Bytes, t: TokenRowView, admin: bool) {

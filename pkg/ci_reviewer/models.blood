@@ -12,6 +12,7 @@ pub enum Error {
 @derive(std.Json)
 pub struct ReviewerConfig {
     pub enabled: bool = false
+    pub cr_review_enabled: bool = false
     pub provider: str = "openai_compat"
     pub endpoint_url: str = ""
     pub model: str = ""

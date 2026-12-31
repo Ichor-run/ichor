@@ -47,7 +47,7 @@ priv fn reviewer_page(mut fs: forge.ForgeStore, mut ci: ci_control.CiStore, cfg:
     let spent = ci.sum_reviewer_spend_micros_since(now - now % 86400)?
     let cap = config.daily_cap_usd_micros
     let settings = ReviewerSettingsView {
-        enabled: config.enabled, provider: config.provider.clone(), model: redact_reviewer_keys(config.model, config.api_key, env_key),
+        enabled: config.enabled, cr_review_enabled: config.cr_review_enabled, provider: config.provider.clone(), model: redact_reviewer_keys(config.model, config.api_key, env_key),
         endpoint_url: if admin { redact_reviewer_keys(config.endpoint_url, config.api_key, env_key) } else if config.endpoint_url.is_empty() { "" } else { "configured" },
         api_key_source: if admin { source } else { "" },
         daily_cap_usd: review_dollars(nat(cap)), per_review_cap_usd: review_dollars(nat(config.per_review_cap_usd_micros)),

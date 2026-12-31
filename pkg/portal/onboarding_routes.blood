@@ -548,7 +548,7 @@ priv fn onboarding_route(mut store: core.Store, mut fs: forge.ForgeStore, curren
     let slug = ""
     if rid == ROUTE_ONBOARDING {
         for (key, value) in query {
-            if key != "pair" && key != "fork" && key != "open" && key != "import" { continue }
+            if key != "pair" && key != "fork" && key != "open" && key != "import" && key != "copy" { continue }
             if !action.is_empty() || (if key == "pair" { value != "1" } else { !valid_hub_repo(value) }) {
                 return http.Response.status(400)
             }
@@ -556,7 +556,7 @@ priv fn onboarding_route(mut store: core.Store, mut fs: forge.ForgeStore, curren
             slug = value.clone()
         }
     }
-    let approved = rid == ROUTE_ONBOARDING && action != "fork" && user.is_admin && check_pending_pair(current, now)
+    let approved = rid == ROUTE_ONBOARDING && action != "fork" && action != "copy" && user.is_admin && check_pending_pair(current, now)
     let cfg = if approved { effective_portal_config(current) } else { current.clone() }
     match rid {
         ROUTE_ONBOARDING => {
@@ -565,6 +565,19 @@ priv fn onboarding_route(mut store: core.Store, mut fs: forge.ForgeStore, curren
                 message = if pending_hub_pair(cfg).is_some() { "Approve pairing on ichor.run." }
                     else if paired_hub(cfg) { "Paired with ichor.run." }
                     else { "Open step 3 to pair with ichor.run." }
+            } else if action == "copy" {
+                if ci_repo(repos, slug) is .Some(repo) {
+                    let git_ref = http.Form.get_cloned(query, "ref") ?? ""
+                    if git_ref.is_empty() { git_ref = repo.default_branch.clone() }
+                    let path = http.Form.get_cloned(query, "path") ?? ""
+                    if !browse_path_valid(git_ref) || (!path.is_empty() && !browse_path_valid(path)) { return http.Response.status(400) }
+                    let place = BrowsePlace { base: "/repos/$slug", repo_name: repo.name.clone(), git_ref: git_ref.clone() }
+                    let target = place_url(place, if path.is_empty() { "tree" } else { "blob" }, git_ref, path)
+                    let lines = http.Form.get_cloned(query, "lines") ?? ""
+                    if browse_lines(lines).0 > 0 { target.push("?lines=$lines") }
+                    return redirect_see_other(target)
+                }
+                message = "Fork $slug first."
             } else if action == "open" {
                 if ci_repo(repos, slug).is_some() { return redirect_see_other("/repos/$slug") }
                 message = "No local repository named $slug."

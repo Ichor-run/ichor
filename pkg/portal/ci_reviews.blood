@@ -3,6 +3,7 @@ namespace portal
 @derive(std.Json)
 priv struct ReviewerSettings {
     enabled: bool
+    cr_review_enabled: bool = false
     provider: str
     endpoint_url: str
     model: str
@@ -47,6 +48,7 @@ priv fn load_reviewer_with_source(cfg: PortalConfig) -> Option<(ci_reviewer.Revi
         let raw = std.sys.Fs.read_text(file) ?? return .None
         let saved = std.json.decode<ReviewerSettings>(raw) ?? return .None
         config.enabled = saved.enabled
+        config.cr_review_enabled = saved.cr_review_enabled
         config.provider = saved.provider
         config.endpoint_url = saved.endpoint_url
         config.model = saved.model
@@ -101,6 +103,7 @@ priv fn save_reviewer(cfg: PortalConfig, form: Map<str, str>) -> http.Response n
     let each = review_cap(form_get(form, "per_review_cap_usd", "")) ?? return banner(cfg, target, "err", error)
     if each > daily { return banner(cfg, target, "err", "The per-review cap cannot exceed the daily cap.") }
     let saved = ReviewerSettings {
+        cr_review_enabled: form_get(form, "cr_review_enabled", "") == "1",
         enabled: form_get(form, "enabled", "") == "1", provider: form_get(form, "provider", ""),
         endpoint_url: endpoint.trim(), model: model.trim(),
         daily_cap_usd_micros: daily, per_review_cap_usd_micros: each,
@@ -213,4 +216,212 @@ priv fn decide_review(mut fs: forge.ForgeStore, mut ci: ci_control.CiStore, cfg:
         return http.Response.status(500)
     }
     banner(cfg, target, "ok", "Review decision recorded.")
+}
+
+priv fn claim_pending_review(mut fs: forge.ForgeStore, mut run: forge.CrReviewRun, now: i64)
+    -> bool needs { std.sys.Fs, netffi.RawNet } fails { forge.Error } {
+    if run.state == "running" && run.lease_until > now { return false }
+    fs.begin()?
+    errdefer { let _ = try fs.rollback() }
+    let active = fs.get_active_review_run(run.cr_id)?
+    if active is .Some(current) && current.id == run.id && current.state == run.state {
+        if current.state == "running" {
+            let _ = fs.retire_review_runs(run.cr_id, "cancelled", "lease_expired", now)?
+        } else {
+            let last: i64 = 0
+            for prior in fs.list_review_runs(run.cr_id)? { last = std.num.max(last, prior.round_no) }
+            run.round_no = if last >= forge_cr.MAX_AUTOMATED_ROUNDS { 0 } else { last + 1 }
+            run.worker_nonce = netffi.random_hex(24) catch { _ => fail forge.Error.Io { detail: "Could not generate review nonce." } }
+            run.started_at = now
+            run.lease_until = now + 300
+            if fs.claim_review_run(run.id, run.worker_nonce, now, run.lease_until, run.round_no)? {
+                fs.commit()?
+                return true
+            }
+            let _ = fs.retire_review_runs(run.cr_id, "cancelled", "stale_head", now)?
+        }
+    }
+    fs.commit()?
+    false
+}
+
+priv fn add_policy_findings(mut fs: forge.ForgeStore, run: forge.CrReviewRun, cr: forge.ChangeRequest, rev: forge.CrRevision,
+    diff: forge_cr.StructuredDiff, audit: ci_control.TamperAuditResult, now: i64) -> bool needs { std.sys.Fs } {
+    for v in audit.violations {
+        let side = if v.rule == "assertion_loss" { "old" } else { "new" }
+        let line = v.line
+        if forge_cr.compute_anchor_fingerprint(diff, v.path, side, line, line).is_none() {
+            side = "unplaced"
+            line = 0
+        }
+        let result = forge_cr.open_review_finding(mut fs, cr, rev, diff, "policy", "ichor", v.rule, "P1", v.detail,
+            "The change weakens a test or check.", "Review the change in ${v.path}.", "Keep the check active.",
+            v.path, side, line, line, run.id, now)
+        if result.is_err() { return false }
+    }
+    true
+}
+
+priv fn review_impacted_tests(cfg: PortalConfig, repo: forge.Repo, diff: forge_cr.StructuredDiff, checks: Vec<ci_control.CiCheck>)
+    -> Vec<str> needs { std.sys.Fs, netffi.RawNet } fails { ci_graph.Error } {
+    if checks.is_empty() { return [] }
+    let graph = ci_graph.GraphStore.open_and_migrate(ci_file(cfg, "ci_graph.db"))?
+    defer graph.close()
+    let changed: Vec<str> = []
+    let contents: Vec<(str, str)> = []
+    for file in diff.files {
+        if file.old_path != file.new_path { changed.push(file.old_path.clone()) }
+        changed.push(file.new_path.clone())
+        if file.status == "deleted" { continue }
+        let data = forge.read_file(repo.disk_path, diff.to_sha, file.new_path, 524288) ?? continue
+        if data is .Some(blob) && blob.size >= 0 && blob.size <= 524288 {
+            contents.push((file.new_path.clone(), std.text.from_utf8(blob.bytes) ?? continue))
+        }
+    }
+    let names: Set<str> = Set.new()
+    for check in checks {
+        if !check.enabled { continue }
+        let impact = ci_graph.compute_reverse_impact(mut graph, repo.id, check.adapter, changed, contents, "", check.id, check.policy_version)?
+        for name in impact.affected_tests { let _ = names.insert(name.clone()) }
+    }
+    let tests: Vec<str> = []
+    for name in names.items_view() { tests.push(name.clone()) }
+    tests.sort()
+    tests
+}
+
+priv struct ReviewHunk {
+    id: str
+    old_path: str
+    new_path: str
+}
+
+priv fn review_time(run: forge.CrReviewRun, started: u64) -> i64 needs { std.sys.Clock } {
+    run.started_at + ((std.sys.Clock.now() - started) / 1_000_000_000).to_i64()
+}
+
+priv fn reserve_differential(mut fs: forge.ForgeStore, mut ci: ci_control.CiStore, settings: ci_reviewer.ReviewerConfig,
+    run: forge.CrReviewRun, repo_id: str, key: str, now: i64) -> str needs { std.sys.Fs } fails { forge.Error } {
+    fs.begin()?
+    defer { let _ = try fs.rollback() }
+    let .Some(active) = fs.get_active_review_run(run.cr_id)? else { return "stale_run" }
+    let .Some(cr) = fs.get_cr(run.cr_id)? else { return "stale_head" }
+    if active.id != run.id || active.worker_nonce != run.worker_nonce || active.lease_until <= now ||
+        cr.current_rev != run.rev_num || cr.state != "open" { return "stale_run" }
+    let reserve = settings.per_review_cap_usd_micros
+    let ready = ci.reserve_cr_review_spend(key, repo_id, settings.provider, settings.model, reserve,
+        settings.daily_cap_usd_micros, reserve, now - now % 86400, now)
+    if ready is .Err(reason) { return reason.clone() }
+    if !(ready is .Ok(true)) || !ci.mark_cr_review_sent(key) { return "spend_not_ready" }
+    ""
+}
+
+priv fn differential_review(mut fs: forge.ForgeStore, cfg: PortalConfig, settings: ci_reviewer.ReviewerConfig,
+    run: forge.CrReviewRun, repo: forge.Repo, cr: forge.ChangeRequest, rev: forge.CrRevision, diff: forge_cr.StructuredDiff,
+    hygiene: ci_control.TestHygieneResult, started: u64) -> str needs { std.sys.Fs, std.sys.Clock, netffi.RawNet, netffi.Transport } {
+    let (allowed, _) = ci_reviewer.check_review_budget(settings, 0)
+    if !allowed { return "reviewer_unavailable" }
+    let ci = ci_control.CiStore.open_and_migrate(ci_file(cfg, "ci_control.db")) ?? return "storage_error"
+    defer ci.close()
+    let checks = ci.list_checks(repo.id) ?? return "storage_error"
+    let input = ci_reviewer.CrReviewPromptInput {
+        repo_slug: "${repo.owner}/${repo.name}", cr_number: cr.number, rev_num: rev.rev_num, head_sha: rev.commit_sha.clone(),
+        policy_notes: hygiene.reasons.clone(),
+    }
+    let aliases: Map<str, ReviewHunk> = Map.new()
+    for file in diff.files {
+        if file.hunks.is_empty() { return "incomplete_diff" }
+        for hunk in file.hunks {
+            let alias = "H${aliases.len() + 1}"
+            let content = ""
+            for line in hunk.lines {
+                let prefix = if line.kind == "add" { "+" } else if line.kind == "del" { "-" } else { " " }
+                content.push("$prefix${line.text}\n")
+            }
+            input.hunks.push(ci_reviewer.CrReviewHunkInput { alias: alias.clone(), path: file.new_path.clone(), header: hunk.header.clone(), content })
+            aliases.insert(alias, ReviewHunk { id: hunk.hunk_id.clone(), old_path: file.old_path.clone(), new_path: file.new_path.clone() })
+        }
+    }
+    if input.hunks.is_empty() { return "" }
+    if std.json.encode(input).len() > 32768 { return "incomplete_diff" }
+    input.impacted_tests = review_impacted_tests(cfg, repo, diff, checks) ?? return "impact_unavailable"
+    if std.json.encode(input).len() > 32768 { input.impacted_tests.clear() }
+    let key = "cr:${repo.id}:${run.id}"
+    let denied = reserve_differential(mut fs, mut ci, settings, run, repo.id, key, review_time(run, started)) ?? return "storage_error"
+    if !denied.is_empty() { return denied }
+    let result = ci_reviewer.invoke_cr_reviewer(settings, input)
+    let settled = result.input_tokens > 0 || result.output_tokens > 0
+    let finished = review_time(run, started)
+    if !ci.settle_cr_review_spend(key, if settled { result.cost_micros } else { settings.per_review_cap_usd_micros },
+        if settled { "settled" } else { "uncertain" }, finished) { return "settlement_failed" }
+    if !result.ok || !result.complete { return "provider_incomplete" }
+    if finished >= run.lease_until { return "lease_expired" }
+    for item in result.findings {
+        let .Some(hunk) = aliases.get_view(item.hunk) else { return "invalid_hunk" }
+        let path = if item.side == "old" { hunk.old_path } else { hunk.new_path }
+        let .Some((id, _)) = forge_cr.compute_anchor_fingerprint(diff, path, item.side, item.start, item.end) else { return "invalid_anchor" }
+        if id != hunk.id { return "invalid_hunk" }
+        if item.check_id != 0 {
+            let valid = false
+            for check in checks { if check.id == item.check_id && check.enabled { valid = true } }
+            if !valid { return "invalid_check" }
+        }
+    }
+    for item in result.findings {
+        let .Some(hunk) = aliases.get_view(item.hunk) else { return "invalid_hunk" }
+        let path = if item.side == "old" { hunk.old_path } else { hunk.new_path }
+        let saved = forge_cr.open_review_finding(mut fs, cr, rev, diff, "ai", "reviewer", item.rule, item.severity,
+            item.title, item.impact, item.reproduction, item.expected, path, item.side, item.start, item.end, run.id, finished)
+        if saved.is_err() { return "finding_not_saved" }
+    }
+    ""
+}
+
+priv fn evaluate_review(mut fs: forge.ForgeStore, cfg: PortalConfig, mut run: forge.CrReviewRun, started: u64)
+    -> str needs { std.sys.Fs, std.sys.Clock, netffi.RawNet, netffi.Transport } fails { forge.Error } {
+    if run.round_no == 0 { return "round_limit" }
+    let .Some(cr) = fs.get_cr(run.cr_id)? else { return "stale_head" }
+    let .Some(repo) = fs.get_repo_by_id(cr.repo_id)? else { return "missing_repo" }
+    let .Some(rev) = fs.get_revision(cr.id, run.rev_num)? else { return "stale_head" }
+    if rev.commit_sha != run.head_sha || rev.base_sha != run.base_sha || cr.current_rev != run.rev_num { return "stale_head" }
+    let diff = forge_cr.compute_cr_diff(mut fs, repo, cr.id, rev.rev_num, 0, "")?
+    run.context_digest = netffi.hex_encode(std.crypto.sha256(std.bytes.of_str(diff.raw_unified)))
+    let audit = ci_control.audit_diff_for_tampering(diff.raw_unified, true, false)
+    let hygiene = ci_control.audit_diff_test_hygiene(diff.raw_unified, 20, 5)
+    run.passes_json = "[\"policy\",\"hygiene\"]"
+    run.coverage_json = std.json.encode(hygiene)
+    let now = review_time(run, started)
+    if now >= run.lease_until { return "lease_expired" }
+    if audit.blocked { run.verdict = "FAIL" }
+    if !add_policy_findings(mut fs, run, cr, rev, diff, audit, now) { return "policy_finding_not_saved" }
+    let reason = ""
+    let settings = load_reviewer(cfg)
+    if settings is .Some(live) {
+        if live.cr_review_enabled && run.trigger != "deterministic_only" {
+            reason = differential_review(mut fs, cfg, live, run, repo, cr, rev, diff, hygiene, started)
+            run.passes_json = "[\"policy\",\"hygiene\",\"differential\"]"
+        }
+    } else { reason = "settings_unavailable" }
+    let gate = forge_cr.review_gate(mut fs, repo, cr, rev.rev_num)?
+    if audit.blocked || !gate.blocking_ids.is_empty() {
+        run.verdict = "FAIL"
+        if reason.is_empty() { reason = if audit.blocked { "policy_failure" } else { "blocking_findings" } }
+    } else if reason.is_empty() { run.verdict = "PASS" }
+    reason
+}
+
+pub fn run_review_worker_step(cfg: PortalConfig, now_s: i64) -> bool
+    needs { std.sys.Fs, std.sys.Clock, netffi.RawNet, netffi.Transport } {
+    let fs = forge.ForgeStore.open(cfg.db_path) ?? return false
+    defer fs.close()
+    let pending = fs.list_pending_review_runs(1) ?? return false
+    if pending.is_empty() { return false }
+    let run = pending[0].clone()
+    if !(claim_pending_review(mut fs, mut run, now_s) ?? false) { return false }
+    run.verdict = "NEEDS_HUMAN"
+    let started = std.sys.Clock.now()
+    let reason = evaluate_review(mut fs, cfg, mut run, started) ?? "review_incomplete"
+    run.reason = reason
+    run.state = "complete"
+    fs.finish_review_run(run, review_time(run, started)) ?? false
 }

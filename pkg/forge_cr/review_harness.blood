@@ -1,0 +1,469 @@
+namespace forge_cr
+
+pub const MAX_AUTOMATED_ROUNDS: i64 = 3
+
+@derive(std.Json)
+pub struct ReviewGateResult {
+    pub cr_id: i64
+    pub rev_num: i64
+    pub head_sha: str
+    pub verdict: str
+    pub can_land: bool
+    pub latest_run_id: i64 = 0
+    pub latest_run_state: str = ""
+    pub round_no: i64 = 0
+    pub max_rounds: i64 = 3
+    pub blocking_ids: Vec<i64> = []
+    pub waived_ids: Vec<i64> = []
+    pub pending_reasons: Vec<str> = []
+    pub open_p0_p1: i64 = 0
+    pub open_p2_p3: i64 = 0
+}
+
+priv fn check_subject(mut store: forge.ForgeStore, cr: forge.ChangeRequest, rev: forge.CrRevision)
+    needs { std.sys.Fs } fails { forge.Error } {
+    let .Some(current) = store.get_cr(cr.id)? else { fail forge.Error.Invalid { detail: "stale_head" } }
+    if cr.state != "open" || current.state != "open" || cr.repo_id != current.repo_id ||
+        cr.current_rev != current.current_rev || rev.cr_id != cr.id || rev.rev_num != current.current_rev ||
+        current.head_branch != cr.head_branch || current.base_branch != cr.base_branch || current.stack_parent_id != cr.stack_parent_id {
+        fail forge.Error.Invalid { detail: "stale_head" }
+    }
+    let actual = revision(mut store, cr.id, current.current_rev)?
+    if actual.commit_sha != rev.commit_sha || actual.base_sha != rev.base_sha { fail forge.Error.Invalid { detail: "stale_head" } }
+}
+
+priv fn review_event(mut store: forge.ForgeStore, cr: forge.ChangeRequest, rev: forge.CrRevision, action: str, id: i64,
+    actor: str, reason: str, now: i64, prior: str = "", state: str = "", version: i64 = 0) -> i64
+    needs { std.sys.Fs } fails { forge.Error } {
+    store.create_audit_event(forge.AuditEvent {
+        repo_id: cr.repo_id.clone(), actor_label: actor.clone(), action: "review.$action", target: "$id", created_at: now,
+        meta_json: "{\"cr_id\":${cr.id},\"rev_num\":${rev.rev_num},\"head_sha\":${std.json.encode(rev.commit_sha)},\"prior\":${std.json.encode(prior)},\"state\":${std.json.encode(state)},\"version\":$version,\"reason\":${std.json.encode(reason)}}",
+    })?
+}
+
+priv fn retire_active(mut store: forge.ForgeStore, cr: forge.ChangeRequest, rev: forge.CrRevision, reason: str, now: i64)
+    needs { std.sys.Fs } fails { forge.Error } {
+    if store.get_active_review_run(cr.id)? is .Some(active) {
+        let _ = store.retire_review_runs(cr.id, "superseded", reason, now)?
+        let _ = review_event(mut store, cr, rev, "superseded", active.id, "forge", reason, now, active.state, "superseded")?
+    }
+}
+
+priv fn used_rounds(runs: Vec<forge.CrReviewRun>) -> i64 {
+    let used: i64 = 0
+    for run in runs {
+        if run.round_no > 0 && (run.started_at > 0 || run.state == "running" || run.state == "complete" || run.state == "error") {
+            used += 1
+        }
+    }
+    used
+}
+
+pub fn schedule_review_run(mut store: forge.ForgeStore, cr: forge.ChangeRequest, rev: forge.CrRevision, policy_digest: str,
+    trigger: str, requested_by: str, request_key: str, now_s: i64) -> Result<(forge.CrReviewRun, bool), forge.Error> needs { std.sys.Fs } {
+    if request_key.trim().is_empty() || requested_by.trim().is_empty() { return .Err(forge.Error.Invalid { detail: "invalid_request" }) }
+    store.begin() catch { e => return .Err(e) }
+    try {
+        check_subject(mut store, cr, rev)?
+        if store.get_review_run_by_key(cr.id, request_key)? is .Some(existing) {
+            store.commit()?
+            return .Ok((existing, true))
+        }
+        if store.get_active_review_run(cr.id)? is .Some(active) && active.rev_num == rev.rev_num &&
+            active.head_sha == rev.commit_sha && active.policy_digest == policy_digest {
+            store.commit()?
+            return .Ok((active, true))
+        }
+        let used = used_rounds(store.list_review_runs(cr.id)?)
+        if used >= MAX_AUTOMATED_ROUNDS && trigger != "deterministic_only" { fail forge.Error.Invalid { detail: "round_limit" } }
+        retire_active(mut store, cr, rev, "review subject changed", now_s)?
+        let run = forge.CrReviewRun {
+            cr_id: cr.id, rev_num: rev.rev_num, head_sha: rev.commit_sha.clone(), base_sha: rev.base_sha.clone(),
+            head_ref: cr.head_branch.clone(), target_ref: cr.base_branch.clone(), stack_parent_id: cr.stack_parent_id,
+            policy_digest: policy_digest.clone(), trigger: trigger.clone(), requested_by: requested_by.clone(),
+            request_key: request_key.clone(), created_at: now_s,
+        }
+        run.id = store.create_review_run(run)?
+        let _ = review_event(mut store, cr, rev, "scheduled", run.id, requested_by, trigger, now_s)?
+        store.commit()?
+        .Ok((run, false))
+    } catch { e => {
+        store.rollback() catch { db => return .Err(db) }
+        .Err(e)
+    } }
+}
+
+priv fn high(f: forge.CrReviewFinding) -> bool {
+    f.severity == "P0" || f.severity == "P1"
+}
+
+priv fn unresolved(f: forge.CrReviewFinding) -> bool {
+    f.state == "open" || f.state == "fixed"
+}
+
+priv fn waived(f: forge.CrReviewFinding, rev: forge.CrRevision) -> bool {
+    f.waiver_head_sha == rev.commit_sha && !f.waiver_reason.trim().is_empty() && !f.waiver_by.trim().is_empty()
+}
+
+priv fn forget_waiver(mut f: forge.CrReviewFinding) {
+    f.waiver_reason = ""
+    f.waiver_by = ""
+    f.waiver_head_sha = ""
+}
+
+priv fn save_finding(mut store: forge.ForgeStore, rev: forge.CrRevision, mut f: forge.CrReviewFinding, now_s: i64)
+    needs { std.sys.Fs } fails { forge.Error } {
+    f.updated_at = now_s
+    if !store.update_review_finding(f, rev.rev_num, rev.commit_sha)? { fail forge.Error.Invalid { detail: "stale_finding" } }
+    f.version += 1
+}
+
+priv fn unplaced(id: i64, rev: forge.CrRevision) -> forge.CrReviewAnchor {
+    forge.CrReviewAnchor {
+        finding_id: id, cr_id: rev.cr_id, rev_num: rev.rev_num, head_sha: rev.commit_sha.clone(),
+        base_sha: rev.base_sha.clone(), match_kind: "unplaced",
+    }
+}
+
+pub fn open_review_finding(mut store: forge.ForgeStore, cr: forge.ChangeRequest, rev: forge.CrRevision, diff: StructuredDiff,
+    source: str, creator_id: str, rule_id: str, severity: str, title: str, impact: str, reproduction: str, expected: str,
+    path: str, side: str, start_line: i64, end_line: i64, origin_run_id: i64, now_s: i64)
+    -> Result<forge.CrReviewFinding, forge.Error> needs { std.sys.Fs } {
+    if diff.from_sha != rev.base_sha || diff.to_sha != rev.commit_sha { return .Err(forge.Error.Invalid { detail: "stale_head" }) }
+    if (severity != "P0" && severity != "P1" && severity != "P2" && severity != "P3") ||
+        creator_id.trim().is_empty() || title.trim().is_empty() || source.trim().is_empty() {
+        return .Err(forge.Error.Invalid { detail: "invalid_finding" })
+    }
+    let anchor = unplaced(0, rev)
+    anchor.path = path.clone()
+    if side != "unplaced" || start_line != 0 || end_line != 0 {
+        let .Some((hunk, digest)) = compute_anchor_fingerprint(diff, path, side, start_line, end_line) else {
+            return .Err(forge.Error.Invalid { detail: "invalid_anchor" })
+        }
+        anchor.side = side.clone()
+        anchor.start_line = start_line
+        anchor.end_line = end_line
+        anchor.hunk_id = hunk
+        anchor.fingerprint = digest
+        anchor.match_kind = "exact"
+        for file in diff.files {
+            if anchor_path(file, side) == path {
+                anchor.blob_oid = if side == "old" { file.old_oid.clone() } else { file.new_oid.clone() }
+                break
+            }
+        }
+    }
+    store.begin() catch { e => return .Err(e) }
+    try {
+        check_subject(mut store, cr, rev)?
+        if origin_run_id != 0 {
+            let .Some(run) = store.get_review_run(origin_run_id)? else { fail forge.Error.Invalid { detail: "stale_run" } }
+            if run.cr_id != cr.id || run.rev_num != rev.rev_num || run.head_sha != rev.commit_sha ||
+                run.state == "cancelled" || run.state == "superseded" { fail forge.Error.Invalid { detail: "stale_run" } }
+        }
+        let f = forge.CrReviewFinding {
+            cr_id: cr.id, origin_rev: rev.rev_num, origin_sha: rev.commit_sha.clone(), origin_run_id,
+            source: source.clone(), creator_id: creator_id.clone(), rule_id: rule_id.clone(), severity: severity.clone(),
+            title: title.clone(), impact: impact.clone(), reproduction: reproduction.clone(), expected: expected.clone(),
+            created_at: now_s, updated_at: now_s,
+        }
+        f.id = store.create_review_finding(f)?
+        anchor.finding_id = f.id
+        store.create_review_anchor(anchor, f.version)?
+        let _ = review_event(mut store, cr, rev, "finding_opened", f.id, creator_id, severity, now_s, "", f.state, f.version)?
+        store.commit()?
+        .Ok(f)
+    } catch { e => {
+        store.rollback() catch { db => return .Err(db) }
+        .Err(e)
+    } }
+}
+
+priv fn finding_for_change(mut store: forge.ForgeStore, cr: forge.ChangeRequest, rev: forge.CrRevision, finding_id: i64,
+    version: i64) -> forge.CrReviewFinding needs { std.sys.Fs } fails { forge.Error } {
+    check_subject(mut store, cr, rev)?
+    if store.get_review_finding(finding_id)? is .Some(f) && f.cr_id == cr.id && f.version == version { return f }
+    fail forge.Error.Invalid { detail: "stale_finding" }
+}
+
+pub fn transition_review_finding(mut store: forge.ForgeStore, cr: forge.ChangeRequest, rev: forge.CrRevision, finding_id: i64,
+    expected_version: i64, action: str, principal_id: str, is_agent: bool, is_admin: bool, can_review: bool, reason: str, now_s: i64)
+    -> Result<(forge.CrReviewFinding, i64), forge.Error> needs { std.sys.Fs } {
+    if principal_id.trim().is_empty() || (action != "fixed" && (is_agent || (!is_admin && !can_review))) {
+        return .Err(forge.Error.Invalid { detail: "forbidden" })
+    }
+    store.begin() catch { e => return .Err(e) }
+    try {
+        let f = finding_for_change(mut store, cr, rev, finding_id, expected_version)?
+        let prior = f.state.clone()
+        if (action == "deferred" && high(f)) || (action == "wont_fix" && high(f) && !is_admin) {
+            fail forge.Error.Invalid { detail: "forbidden" }
+        }
+        if (action == "wont_fix" || action == "deferred") && reason.trim().is_empty() {
+            fail forge.Error.Invalid { detail: "reason_required" }
+        }
+        let allowed = match action {
+            "fixed" => prior == "open"
+            "verified_fixed" => prior == "fixed" && f.fix_sha == rev.commit_sha
+            "deferred" | "wont_fix" => unresolved(f)
+            "reopen" => prior != "open"
+            _ => false
+        }
+        if !allowed { fail forge.Error.Invalid { detail: "invalid_transition" } }
+        f.state = if action == "reopen" { "open" } else { action.clone() }
+        f.fix_sha = if action == "fixed" || action == "verified_fixed" { rev.commit_sha.clone() } else { "" }
+        forget_waiver(mut f)
+        save_finding(mut store, rev, mut f, now_s)?
+        let audit = review_event(mut store, cr, rev, "finding_transition", f.id, principal_id, reason, now_s, prior, f.state, f.version)?
+        store.commit()?
+        .Ok((f, audit))
+    } catch { e => {
+        store.rollback() catch { db => return .Err(db) }
+        .Err(e)
+    } }
+}
+
+pub fn record_review_waiver(mut store: forge.ForgeStore, cr: forge.ChangeRequest, rev: forge.CrRevision, finding_id: i64,
+    expected_version: i64, admin_id: str, reason: str, now_s: i64) -> Result<(forge.CrReviewFinding, i64), forge.Error> needs { std.sys.Fs } {
+    if admin_id.trim().is_empty() { return .Err(forge.Error.Invalid { detail: "forbidden" }) }
+    if reason.trim().is_empty() { return .Err(forge.Error.Invalid { detail: "reason_required" }) }
+    store.begin() catch { e => return .Err(e) }
+    try {
+        let f = finding_for_change(mut store, cr, rev, finding_id, expected_version)?
+        if !high(f) || !unresolved(f) { fail forge.Error.Invalid { detail: "invalid_transition" } }
+        f.waiver_by = admin_id.clone()
+        f.waiver_reason = reason.clone()
+        f.waiver_head_sha = rev.commit_sha.clone()
+        save_finding(mut store, rev, mut f, now_s)?
+        let audit = review_event(mut store, cr, rev, "waiver", f.id, admin_id, reason, now_s, f.state, f.state, f.version)?
+        store.commit()?
+        .Ok((f, audit))
+    } catch { e => {
+        store.rollback() catch { db => return .Err(db) }
+        .Err(e)
+    } }
+}
+
+pub fn record_human_review_pass(mut store: forge.ForgeStore, cr: forge.ChangeRequest, rev: forge.CrRevision,
+    reviewer_id: str, reason: str, now_s: i64) -> Result<(forge.CrReviewRun, i64), forge.Error> needs { std.sys.Fs } {
+    if reviewer_id.trim().is_empty() { return .Err(forge.Error.Invalid { detail: "forbidden" }) }
+    if reason.trim().is_empty() { return .Err(forge.Error.Invalid { detail: "reason_required" }) }
+    store.begin() catch { e => return .Err(e) }
+    try {
+        check_subject(mut store, cr, rev)?
+        for f in store.list_review_findings(cr.id)? {
+            if high(f) && unresolved(f) && !waived(f, rev) { fail forge.Error.Invalid { detail: "blocking_findings" } }
+        }
+        if store.get_active_review_run(cr.id)?.is_some() { fail forge.Error.Invalid { detail: "review_active" } }
+        let runs = store.list_review_runs(cr.id)?
+        for existing in runs {
+            if existing.rev_num != rev.rev_num || existing.head_sha != rev.commit_sha { continue }
+            if existing.trigger == "human_complete" && existing.state == "complete" && existing.verdict == "PASS" {
+                let saved = existing.clone()
+                store.commit()?
+                return .Ok((saved, 0))
+            }
+            break
+        }
+        let run = forge.CrReviewRun {
+            cr_id: cr.id, rev_num: rev.rev_num, head_sha: rev.commit_sha.clone(), base_sha: rev.base_sha.clone(),
+            head_ref: cr.head_branch.clone(), target_ref: cr.base_branch.clone(), stack_parent_id: cr.stack_parent_id,
+            trigger: "human_complete", requested_by: reviewer_id.clone(), request_key: "human_complete:${rev.rev_num}:${runs.len()}:$now_s",
+            round_no: 0, state: "complete", verdict: "PASS", reason: reason.clone(), created_at: now_s, finished_at: now_s,
+        }
+        run.id = store.create_review_run(run)?
+        let audit = review_event(mut store, cr, rev, "human_complete", run.id, reviewer_id, reason, now_s, "", run.state)?
+        store.commit()?
+        .Ok((run, audit))
+    } catch { e => {
+        store.rollback() catch { db => return .Err(db) }
+        .Err(e)
+    } }
+}
+
+pub fn create_followup_task(mut store: forge.ForgeStore, cr: forge.ChangeRequest, rev: forge.CrRevision, finding_id: i64,
+    created_by: str, assignee: str, now_s: i64) -> Result<forge.CrReviewTask, forge.Error> needs { std.sys.Fs } {
+    if created_by.trim().is_empty() { return .Err(forge.Error.Invalid { detail: "forbidden" }) }
+    store.begin() catch { e => return .Err(e) }
+    try {
+        check_subject(mut store, cr, rev)?
+        let .Some(f) = store.get_review_finding(finding_id)? else { fail forge.Error.Invalid { detail: "stale_finding" } }
+        if f.cr_id != cr.id { fail forge.Error.Invalid { detail: "stale_finding" } }
+        if store.get_review_task(finding_id)? is .Some(task) {
+            store.commit()?
+            return .Ok(task)
+        }
+        let task = forge.CrReviewTask { finding_id, created_by: created_by.clone(), assignee: assignee.clone(), created_at: now_s }
+        task.id = store.create_review_task(task, rev.rev_num, rev.commit_sha, f.version)?
+        let _ = review_event(mut store, cr, rev, "task_created", task.id, created_by, "finding $finding_id", now_s)?
+        store.commit()?
+        .Ok(task)
+    } catch { e => {
+        store.rollback() catch { db => return .Err(db) }
+        .Err(e)
+    } }
+}
+
+priv fn human_hold(mut store: forge.ForgeStore, cr_id: i64, rev_num: i64) -> bool needs { std.sys.Fs } fails { forge.Error } {
+    let holds: Set<str> = Set.new()
+    for v in store.list_verdicts(cr_id)? {
+        if v.actor_kind != "human" || v.rev_num > rev_num { continue }
+        let key = if v.author_token_id == 0 { "human:${v.actor_label}" } else { "token:${v.author_token_id}" }
+        if v.state == "request_changes" || v.state == "changes_requested" { let _ = holds.insert(key.clone()) }
+        if v.state == "approve" { let _ = holds.remove(key) }
+    }
+    !holds.is_empty()
+}
+
+pub fn review_gate(mut store: forge.ForgeStore, repo: forge.Repo, cr: forge.ChangeRequest, rev_num: i64)
+    -> ReviewGateResult needs { std.sys.Fs } fails { forge.Error } {
+    let current = repo_cr(mut store, repo, cr.id)?
+    let rev = revision(mut store, cr.id, rev_num)?
+    let gate = ReviewGateResult { cr_id: cr.id, rev_num, head_sha: rev.commit_sha.clone(), verdict: "PASS", can_land: false }
+    let runs = store.list_review_runs(cr.id)?
+    let passed = false
+    for run in runs {
+        if run.rev_num > rev_num { continue }
+        gate.round_no = std.num.max(gate.round_no, run.round_no)
+        if run.rev_num == rev_num && run.head_sha == rev.commit_sha && gate.latest_run_id == 0 {
+            gate.latest_run_id = run.id
+            gate.latest_run_state = run.state.clone()
+            passed = run.state == "complete" && run.verdict == "PASS"
+        }
+    }
+    for f in store.list_review_findings(cr.id)? {
+        if f.origin_rev > rev_num { continue }
+        if !unresolved(f) { continue }
+        if !high(f) {
+            gate.open_p2_p3 += 1
+            continue
+        }
+        if waived(f, rev) {
+            gate.waived_ids.push(f.id)
+        } else {
+            gate.open_p0_p1 += 1
+            gate.blocking_ids.push(f.id)
+        }
+    }
+    if !gate.blocking_ids.is_empty() {
+        gate.verdict = "FAIL"
+        gate.pending_reasons.push("blocking_findings")
+    }
+    if human_hold(mut store, cr.id, rev_num)? {
+        gate.verdict = "FAIL"
+        gate.pending_reasons.push("request_changes")
+    }
+    let state = gate.latest_run_state
+    if !state.is_empty() && state != "complete" { gate.pending_reasons.push("review_$state") }
+    if !runs.is_empty() && !passed {
+        gate.pending_reasons.push(if used_rounds(runs) >= MAX_AUTOMATED_ROUNDS {
+            "review round limit reached; human review required"
+        } else { "current revision has no passing review" })
+    }
+    if current.state != "open" { gate.pending_reasons.push("closed") }
+    if rev_num != current.current_rev { gate.pending_reasons.push("stale_head") }
+    gate.can_land = gate.pending_reasons.is_empty()
+    if !gate.can_land && gate.verdict != "FAIL" { gate.verdict = "NEEDS_HUMAN" }
+    gate
+}
+
+priv fn rename_map(repo: forge.Repo, from: str, to: str) -> Map<str, str> needs { netffi.RawNet } {
+    let names: Map<str, str> = Map.new()
+    if from == to { return names }
+    let raw = git_text(repo, ["diff", "--raw", "-z", "--diff-filter=R", "--find-renames", "--no-ext-diff", "--no-textconv",
+        from.clone(), to.clone(), "--"], "") ?? return names
+    if raw.is_empty() { return names }
+    let files = parse_files(raw[0..raw.len() - 1].clone()) ?? return names
+    for file in files {
+        if names.contains(file.old_path) { names.insert(file.old_path.clone(), "") }
+        else { names.insert(file.old_path.clone(), file.new_path.clone()) }
+    }
+    names
+}
+
+priv fn locate_anchor(diff: StructuredDiff, rev: forge.CrRevision, prior: forge.CrReviewAnchor, renames: Map<str, str>) -> forge.CrReviewAnchor {
+    let result = unplaced(prior.finding_id, rev)
+    if prior.side == "unplaced" || prior.fingerprint.is_empty() || prior.start_line < 1 || prior.end_line < prior.start_line { return result }
+    let width = (prior.end_line - prior.start_line).to_u64() + 1
+    let name = renames.lookup(prior.path) ?? prior.path.clone()
+    if name.is_empty() { return result }
+    for file in diff.files {
+        let path = anchor_path(file, prior.side)
+        if path != name && !(prior.side == "new" && file.status == "renamed" && file.old_path == name) { continue }
+        for hunk in file.hunks {
+            let rows = side_rows(hunk, prior.side)
+            if rows.len() < width { continue }
+            for i in 0..=(rows.len() - width) {
+                let .Some(digest) = range_digest(hunk, rows, prior.side, i, i + width) else { continue }
+                if digest != prior.fingerprint { continue }
+                if result.side != "unplaced" { return unplaced(prior.finding_id, rev) }
+                let line = hunk.lines[rows[i]]
+                result.start_line = if prior.side == "old" { line.old_line } else { line.new_line }
+                result.end_line = result.start_line + (width - 1).to_i64()
+                result.side = prior.side.clone()
+                result.path = path.clone()
+                result.hunk_id = hunk.hunk_id.clone()
+                result.fingerprint = digest
+                result.blob_oid = if prior.side == "old" { file.old_oid.clone() } else { file.new_oid.clone() }
+                result.match_kind = if path == prior.path && result.start_line == prior.start_line { "exact" } else { "shifted" }
+            }
+        }
+    }
+    result
+}
+
+priv fn reanchor_current(mut store: forge.ForgeStore, repo: forge.Repo, cr: forge.ChangeRequest, rev: forge.CrRevision,
+    diff: StructuredDiff, findings: [forge.CrReviewFinding], now_s: i64) -> u64 needs { std.sys.Fs, netffi.RawNet } fails { forge.Error } {
+    let count: u64 = 0
+    let head_names: Map<str, str> = Map.new()
+    let base_names: Map<str, str> = Map.new()
+    if rev.rev_num > 1 {
+        let prev = revision(mut store, cr.id, rev.rev_num - 1)?
+        head_names = rename_map(repo, prev.commit_sha, rev.commit_sha)
+        base_names = rename_map(repo, prev.base_sha, rev.base_sha)
+    }
+    for finding in findings {
+        if finding.origin_rev >= rev.rev_num || store.get_review_anchor(finding.id, rev.rev_num)?.is_some() { continue }
+        let f = finding.clone()
+        let prior = f.state.clone()
+        if f.state == "fixed" || (f.state == "verified_fixed" && high(f)) || !f.waiver_head_sha.is_empty() {
+            f.state = "open"
+            f.fix_sha = ""
+            forget_waiver(mut f)
+            save_finding(mut store, rev, mut f, now_s)?
+        }
+        if !unresolved(f) { continue }
+        let anchor = unplaced(f.id, rev)
+        let prior_rev = rev.rev_num - 1
+        let previous = store.get_review_anchor(f.id, prior_rev)? ?? forge.CrReviewAnchor {}
+        while prior_rev > f.origin_rev && previous.side == "unplaced" {
+            prior_rev -= 1
+            previous = store.get_review_anchor(f.id, prior_rev)? ?? forge.CrReviewAnchor {}
+        }
+        if previous.side == "new" {
+            anchor = locate_anchor(diff, rev, previous, head_names)
+        } else if previous.side == "old" {
+            anchor = locate_anchor(diff, rev, previous, base_names)
+        }
+        store.create_review_anchor(anchor, f.version)?
+        let _ = review_event(mut store, cr, rev, "reanchored", f.id, "forge", anchor.match_kind, now_s, prior, f.state, f.version)?
+        count += 1
+    }
+    count
+}
+
+pub fn reanchor_findings_for_revision(mut store: forge.ForgeStore, repo: forge.Repo, cr_id: i64, rev_num: i64,
+    head_sha: str, base_sha: str, diff: StructuredDiff, now_s: i64) -> u64 needs { std.sys.Fs, netffi.RawNet } fails { forge.Error } {
+    store.begin()?
+    errdefer { let _ = try store.rollback() }
+    let cr = repo_cr(mut store, repo, cr_id)?
+    let rev = revision(mut store, cr_id, rev_num)?
+    check_subject(mut store, cr, rev)?
+    if rev.commit_sha != head_sha || rev.base_sha != base_sha || diff.to_sha != head_sha || diff.from_sha != base_sha {
+        fail forge.Error.Invalid { detail: "stale_head" }
+    }
+    let findings = store.list_review_findings(cr_id)?
+    let count = reanchor_current(mut store, repo, cr, rev, diff, findings, now_s)?
+    store.commit()?
+    count
+}

@@ -40,7 +40,10 @@ priv const FORK_CONFIRM: u32 = 36
 
 priv const PUSH_DENIED: str = "ichor.run accepts pushes through your local Ichor node. Install: curl -fsSL https://ichor.run/install | sh\n"
 priv const PRIVATE: str = "private, no-store"
+priv const PUBLIC_MISSING: str = "public, max-age=60"
 priv const PUBLIC_PAGE: str = "public, max-age=60, stale-while-revalidate=3600"
+priv const RAW_LIMIT: i64 = 10_485_760
+priv const PREVIEW_LIMIT: i64 = 524_288
 priv const PUBLIC_OBJECT: str = "public, max-age=31536000, immutable"
 priv const PLAIN: str = "text/plain; charset=utf-8"
 priv const HTML: str = "text/html; charset=utf-8"
@@ -103,7 +106,14 @@ priv layer HubApp(cfg: Config): http.App needs { std.sys.Fs, std.sys.Clock, netf
             PUT_DOWNLOAD => put_download(cfg, req, req.param(0) ?? "")
             RECEIVE => deny_push()
             id if id == http.NO_ROUTE => http.unmatched_response(req) ?? http.Response.status(404)
-            _ => catalog(cfg, req, std.sys.Clock.wall().ns / 1_000_000_000) ?? http.Response.error_json(500, "hub_error", "Hub catalog unavailable.").with_header("Cache-Control", PRIVATE)
+            _ => {
+                let query = if req.route_id() == REPO { http.Form.parse(std.text.from_utf8_slice(req.query()) ?? "") } else { [] }
+                let result = catalog(cfg, req, query, std.sys.Clock.wall().ns / 1_000_000_000) ?? http.Response.error_json(500, "hub_error", "Hub catalog unavailable.").with_header("Cache-Control", PRIVATE)
+                if form_value(query, "raw") == "1" {
+                    result = result.with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+                }
+                result
+            }
         }
         with_security_headers(cfg, move resp)
     }
@@ -462,7 +472,7 @@ priv fn pair_start_response(cfg: Config, mut db: bsqlite.Database, req: http.Req
     response
 }
 
-priv fn catalog(cfg: Config, req: http.Request, now: i64) -> http.Response
+priv fn catalog(cfg: Config, req: http.Request, query: [(str, str)], now: i64) -> http.Response
     needs { std.sys.Fs, std.sys.Clock, netffi.RawNet, netffi.Transport } fails { bsqlite.Error, netffi.Error, forge.Error, std.sys.IoError } {
     let rid = req.route_id()
     let db = open_catalog(cfg.db)?
@@ -480,7 +490,7 @@ priv fn catalog(cfg: Config, req: http.Request, now: i64) -> http.Response
     let hub = ichor_sync.HubStore.open(cfg.db, cfg.key)?
     defer hub.close()
     if rid == REFS || rid == UPLOAD { return git_http(cfg, mut hub, mut db, owner, name, req)? }
-    if rid == REPO { return browse(cfg, mut hub, mut db, node, owner, name, req, now)? }
+    if rid == REPO { return browse(cfg, mut hub, mut db, node, owner, name, query, now)? }
     if rid == MANIFEST { return manifest(cfg, mut hub, node, owner, name, req)? }
     if rid == GET_OBJECT { return get_object(mut hub, mut db, owner, node)? }
     if rid == FORK { return fork_repo(mut hub, node, owner, name, req, now)?.with_header("Cache-Control", PRIVATE) }
@@ -495,6 +505,10 @@ priv fn catalog(cfg: Config, req: http.Request, now: i64) -> http.Response
             let proposal = req.json<sync_protocol.PublishProposal>() ?? return http.Response.status(400)
             if proposal.lease.node_id != node.id || proposal.manifest.owner != node.owner { return http.Response.status(403) }
             let receipt = ichor_sync.commit_publication(mut hub, proposal, now)
+            if receipt.ok && proposal.manifest.visibility == "public" {
+                let m = proposal.manifest
+                let _ = mirror(cfg, mut hub, m.owner, m.name, m.repo_id, receipt.seq, receipt.journal_root) ?? ""
+            }
             http.Response.json(if receipt.ok { 200 } else { 409 }, receipt)
         }
         _ => http.Response.status(404)
@@ -536,23 +550,20 @@ WHERE r.visibility='public' AND r.published_seq>0 ORDER BY r.updated_at DESC,r.r
     http.Response.text(200, portal.render_ichor_hero_page(stats, cards)).with_content_type(HTML).with_header("Cache-Control", PUBLIC_PAGE)
 }
 
-priv fn browse(cfg: Config, mut hub: ichor_sync.HubStore, mut db: bsqlite.Database, node: Node, owner: str, name: str, req: http.Request, now: i64)
-    -> http.Response needs { std.sys.Fs } fails { bsqlite.Error, forge.Error } {
+priv fn browse(cfg: Config, mut hub: ichor_sync.HubStore, mut db: bsqlite.Database, node: Node, owner: str, name: str, query: [(str, str)], now: i64)
+    -> http.Response needs { std.sys.Fs, netffi.RawNet } fails { bsqlite.Error, forge.Error } {
     let r = db.query_params("""
 SELECT r.visibility,r.description,r.updated_at,r.git_bytes+r.lfs_bytes,n.machine_class,(n.share_presence=1 AND n.revoked_at IS NULL),n.last_seen_at,n.uptime_started_at,
-(SELECT COUNT(*) FROM hub_repos f WHERE f.fork_of_id=r.repo_id AND f.visibility='public'),src.owner,src.name
+(SELECT COUNT(*) FROM hub_repos f WHERE f.fork_of_id=r.repo_id AND f.visibility='public'),src.owner,src.name,r.repo_id,r.published_seq,r.published_root
 FROM hub_repos r JOIN hub_nodes n ON n.node_id=r.home_node_id
 LEFT JOIN hub_repos src ON src.repo_id=r.fork_of_id AND src.visibility='public'
-WHERE r.owner=? AND r.name=? AND r.published_seq>0
-""", [txt(owner), txt(name)])?
+WHERE r.owner=? AND r.name=? AND r.published_seq>0 AND (r.visibility='public' OR r.owner=?)
+""", [txt(owner), txt(name), txt(node.owner)])?
+    if r.is_empty() { return http.Response.status(404).with_header("Cache-Control", PUBLIC_MISSING) }
     let public = field(r, 0) == "public"
-    if r.is_empty() || (!public && node.owner != owner) { return http.Response.status(404) }
-    let projection = hub.get_projection(owner, name)? ?? return http.Response.status(404)
-    let query = http.Form.parse(std.text.from_utf8_slice(req.query()) ?? "")
-    let ref = http.Form.get_cloned(query, "ref") ?? ""
-    let path = http.Form.get_cloned(query, "path") ?? ""
-    if !ref.is_empty() && ref != projection.default_branch && ref != "refs/heads/${projection.default_branch}" &&
-        ref != projection.head_oid && ref != "HEAD" { return http.Response.status(404) }
+    let projection = hub.get_projection(owner, name)? ?? return http.Response.status(404).with_header("Cache-Control", PUBLIC_MISSING)
+    let ref = form_value(query, "ref")
+    let path = form_value(query, "path")
     let live = number(r, 5) == 1 && number(r, 6) > now - 360
     let started = number(r, 7)
     let page = portal.HubRepoPageView {
@@ -560,7 +571,26 @@ WHERE r.owner=? AND r.name=? AND r.published_seq>0
         synced_ago: age(now, number(r, 2)), size_bytes: number(r, 3), host_kind: field(r, 4), live,
         up_days: if live && started > 0 && now > started { (now - started) / 86400 } else { 0 },
         forks: number(r, 8), forked_from: if field(r, 9).is_empty() { "" } else { "${field(r, 9)}/${field(r, 10)}" },
-        current_ref: projection.default_branch.clone(), current_path: path.clone(),
+        current_ref: projection.default_branch.clone(), current_path: path,
+    }
+    let raw = form_value(query, "raw") == "1"
+    let repo = if public { mirror(cfg, mut hub, owner, name, field(r, 11), number(r, 12), field(r, 13)) ?? "" } else { "" }
+    let response = if repo.is_empty() {
+        browse_projection(move page, projection, ref, raw, now)
+    } else {
+        browse_mirror(repo, page, query, ref, raw, now)?
+    }
+    let cache = if response.status == 404 { PUBLIC_MISSING } else if public { PUBLIC_PAGE } else { PRIVATE }
+    response.with_header("Cache-Control", cache)
+}
+
+priv fn browse_projection(move page: portal.HubRepoPageView, projection: sync_protocol.BrowserProjection, ref: str, raw: bool, now: i64) -> http.Response {
+    if !ref.is_empty() && ref != projection.default_branch && ref != "refs/heads/${projection.default_branch}" &&
+        ref != projection.head_oid && ref != "HEAD" { return http.Response.status(404) }
+    let path = page.current_path
+    if raw {
+        let blob = projection.file_blobs.get(path) ?? return http.Response.status(404)
+        return raw_bytes(path, std.bytes.of_str(blob))
     }
     for c in projection.commits {
         page.commits.push(portal.HubCommitRow {
@@ -588,21 +618,223 @@ WHERE r.owner=? AND r.name=? AND r.published_seq>0
         }
     }
     http.Response.text(200, portal.render_hub_repo_page(page)).with_content_type(HTML)
-        .with_header("Cache-Control", if public { PUBLIC_PAGE } else { PRIVATE })
+}
+
+priv fn image_type(ext: str) -> str {
+    match ext {
+        "png" => "image/png"
+        "jpg" | "jpeg" => "image/jpeg"
+        "gif" => "image/gif"
+        "webp" => "image/webp"
+        "avif" => "image/avif"
+        "svg" => "image/svg+xml"
+        _ => ""
+    }
+}
+
+priv fn raw_bytes(path: str, move bytes: Vec<u8>) -> http.Response {
+    let ext = std.text.ascii_lower_str(std.path.extension(path) ?? "")
+    let image = image_type(ext)
+    if !image.is_empty() { return http.Response.bytes(200, move bytes).with_content_type(image) }
+    let active = match ext {
+        "html" | "htm" | "xhtml" | "shtml" | "js" | "mjs" | "cjs" | "jsx" => true
+        _ => false
+    }
+    if !active && !bytes.contains(0) && std.bytes.is_valid_utf8(bytes) {
+        return http.Response.bytes(200, move bytes).with_content_type(PLAIN)
+    }
+    http.Response.bytes(200, move bytes).with_content_type("application/octet-stream").with_header("Content-Disposition", "attachment")
+}
+
+priv fn raw_file(repo: str, p: portal.BrowsePlace) -> http.Response needs { netffi.RawNet } fails { forge.Error } {
+    if p.sha.is_empty() || p.path.is_empty() { return http.Response.status(404) }
+    let file = forge.read_file(repo, p.sha, p.path, RAW_LIMIT) catch {
+        forge.Error.Invalid { .. } => return http.Response.status(404)
+        _ => ?
+    }
+    let .Some(data) = file else { return http.Response.status(404) }
+    if data.size < 0 { return http.Response.status(404) }
+    if data.size > RAW_LIMIT {
+        return http.Response.text(413, "This file is larger than 10 MB. Clone the repository instead.\n\ngit clone ${p.clone_url}\n").with_content_type(PLAIN)
+    }
+    raw_bytes(p.path, move data.bytes)
+}
+
+priv fn commit_row(c: forge.CommitInfo, now: i64) -> portal.CommitRowView {
+    portal.CommitRowView {
+        sha: c.sha.clone(), short_sha: c.sha[0..std.num.min(8u64, c.sha.len())].clone(),
+        summary: c.subject.clone(), author: c.author_name.clone(), age: age(now, c.timestamp), change_id: c.change_id.clone(),
+    }
+}
+
+priv fn commit_rows(commits: Vec<forge.CommitInfo>, now: i64) -> Vec<portal.CommitRowView> {
+    let rows: Vec<portal.CommitRowView> = []
+    for i in 0..std.num.min(commits.len(), 50) { rows.push(commit_row(commits[i], now)) }
+    rows
+}
+
+priv fn browse_commit(repo: str, sha: str, now: i64) -> portal.BrowseBody needs { netffi.RawNet } fails { forge.Error } {
+    let missing = portal.BrowseBody.Missing { what: if sha.is_empty() { "Commit" } else { sha.clone() } }
+    if sha.len() < 7 || sha.len() > 64 { return missing }
+    for i in 0..sha.len() {
+        if !std.text.is_ascii_hexdigit(sha.byte(i)) { return missing }
+    }
+    let oid = forge.resolve_ref_sha(repo, sha)? ?? return missing
+    if !oid.starts_with(std.text.ascii_lower_str(sha)) { return missing }
+    let commits = forge.log_page(repo, oid, "", 0, 1)?
+    if commits.is_empty() { return missing }
+    let info = commits[0]
+    .Commit { commit: portal.CommitView {
+        row: commit_row(info, now), body: (info.message.strip_prefix(info.subject) ?? "").trim(),
+        parents: forge.commit_parents(repo, oid)?, changes: forge.commit_changes(repo, oid, 3000, 100)?,
+    }}
+}
+
+priv fn tree_row(dir: str, entry: forge.TreeEntry) -> portal.TreeRowView {
+    let path = if dir.is_empty() { entry.name.clone() } else { "$dir/${entry.name}" }
+    portal.TreeRowView {
+        name: entry.name.clone(), path, size_bytes: entry.size,
+        kind: if entry.kind == "commit" { "module" } else if entry.mode == "120000" { "link" } else { entry.kind.clone() },
+        note: if entry.kind == "commit" { entry.sha.clone() } else { "" },
+    }
+}
+
+priv fn file_view(repo: str, p: portal.BrowsePlace, data: forge.FileData, lines: str) -> portal.FileView needs { netffi.RawNet } {
+    let file = portal.FileView { show: "binary", size_bytes: data.size }
+    let text = if data.bytes.contains(0) { "" } else { std.text.from_utf8(data.bytes) ?? "" }
+    let image = !image_type(std.text.ascii_lower_str(std.path.extension(p.path) ?? "")).is_empty()
+    if text.starts_with("version https://git-lfs.github.com/spec/v1\n") && text.contains("\noid sha256:") && text.contains("\nsize ") {
+        file.show = "lfs"
+    } else if image {
+        if data.size <= RAW_LIMIT { file.show = "image" }
+        return file
+    } else if data.size > PREVIEW_LIMIT {
+        let check = netffi.exec_pipe(["git", "--literal-pathspecs", "grep", "--threads=1", "-q", "-I", "-e", "^",
+            p.sha.clone(), "--", p.path.clone()], git_env(), repo, b"") ?? return file
+        if check.exit_code == 0 { file.show = "large" }
+        return file
+    } else if text.is_empty() && data.size > 0 {
+        return file
+    } else {
+        file.lang = portal.detect_lang(p.path)
+        file.show = if !file.lang.is_empty() && data.size <= 262_144 && text.lines().len() <= 6000 { "code" } else { "plain" }
+    }
+    file.text = text
+    if !lines.is_empty() {
+        let parts = lines.split("-")
+        if parts.len() == 1 || parts.len() == 2 {
+            let from = std.num.parse_i64(parts[0]) ?? return file
+            let to = std.num.parse_i64(parts[parts.len() - 1]) ?? return file
+            file.from_line = std.num.max(1, from)
+            file.to_line = std.num.max(1, to)
+        }
+    }
+    file
+}
+
+priv fn browse_path(repo: str, p: portal.BrowsePlace, lines: str, now: i64) -> portal.BrowseBody needs { netffi.RawNet } fails { forge.Error } {
+    if !p.path.is_empty() && forge.read_file(repo, p.sha, p.path, PREVIEW_LIMIT)? is .Some(data) {
+        if data.size < 0 { return .Missing { what: p.path.clone() } }
+        let file = file_view(repo, p, data, lines)
+        let parent = p.path[0..(std.text.rfind(p.path, "/") ?? 0)].clone()
+        for entry in forge.list_tree(repo, p.sha, parent)? { file.siblings.push(tree_row(parent, entry)) }
+        return .File { file }
+    }
+    let entries = forge.list_tree(repo, p.sha, p.path) catch {
+        forge.Error.Git { .. } if !p.path.is_empty() => return .Missing { what: p.path.clone() }
+        _ => ?
+    }
+    let history = forge.path_commits(repo, p.sha, p.path, 500)?
+    let rows: Vec<portal.TreeRowView> = []
+    let readme = ""
+    for entry in entries {
+        let row = tree_row(p.path, entry)
+        if history.lookup(row.name) is .Some(last) {
+            row.last_sha = last.sha
+            row.last_summary = last.subject
+            row.last_age = age(now, last.timestamp)
+        }
+        if row.kind == "link" {
+            if forge.read_file(repo, p.sha, row.path, 4096)? is .Some(link) { row.note = std.text.from_utf8(link.bytes) ?? "" }
+        } else if readme.is_empty() && row.kind == "blob" && std.text.ascii_lower_str(row.name) == "readme.md" {
+            if forge.read_file(repo, p.sha, row.path, PREVIEW_LIMIT)? is .Some(md) { readme = std.text.from_utf8(md.bytes) ?? "" }
+        }
+        rows.push(row)
+    }
+    .Tree { rows, readme }
+}
+
+priv fn ref_subjects(repo: str) -> Map<str, str> needs { netffi.RawNet } {
+    let subjects: Map<str, str> = Map.new()
+    let result = netffi.exec_pipe(["git", "for-each-ref", "--format=%(objectname)%00%(subject)%00%(*objectname)%00%(*subject)", "refs/heads/", "refs/tags/"], git_env(), repo, b"") ?? return subjects
+    for line in (std.text.from_utf8(result.stdout) ?? "").lines() {
+        let fields = line.split("\x00")
+        if fields.len() != 4 { continue }
+        subjects.insert(fields[0].clone(), fields[1].clone())
+        if !fields[2].is_empty() { subjects.insert(fields[2].clone(), fields[3].clone()) }
+    }
+    subjects
+}
+
+priv fn browse_body(repo: str, p: portal.BrowsePlace, refs: Vec<portal.RefRowView>, query: [(str, str)], now: i64) -> portal.BrowseBody
+    needs { netffi.RawNet } fails { forge.Error } {
+    if p.sha.is_empty() { return .Missing { what: p.git_ref.clone() } }
+    match form_value(query, "view") {
+        "branches" => .Refs { rows: refs.clone() }
+        "commits" => {
+            let page = std.num.clamp(std.num.parse_i64(form_value(query, "page")) ?? 1, 1, std.i64.MAX / 50)
+            let commits = forge.log_page(repo, p.sha, p.path, (page - 1).to_u64() * 50, 51)?
+            .Log { rows: commit_rows(commits, now), page, more: commits.len() > 50 }
+        }
+        "commit" => browse_commit(repo, form_value(query, "sha"), now)?
+        "" => browse_path(repo, p, form_value(query, "lines"), now)?
+        other => .Missing { what: other.clone() }
+    }
+}
+
+priv fn browse_mirror(repo: str, page: portal.HubRepoPageView, query: [(str, str)], ref: str, raw: bool, now: i64) -> http.Response
+    needs { netffi.RawNet } fails { forge.Error } {
+    let git_ref = if ref.is_empty() { page.current_ref.clone() } else { ref.clone() }
+    let tip = forge.resolve_ref_sha(repo, git_ref) catch {
+        forge.Error.Invalid { .. } => .None
+        _ => ?
+    }
+    let base = "/${providers.url_encode(page.owner)}/${providers.url_encode(page.name)}"
+    let p = portal.BrowsePlace {
+        hub: true, repo_name: page.name.clone(), git_ref, sha: tip ?? "", path: page.current_path.clone(),
+        clone_url: "${page.base_url}$base.git", base,
+    }
+    if raw { return raw_file(repo, p)? }
+    let refs: Vec<portal.RefRowView> = []
+    let subjects = if form_value(query, "view") == "branches" { ref_subjects(repo) } else { Map.new() }
+    for r in forge.list_refs(repo, page.current_ref)? {
+        refs.push(portal.RefRowView {
+            name: r.name.clone(), kind: r.kind.clone(), is_default: r.is_default, is_agent: r.name.starts_with("agent/"),
+            summary: subjects.get(r.sha) ?? "", age: age(now, r.timestamp),
+        })
+    }
+    let body = browse_body(repo, p, refs, query, now) catch {
+        forge.Error.Invalid { .. } => portal.BrowseBody.Missing { what: p.path.clone() }
+        _ => ?
+    }
+    let recent = if p.path.is_empty() && body is .Tree { .. } { commit_rows(forge.log_page(repo, p.sha, "", 0, 5)?, now) } else { [] }
+    let code = if body is .Missing { .. } { 404 } else { 200 }
+    http.Response.text(code, portal.render_hub_browse_page(page, p, refs, recent, body)).with_content_type(HTML)
 }
 
 priv fn git_env() -> Vec<str> {
     ["GIT_CONFIG_NOSYSTEM=1", "HOME=/nonexistent", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"]
 }
 
-priv fn mirror(cfg: Config, mut hub: ichor_sync.HubStore, owner: str, name: str, row: bsqlite.RowSet) -> str
+priv fn mirror(cfg: Config, mut hub: ichor_sync.HubStore, owner: str, name: str, id: str, seq: i64, root: str) -> str
     needs { std.sys.Fs, netffi.RawNet } fails { forge.Error, std.sys.IoError, netffi.Error } {
     let cache = "${cfg.root}/git-cache"
-    let id = field(row, 1)
-    let version = "${number(row, 2)}:${field(row, 3)}"
+    let version = "$seq:$root"
     let key = if forge.valid_slug(id) && id.len() < 200 { id.clone() } else { "sha256-${netffi.sha256_hex(std.bytes.of_str(id))?}" }
-    let repo = "$cache/$key.git"
+    let dir = "$cache/$key"
+    let repo = "$dir/$seq.git"
     if (std.sys.Fs.read_text("$repo/ichor-version") ?? "") == version { return repo }
+    std.sys.Fs.make_dir_all(dir)?
     let tmp = "$cache/build-${netffi.random_hex(16)?}"
     std.sys.Fs.create_dir_mode(tmp, 448)?
     defer { let _ = try std.sys.Fs.remove_tree(tmp) }
@@ -610,12 +842,23 @@ priv fn mirror(cfg: Config, mut hub: ichor_sync.HubStore, owner: str, name: str,
     ichor_sync.export_readonly_public_pack(mut hub, owner, name, bundle)?
     let result = netffi.exec_pipe(["git", "-c", "core.hooksPath=/dev/null", "clone", "--mirror", "--quiet", bundle, "$tmp/repo"], git_env(), "", b"")?
     if result.exit_code != 0 { fail forge.Error.Git { detail: "Cannot hydrate public mirror" } }
-    let projection = hub.get_projection(owner, name)? ?? fail forge.Error.Invalid { detail: "No published branch" }
-    let head = netffi.exec_pipe(["git", "symbolic-ref", "HEAD", "refs/heads/${projection.default_branch}"], git_env(), "$tmp/repo", b"")?
+    let snapshot = hub.get_snapshot(owner, name)? ?? fail forge.Error.Invalid { detail: "No published branch" }
+    if snapshot.visibility != "public" || snapshot.repo_id != id || snapshot.seq != seq || snapshot.journal_root != root {
+        fail forge.Error.Invalid { detail: "Published snapshot changed during hydration" }
+    }
+    let head = netffi.exec_pipe(["git", "symbolic-ref", "HEAD", "refs/heads/${snapshot.projection.default_branch}"], git_env(), "$tmp/repo", b"")?
     if head.exit_code != 0 { fail forge.Error.Git { detail: "Cannot set public HEAD" } }
     std.sys.write_text("$tmp/repo/ichor-version", version)?
-    if std.sys.Fs.exists(repo)? { std.sys.Fs.rename(repo, "$tmp/old")? }
-    std.sys.Fs.rename("$tmp/repo", repo)?
+    std.sys.Fs.rename("$tmp/repo", repo) catch {
+        err => {
+            if (std.sys.Fs.read_text("$repo/ichor-version") ?? "") != version { fail err }
+            return repo
+        }
+    }
+    for entry in (std.sys.Fs.list(dir) ?? []) {
+        let old = std.num.parse_i64(entry.name.strip_suffix(".git") ?? continue) ?? continue
+        if old > 0 && old < seq - 1 { std.sys.Fs.remove_tree("$dir/${entry.name}") ?? continue }
+    }
     repo
 }
 
@@ -632,7 +875,7 @@ priv fn git_http(cfg: Config, mut hub: ichor_sync.HubStore, mut db: bsqlite.Data
     let env = git_env()
     let protocol = req.header("Git-Protocol") ?? ""
     if protocol == "version=2" || protocol == "version=1" { env.push("GIT_PROTOCOL=$protocol") }
-    let repo = mirror(cfg, mut hub, owner, name, row)?
+    let repo = mirror(cfg, mut hub, owner, name, field(row, 1), number(row, 2), field(row, 3))?
     if advertise {
         let adv = netffi.exec_pipe(["git", "upload-pack", "--stateless-rpc", "--advertise-refs", repo], env, "", b"")?
         if adv.exit_code != 0 { return http.Response.status(500) }

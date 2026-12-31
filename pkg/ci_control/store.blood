@@ -154,6 +154,18 @@ CREATE TABLE IF NOT EXISTS ci_reviews (
 );
 CREATE INDEX IF NOT EXISTS ci_reviews_by_status ON ci_reviews(repo_id, status, created_at);
 CREATE INDEX IF NOT EXISTS ci_reviews_by_created_at ON ci_reviews(created_at, token_cost_micros);
+CREATE TABLE IF NOT EXISTS cr_review_spend (
+    run_key TEXT PRIMARY KEY,
+    repo_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    reserved_micros INTEGER NOT NULL CHECK (reserved_micros >= 0),
+    charged_micros INTEGER,
+    state TEXT NOT NULL CHECK (state IN ('reserved','sent','settled','uncertain','released')),
+    created_at INTEGER NOT NULL,
+    settled_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_cr_review_spend_created ON cr_review_spend(created_at);
 COMMIT;
 """)?
     s
@@ -485,8 +497,73 @@ pub fn CiStore.get_flake_by_signature(mut s: CiStore, repo_id: str, test_id: str
 }
 
 pub fn CiStore.sum_reviewer_spend_micros_since(mut s: CiStore, since_ts: i64) -> i64 needs { std.sys.Fs } fails { Error } {
-    let rows = query_rows(mut s, "SELECT SUM(token_cost_micros) FROM ci_reviews WHERE created_at>=?", [.Int(since_ts)])?
+    let rows = query_rows(mut s, """
+SELECT COALESCE(SUM(amount),0) FROM (
+    SELECT token_cost_micros AS amount FROM ci_reviews WHERE created_at>=?
+    UNION ALL
+    SELECT CASE WHEN state='settled' THEN COALESCE(charged_micros, reserved_micros)
+                WHEN state IN ('reserved','sent','uncertain') THEN reserved_micros ELSE 0 END
+    FROM cr_review_spend
+    WHERE (created_at>=? AND state IN ('reserved','sent','settled','uncertain'))
+       OR (state='sent' AND created_at>=?)
+)
+""", [.Int(since_ts), .Int(since_ts), .Int(since_ts - 86_400)])?
     number_cell(rows, 0, 0)
+}
+
+pub fn CiStore.reserve_cr_review_spend(mut s: CiStore, run_key: str, repo_id: str, provider: str, model: str,
+    estimated_micros: i64, daily_cap_micros: i64, per_review_cap_micros: i64, day_start_ts: i64, now_ts: i64)
+    -> Result<bool, str> needs { std.sys.Fs } {
+    if run_key.trim().is_empty() || estimated_micros < 0 || day_start_ts > now_ts { return .Err("invalid_reservation") }
+    run_script(mut s, "BEGIN IMMEDIATE") ?? return .Err("storage_error")
+    let committed = false
+    defer { if !committed { let _ = try run_script(mut s, "ROLLBACK") } }
+    let rows = query_rows(mut s, "SELECT repo_id,provider,model,reserved_micros,state FROM cr_review_spend WHERE run_key=?",
+        [txt(run_key)]) ?? return .Err("storage_error")
+    if rows.len() != 0 {
+        if string_cell(rows, 0, 0) != repo_id || string_cell(rows, 0, 1) != provider ||
+            string_cell(rows, 0, 2) != model || number_cell(rows, 0, 3) != estimated_micros {
+            return .Err("run_key_conflict")
+        }
+        return .Ok(string_cell(rows, 0, 4) == "reserved")
+    }
+    let spent = s.sum_reviewer_spend_micros_since(day_start_ts) ?? return .Err("storage_error")
+    if per_review_cap_micros <= 0 || daily_cap_micros <= 0 || estimated_micros > per_review_cap_micros ||
+        estimated_micros > daily_cap_micros - spent {
+        return .Err("budget_exceeded")
+    }
+    s.write("INSERT INTO cr_review_spend (run_key,repo_id,provider,model,reserved_micros,state,created_at) VALUES (?,?,?,?,?,'reserved',?)",
+        [txt(run_key), txt(repo_id), txt(provider), txt(model), .Int(estimated_micros), .Int(now_ts)]) ?? return .Err("storage_error")
+    run_script(mut s, "COMMIT") ?? return .Err("storage_error")
+    committed = true
+    .Ok(true)
+}
+
+priv fn transition_spend(mut s: CiStore, sql: str, args: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { Error } {
+    run_script(mut s, "BEGIN IMMEDIATE")?
+    errdefer { let _ = try run_script(mut s, "ROLLBACK") }
+    s.write(sql, args)?
+    run_script(mut s, "COMMIT")?
+}
+
+pub fn CiStore.mark_cr_review_sent(mut s: CiStore, run_key: str) -> bool needs { std.sys.Fs } {
+    (try transition_spend(mut s, "UPDATE cr_review_spend SET state='sent' WHERE run_key=? AND state='reserved'", [txt(run_key)])).is_ok()
+}
+
+pub fn CiStore.settle_cr_review_spend(mut s: CiStore, run_key: str, charged_micros: i64, state: str, now_ts: i64)
+    -> bool needs { std.sys.Fs } {
+    if charged_micros < 0 { return false }
+    let sql = match state {
+        "settled" => "UPDATE cr_review_spend SET state='settled',settled_at=?,charged_micros=? WHERE run_key=? AND state IN ('sent','uncertain')"
+        "uncertain" => "UPDATE cr_review_spend SET state='uncertain' WHERE run_key=? AND state='sent'"
+        "released" => "UPDATE cr_review_spend SET state='released',settled_at=?,charged_micros=0 WHERE run_key=? AND state='reserved'"
+        _ => return false
+    }
+    let args: Vec<bsqlite.OwnedVal> = []
+    if state != "uncertain" { args.push(.Int(now_ts)) }
+    if state == "settled" { args.push(.Int(charged_micros)) }
+    args.push(txt(run_key))
+    (try transition_spend(mut s, sql, args)).is_ok()
 }
 
 pub fn CiStore.reject_check_change(mut s: CiStore, change_id: i64, decided_by: str, is_agent: bool, now_ts: i64) needs { std.sys.Fs } fails { Error } {

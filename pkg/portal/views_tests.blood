@@ -1205,7 +1205,7 @@ test "a spec conflict gets three rulings and any other finding gets approve or d
         assert html.contains("$$1.84 <small>of $$5.00</small>")
         assert !html.contains("$$$$")
         assert html.contains("aria-valuenow=\"37\"")
-        assert_form(html, "/ci/reviewer/settings", ["enabled", "provider", "endpoint_url", "api_key", "clear_api_key", "model", "daily_cap_usd", "per_review_cap_usd"])
+        assert_form(html, "/ci/reviewer/settings", ["enabled", "cr_review_enabled", "provider", "endpoint_url", "api_key", "clear_api_key", "model", "daily_cap_usd", "per_review_cap_usd"])
         assert html.contains("name=\"daily_cap_usd\" inputmode=\"decimal\"")
 
         let capped = render_ci_reviewer_page(badges, test_settings(240), [CiReviewView { remedy_cr_url: "javascript:alert(1)", ..test_review(25, "test_bloat", "", "open") }], "", "")
@@ -1237,7 +1237,7 @@ test "the reviewer key shows its state to admins, is never filled in and stays h
             let html = render_ci_reviewer_page(admin, settings, [], "", "")
             assert_page(html, "/ci")
             assert html.contains("<span class=\"dim\">API key</span>${s.1}</p>")
-            let fields: Vec<str> = ["enabled", "provider", "endpoint_url", "api_key", "model", "daily_cap_usd", "per_review_cap_usd"]
+            let fields: Vec<str> = ["enabled", "cr_review_enabled", "provider", "endpoint_url", "api_key", "model", "daily_cap_usd", "per_review_cap_usd"]
             if s.0 == "app" { fields.push("clear_api_key") }
             assert_form(html, "/ci/reviewer/settings", fields)
             assert count_of(html, "type=\"password\"") == 1
@@ -1700,12 +1700,13 @@ test "a readme renders its basics and cannot inject markup" {
     let html = render_hub_repo_page(HubRepoPageView { readme_text: "# Top\ntwo\nlines with **bold** and `<i>`\n### Third\n- one\n- two\n1. first\n```sh\n# not a heading\n<b>$EVIL\n```\n[docs](https://ichor.run/docs?a=1&b=\"2) [bad](javascript:alert(1)) ![shot](https://x.example/p.png)\n<img src=x onerror=alert(1)>\n**open `open [open", ..test_hub_repo() })
     assert_document(html)
     let md = html.split("aria-label=\"Readme\">")[1].split("</section>")[0].clone()
-    assert md.contains("<h2>Top</h2><p>two lines with <b>bold</b> and <code>&lt;i&gt;</code></p><h3>Third</h3><ul><li>one</li><li>two</li></ul><ol><li>first</li></ol>")
+    assert md.contains("<h2 id=\"h-top\">Top</h2><p>two\nlines with <b>bold</b> and <code>&lt;i&gt;</code></p><h3 id=\"h-third\">Third</h3><ul><li>one</li><li>two</li></ul><ol><li>first</li></ol>")
     assert md.contains("<pre tabindex=\"0\"><code># not a heading\n&lt;b&gt;$EVIL_SAFE\n</code></pre>")
     assert md.contains("<a rel=\"nofollow noopener noreferrer\" href=\"https://ichor.run/docs?a=1&amp;b=&quot;2\">docs</a>")
-    assert count_of(md, "<a ") == 1
+    assert md.contains("href=\"https://x.example/p.png\">Image: shot</a>")
+    assert count_of(md, "<a ") == 2
     assert !md.contains("<img")
-    assert md.contains("&lt;img src=x onerror=alert(1)&gt;")
+    assert !md.contains("onerror")
     assert md.contains("**open `open [open")
     let unclosed = render_hub_repo_page(HubRepoPageView { readme_text: "```\nnever closed", ..test_hub_repo() })
     assert_document(unclosed)
@@ -1844,6 +1845,7 @@ test "publishing asks first, and a found secret stops it" {
         assert private_page.contains("Publish acme/flame?")
         assert private_page.contains("name=\"publish\" value=\"1\"")
         assert private_page.contains("Anyone on the internet will be able to read, clone and fork it")
+        assert private_page.contains("All branches and tags are included.")
         let live = step_of(render_onboarding_page(b, OnboardingStateView { published: true, secret_findings: 0, ..ready.clone() }, "", ""), 3)
         assert live.contains("role=\"switch\" aria-checked=\"true\"")
         assert live.contains("name=\"publish\" value=\"0\"")
@@ -2364,5 +2366,445 @@ test "every hub auth field is escaped" {
         assert !html.contains(EVIL)
         assert !html.contains("alert('x')")
         assert html.contains(EVIL_SAFE)
+    }
+}
+
+priv fn local_place(git_ref: str, path: str) -> BrowsePlace {
+    BrowsePlace { base: "/repos/acme/ichor", repo_name: "ichor", git_ref: git_ref.clone(), sha: "4401737abcdef0", path: path.clone() }
+}
+
+priv fn hub_place(git_ref: str, path: str) -> BrowsePlace {
+    BrowsePlace { hub: true, base: "/acme/flame", repo_name: "flame", git_ref: git_ref.clone(), sha: "4401737abcdef0", path: path.clone() }
+}
+
+priv fn test_refs() -> Vec<RefRowView> {
+    [
+        RefRowView { name: "agent/fix/one", kind: "branch", is_agent: true, summary: "Try $EVIL", age: "3m ago", cr_number: 14 },
+        RefRowView { name: "main", kind: "branch", is_default: true, summary: "Ship it", age: "1h ago" },
+        RefRowView { name: "v1.0", kind: "tag", summary: "First release", age: "2d ago" },
+    ]
+}
+
+priv fn test_rows() -> Vec<TreeRowView> {
+    [
+        TreeRowView { name: "zeta.blood", kind: "blob", path: "zeta.blood", size_bytes: 3_292, last_sha: "aaa1111", last_summary: "Fix $EVIL", last_age: "3m ago" },
+        TreeRowView { name: "Alpha.md", kind: "blob", path: "Alpha.md", size_bytes: 12 },
+        TreeRowView { name: "current", kind: "link", path: "current", note: "docs/$EVIL" },
+        TreeRowView { name: "vendor", kind: "module", path: "vendor", note: "deadbeefcafe" },
+        TreeRowView { name: "src a", kind: "tree", path: "src a" },
+    ]
+}
+
+priv fn test_commit(cr_number: i64, checks: str) -> CommitRowView {
+    CommitRowView { sha: "4401737abcdef0", short_sha: "4401737", summary: "feat $EVIL", author: "Alex $EVIL", age: "2h ago", change_id: "kxqwzmvtrlno", checks: checks.clone(), cr_number }
+}
+
+priv fn test_changes() -> forge.CommitChanges {
+    forge.CommitChanges {
+        files: [
+            forge.FileChange { path: "a.sql", added: 1, removed: 1 },
+            forge.FileChange { path: "new.txt", added: 1 },
+            forge.FileChange { path: "huge $EVIL.sql", added: 90_000, shown: false },
+            forge.FileChange { path: "logo.png", old_path: "old.png", binary: true },
+        ],
+        patch: DIFF.trim().clone(),
+    }
+}
+
+priv fn browse_body(p: BrowsePlace, body: BrowseBody) -> str {
+    let b = std.bytes.Bytes.new()
+    render_browse_body(mut b, p, test_refs(), body)
+    b.to_str() ?? ""
+}
+
+priv fn markdown(text: str, p: BrowsePlace) -> str {
+    let b = std.bytes.Bytes.new()
+    render_markdown_into(mut b, text, p)
+    b.to_str() ?? ""
+}
+
+priv fn local_page(admin: bool, guest: bool, sync_label: str, tab: str, p: BrowsePlace, body: BrowseBody) -> str needs { std.sys.Fs } fails { core.StoreError } {
+    let runs: Vec<forge.CheckRun> = [
+        forge.CheckRun { context: "unit $EVIL", state: "failure", commit_sha: "4401737abcdef0", duration_ms: 65_000, log_tail: "boom $EVIL", target_url: "javascript:alert(1)", created_at: NOW },
+        forge.CheckRun { context: "lint", state: "success", commit_sha: "4401737abcdef0", target_url: "/ci" },
+    ]
+    render_local_browse_page(test_badges(seeded_snapshot()?), test_viewer(admin), test_repo("ichor", "private"), sync_label, tab, p, test_refs(), body, runs, "", "", guest)
+}
+
+test "every browse body is sound in the portal and on the hub" {
+    provide { std.sys.MemFs } {
+        for i in 0..7 {
+            for hub in [false, true] {
+                let p = if hub { hub_place("agent/fix/one", "") } else { local_place("agent/fix/one", "") }
+                let body = match i {
+                    0 => BrowseBody.Tree { rows: test_rows(), readme: "# Hi\n$EVIL" }
+                    1 => BrowseBody.File { file: FileView { show: "code", text: "fn a() {}\n// $EVIL\n", lang: "blood", size_bytes: 40, siblings: test_rows() } }
+                    2 => BrowseBody.Log { rows: [test_commit(14, "passed"), test_commit(0, "failed")], page: 2, more: true }
+                    3 => BrowseBody.Commit { commit: CommitView { row: test_commit(14, "running"), body: "Why $EVIL", parents: ["1111111aaaa", "2222222bbbb"], changes: test_changes() } }
+                    4 => BrowseBody.Refs { rows: test_refs() }
+                    5 => BrowseBody.Empty
+                    _ => BrowseBody.Missing { what: "src/$EVIL" }
+                }
+                let html = if hub { render_hub_browse_page(test_hub_repo(), p, test_refs(), [test_commit(0, "")], body) } else { local_page(true, false, "On ichor.run", "code", p, body)? }
+                if hub { assert_document(html) } else { assert_page(html, "/repos") }
+                assert_confirms(html)
+                assert_ascii(html)
+                assert !html.contains(EVIL)
+                assert !html.contains("alert('x')")
+                assert html.contains(BROWSE_CSS)
+            }
+        }
+    }
+}
+
+test "slashed refs and odd paths keep one spelling on each site" {
+    let here = local_place("agent/fix/one", "src a/b&c")
+    let there = hub_place("agent/fix/one", "src a/b&c")
+    assert place_url(here, "blob", here.git_ref, here.path) == "/repos/acme/ichor/blob/agent/fix/one/src%20a/b%26c"
+    assert place_url(here, "tree", here.git_ref, "") == "/repos/acme/ichor/tree/agent/fix/one"
+    assert place_url(here, "branches", "", "") == "/repos/acme/ichor/branches"
+    assert place_url(there, "raw", there.git_ref, there.path) == "/acme/flame?ref=agent%2Ffix%2Fone&amp;path=src%20a/b%26c&amp;raw=1"
+    assert place_url(there, "commits", there.git_ref, there.path) == "/acme/flame?view=commits&amp;ref=agent%2Ffix%2Fone&amp;path=src%20a/b%26c"
+    assert place_url(there, "commit", "4401737", "") == "/acme/flame?view=commit&amp;sha=4401737"
+    assert place_url(there, "branches", "", "") == "/acme/flame?view=branches"
+}
+
+test "a folder lists folders first and links names, commits and history" {
+    let html = browse_body(local_place("main", "docs"), .Tree { rows: test_rows(), readme: "" })
+    let order = [">src a<", ">vendor <", ">Alpha.md<", ">current <", ">zeta.blood<"]
+    for i in 1..order.len() { assert (html.find(order[i - 1]) ?? 99_999) < (html.find(order[i]) ?? 0) }
+    assert html.contains("href=\"/repos/acme/ichor/tree/main/src%20a\"")
+    assert html.contains("href=\"/repos/acme/ichor/blob/main/zeta.blood\"")
+    assert html.contains("<a href=\"/repos/acme/ichor/commit/aaa1111\">Fix $EVIL_SAFE</a>")
+    assert html.contains("@ deadbeef</span>")
+    assert !html.contains("main/vendor")
+    assert html.contains("-&gt; docs/$EVIL_SAFE")
+    assert html.contains("href=\"/repos/acme/ichor/commits/main/docs\">History</a>")
+    assert !html.contains("aria-label=\"Readme\"")
+}
+
+test "the ref menu puts the default first, tags agents and keeps the path" {
+    let html = browse_body(local_place("agent/fix/one", "src/a.blood"), .File { file: FileView { show: "plain", text: "x" } })
+    let menu = html.split("name=\"menu\"")[1].split("</details>")[0].clone()
+    assert (menu.find("blob/main/src/a.blood") ?? 99_999) < (menu.find("blob/agent/fix/one/src/a.blood") ?? 0)
+    assert menu.contains("href=\"/repos/acme/ichor/blob/agent/fix/one/src/a.blood\" aria-current=\"true\"><span>agent/fix/one</span> <span class=\"tag\">Agent</span>")
+    assert menu.contains("<h3>Branches</h3>")
+    assert menu.contains("<h3>Tags</h3>")
+    assert menu.contains("href=\"/repos/acme/ichor/branches\"><span>All branches</span>")
+    let many: Vec<RefRowView> = []
+    for i in 0..60 { many.push(RefRowView { name: "b$i", kind: "branch", is_default: i == 59 }) }
+    let b = std.bytes.Bytes.new()
+    render_browse_body(mut b, local_place("b59", ""), many, .Tree { rows: [], readme: "" })
+    let long = b.to_str() ?? ""
+    assert count_of(long, "<li><a href=\"/repos/acme/ichor/tree/b") == 50
+    assert long.contains("tree/b59\"")
+    assert browse_body(local_place("4401737abcdef0", ""), .Tree { rows: [], readme: "" }).contains("<b>Commit 4401737a</b>")
+}
+
+test "a file marks one line or a corrected range without a script" {
+    let text = "one\r\ntwo\r\nthree\r\nfour\r\n"
+    let marks: Vec<(i64, i64, str)> = [(0, 0, ""), (2, 3, "2,3"), (3, 2, "2,3"), (3, 0, "3"), (0, 2, "2"), (3, 900, "3,4"), (70, 90, "4")]
+    for m in marks {
+        for show in ["code", "plain"] {
+            let html = browse_body(local_place("main", "a.txt"), .File { file: FileView { show: show.clone(), text: text.clone(), size_bytes: 22, from_line: m.0, to_line: m.1 } })
+            let on: Vec<str> = []
+            for n in 1..6 {
+                if html.contains("<tr id=\"L$n\" class=\"on\">") { on.push("$n") }
+            }
+            assert std.text.join(on, ",") == m.2
+            assert count_of(html, "id=\"picked\"") == if m.2.is_empty() { 0 } else { 1 }
+            assert html.contains("4 lines, ")
+            assert !html.contains("id=\"L5\"")
+            assert !html.contains("\r")
+        }
+    }
+    let local = browse_body(local_place("main", "a.txt"), .File { file: FileView { show: "code", text: text.clone() } })
+    assert_form(local, "/repos/acme/ichor/blob/main/a.txt#picked", ["lines"])
+    assert local.contains("href=\"/repos/acme/ichor/raw/main/a.txt?download=1\" download")
+    assert !local.contains("ichor://")
+    let hub = browse_body(hub_place("agent/fix/one", "a.txt"), .File { file: FileView { show: "code", text, from_line: 2, to_line: 3 } })
+    assert_form(hub, "/acme/flame#picked", ["ref", "path", "lines"])
+    assert hub.contains("href=\"ichor://copy/acme/flame?ref=agent%2Ffix%2Fone&amp;path=a.txt&amp;lines=2-3\">Open in Ichor</a>")
+}
+
+test "each kind of file gets its own view" {
+    let p = local_place("main", "docs/a.bin")
+    let code = browse_body(p, .File { file: FileView { show: "code", text: "pub fn go() { 42 } // $EVIL", lang: "blood", siblings: [TreeRowView { name: "a.bin", kind: "blob", path: "docs/a.bin" }, TreeRowView { name: "sub", kind: "tree", path: "docs/sub" }] } })
+    for class in ["xk", "xc", "xn", "xf"] { assert code.contains("class=\"$class\"") }
+    assert code.contains("<nav class=\"kin\"")
+    assert code.contains("href=\"/repos/acme/ichor/blob/main/docs/a.bin\" aria-current=\"page\">a.bin</a>")
+    assert !code.contains("docs/sub")
+    let image = browse_body(p, .File { file: FileView { show: "image", size_bytes: 9 } })
+    assert image.contains("<img src=\"/repos/acme/ichor/raw/main/docs/a.bin\" alt=\"docs/a.bin\">")
+    let binary = browse_body(p, .File { file: FileView { show: "binary" } })
+    assert binary.contains("Binary file.")
+    assert !binary.contains(">Raw</a>")
+    assert browse_body(p, .File { file: FileView { show: "large", size_bytes: 9_000_000 } }).contains("too large to show here")
+    let lfs = browse_body(p, .File { file: FileView { show: "lfs", text: "version https://git-lfs.github.com/spec/v1" } })
+    assert lfs.contains("stored in Git LFS")
+    assert lfs.contains("id=\"L1\"")
+    let blank = browse_body(p, .File { file: FileView { show: "code" } })
+    assert blank.contains("This file is empty.")
+    assert !blank.contains(">Lines<")
+}
+
+test "the log pages both ways and links a change request only at home" {
+    let rows: Vec<CommitRowView> = [test_commit(14, "passed"), test_commit(0, "")]
+    let html = browse_body(local_place("main", "src"), .Log { rows: rows.clone(), page: 2, more: true })
+    assert html.contains("rel=\"prev\" href=\"/repos/acme/ichor/commits/main/src\">Newer</a>")
+    assert html.contains("rel=\"next\" href=\"/repos/acme/ichor/commits/main/src?page=3\">Older</a>")
+    assert html.contains("<a href=\"/repos/acme/ichor/crs/14\">CR #14</a>")
+    assert count_of(html, "Checks passed") == 1
+    let hub = browse_body(hub_place("main", ""), .Log { rows: rows.clone(), page: 3, more: false })
+    assert hub.contains("href=\"/acme/flame?view=commits&amp;ref=main&amp;page=2\">Newer</a>")
+    assert !hub.contains(">Older</a>")
+    assert !hub.contains("/crs/")
+    assert !browse_body(hub_place("main", ""), .Log { rows, page: 1, more: false }).contains("class=\"pager\"")
+}
+
+test "a commit shows its diff two ways and lists what is too large" {
+    let row = test_commit(14, "passed")
+    let html = browse_body(local_place("main", ""), .Commit { commit: CommitView { row: row.clone(), parents: ["1111111aaaa", "2222222bbbb"], changes: test_changes() } })
+    assert html.contains("Changes are against the first parent.")
+    assert html.contains("href=\"/repos/acme/ichor/commit/2222222bbbb\"")
+    for i in 0..4 {
+        assert count_of(html, " id=\"f$i\"") == 1
+        assert count_of(html, "href=\"#f$i\"") == 1
+    }
+    assert html.contains("1 file is too large to compare here. It is listed with a link instead.")
+    assert html.contains("/blob/4401737abcdef0/huge%20")
+    assert html.contains("old.png -&gt; logo.png")
+    assert count_of(html, "name=\"dv\"") == 2
+    assert html.contains("id=\"dv-one\" checked>Unified")
+    assert count_of(html, "<table class=\"code\" role=\"table\"") == 2
+    assert html.contains("<tbody class=\"chg\" role=\"rowgroup\"><tr class=\"del\" role=\"row\">")
+    assert html.contains(">--- old note</td>")
+    assert count_of(html, "<tbody class=\"chg\"") == 2
+    let first = browse_body(local_place("main", ""), .Commit { commit: CommitView { row, changes: forge.CommitChanges {} } })
+    assert first.contains("First commit, so everything in it is new.")
+    assert first.contains("This commit changes no files.")
+}
+
+test "empty and missing pages say what to do next" {
+    provide { std.sys.MemFs } {
+        let blank = local_page(true, false, "Only on this machine", "code", local_place("main", ""), .Empty)?
+        assert blank.contains("Push a repo you already have")
+        assert blank.contains("Start from nothing")
+        assert blank.contains("git remote add ichor https://ichor.run/acme/ichor.git")
+        assert blank.contains("Private until you publish it.")
+        assert !blank.contains("popovertarget=\"publish\"")
+    }
+    let lost = browse_body(local_place("main", "gone"), .Missing { what: "gone" })
+    assert lost.contains("href=\"/repos/acme/ichor/tree/main\">Files on main</a>")
+    let nowhere = browse_body(BrowsePlace { sha: "", ..local_place("nope", "") }, .Missing { what: "nope" })
+    assert !nowhere.contains("/tree/nope")
+    assert nowhere.contains("href=\"/repos/acme/ichor\">Default branch</a>")
+}
+
+test "the local page fits the reader" {
+    provide { std.sys.MemFs } {
+        let p = local_place("main", "")
+        let tree: BrowseBody = .Tree { rows: test_rows(), readme: "" }
+        let admin = local_page(true, false, "Only on this machine", "code", p, tree.clone())?
+        assert admin.contains("<span class=\"st off\">Only on this machine</span>")
+        assert_form(admin, "/onboarding/hub/publish", ["repo", "publish"])
+        assert admin.contains("All branches and tags are included.")
+        assert admin.contains("href=\"/repos/acme/ichor/checks\"")
+        let member = local_page(false, false, "Only on this machine", "code", p, tree.clone())?
+        assert !member.contains("/onboarding/hub/publish")
+        assert member.contains("/checks\"")
+        let waiting = local_page(true, false, "On ichor.run, update waiting", "code", p, tree.clone())?
+        assert waiting.contains("<span class=\"st busy\">On ichor.run, update waiting</span>")
+        assert !waiting.contains("/onboarding/hub/publish")
+        let guest = local_page(true, true, "On ichor.run", "checks", p, tree.clone())?
+        assert_document(guest)
+        for hidden_part in ["<form method=\"post\"", "/checks", "tab=crs", "tab=settings", "unit ", "On ichor.run"] { assert !guest.contains(hidden_part) }
+        assert guest.contains(">Files<") || guest.contains("aria-label=\"Files\"")
+        let deep = local_page(true, false, "On ichor.run", "code", local_place("main", "src"), tree)?
+        assert !deep.contains("class=\"lead\"")
+
+        let checks = local_page(true, false, "", "checks", p, .Empty)?
+        assert_page(checks, "/repos")
+        assert checks.contains("unit $EVIL_SAFE")
+        assert checks.contains("boom $EVIL_SAFE")
+        assert checks.contains("1m 5s")
+        assert checks.contains("href=\"/repos/acme/ichor/commit/4401737abcdef0\">4401737a</a>")
+        assert checks.contains("<a class=\"job\" href=\"/ci\">lint</a>")
+        assert !checks.contains("Push a repo you already have")
+    }
+}
+
+test "the hub page is dark, the same for everyone, and small below the top" {
+    let refs = test_refs()
+    let top = render_hub_browse_page(test_hub_repo(), hub_place("main", ""), refs, [test_commit(0, "passed")], .Tree { rows: test_rows(), readme: "hi" })
+    let file = render_hub_browse_page(test_hub_repo(), hub_place("main", "a.txt"), refs, [test_commit(0, "passed")], .File { file: FileView { show: "plain", text: "x" } })
+    for html in [top.clone(), file.clone()] {
+        assert html.starts_with("<!doctype html><html lang=\"en\" data-theme=\"dark\">")
+        assert html.contains("<body class=\"night\">")
+        for personal in ["csrf", "Sign out", "Sign in", "/crs", "/checks"] { assert !html.contains(personal) }
+        assert html.contains("Live from a Mac mini")
+    }
+    assert top.contains("<div class=\"about\">")
+    assert count_of(top, "@font-face") == 1
+    assert top.contains("Recent commits")
+    assert_form(top, "/hub/acme/flame/fork", [])
+    assert !file.contains("<div class=\"about\">")
+    assert !file.contains("@font-face")
+    assert !file.contains("Recent commits")
+    assert !file.contains("method=\"post\"")
+    assert file.contains("<title>a.txt - acme/flame - ichor.run</title>")
+}
+
+test "markdown draws tables, callouts, nested lists and heading links" {
+    let p = local_place("main", "docs")
+    let html = markdown("| a | b |\n|---|---:|\n| x \\| y | `2` |\n\n> [!WARNING]\n> hot *stuff*\n\n> plain\n\n- one\n  - two\n    more\n- three\n\n  ```\n  raw <b>\n  ```\n\n3. c\n4. d\n\n## Same & Name\n## Same & Name\n[go](#Same--Name)\nTitle\n===\n", p)
+    assert html.contains("<div class=\"scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Table\"><table><thead><tr><th>a</th><th class=\"r\">b</th></tr></thead><tbody><tr><td>x | y</td><td class=\"r\"><code>2</code></td></tr></tbody></table></div>")
+    assert html.contains("<div class=\"call hot\"><b>Warning</b><p>hot <em>stuff</em></p></div><blockquote><p>plain</p></blockquote>")
+    assert html.contains("<ul><li>one<ul><li>two\nmore</li></ul></li><li>three<pre tabindex=\"0\"><code>raw &lt;b&gt;\n</code></pre></li></ul><ol start=\"3\"><li>c</li><li>d</li></ol>")
+    assert html.contains("<h3 id=\"h-same--name\">Same &amp; Name</h3><h3 id=\"h-same--name-1\">")
+    assert html.contains("<a href=\"#h-same--name\">go</a>")
+    for kind in ["NOTE", "TIP", "IMPORTANT", "CAUTION"] { assert markdown("> [!$kind]\n> x", p).contains("<div class=\"call") }
+}
+
+test "markdown links stay in the repo and images never load from elsewhere" {
+    let p = local_place("main", "docs/guide")
+    for (text, want) in [
+        ("[x](../a b.md)", "<a href=\"/repos/acme/ichor/blob/main/docs/a\">x</a>"),
+        ("[x](my%20file+1.md)", "<a href=\"/repos/acme/ichor/blob/main/docs/guide/my%20file%2B1.md\">x</a>"),
+        ("[x](/src/)", "<a href=\"/repos/acme/ichor/tree/main/src\">x</a>"),
+        ("[x](a.blood#L4-L9)", "<a href=\"/repos/acme/ichor/blob/main/docs/guide/a.blood?lines=4-9#L4\">x</a>"),
+        ("[x](a.blood#L4)", "<a href=\"/repos/acme/ichor/blob/main/docs/guide/a.blood#L4\">x</a>"),
+        ("[x](../../../etc)", "<p>x</p>"),
+        ("[x](%2e%2e/%2e%2e/%2e%2e/etc)", "<p>x</p>"),
+        ("[x](//evil.example)", "<p>x</p>"),
+        ("[x](data:text/html,1)", "<p>x</p>"),
+        ("[x](java\\script:1)", "<p>x</p>"),
+        ("![x](img/a.png)", "<img loading=\"lazy\" src=\"/repos/acme/ichor/raw/main/docs/guide/img/a.png\" alt=\"x\">"),
+        ("![x](http://e.example/a.png)", "<p><a rel=\"nofollow noopener noreferrer\" href=\"http://e.example/a.png\">Image: x</a></p>"),
+        ("[![ci](https://e.example/b.svg)](https://e.example)", "href=\"https://e.example\">ci</a></p>"),
+    ] {
+        assert markdown(text, p).contains(want)
+    }
+    let hub = markdown("[a](b.md#L2-3) ![c](d.png)", hub_place("v1", ""))
+    assert hub.contains("href=\"/acme/flame?ref=v1&amp;path=b.md&amp;lines=2-3#L2\"")
+    assert hub.contains("src=\"/acme/flame?ref=v1&amp;path=d.png&amp;raw=1\"")
+}
+
+test "markdown drops tag lines, escapes the rest and survives hostile input" {
+    let p = hub_place("main", "")
+    let html = markdown("<p align=\"center\">\n<img src=x onerror=alert(1)>\n</p>\n<!-- hidden\nstill -->\nSee <b onclick=x>this</b>\n\n$EVIL", p)
+    assert !html.contains("center")
+    assert !html.contains("hidden")
+    assert !html.contains("still")
+    assert html.contains("See &lt;b onclick=x&gt;this&lt;/b&gt;")
+    assert html.contains(EVIL_SAFE)
+    for bit in ["[", "![", "*", "_", "`", "> ", "- ", "|", "(", "\\", "```", "#", "<", "[](", "**", "1. ", "|-|\n"] {
+        let text: str = ""
+        for _ in 0..3_000 { text.push(bit) }
+        assert_balanced("<!doctype html><html lang=\"en\"><body>${markdown(text, p)}</body></html>")
+    }
+}
+
+priv fn test_finding(id: i64, severity: str, state: str) -> CrReviewFindingView {
+    CrReviewFindingView { id, severity: severity.clone(), state: state.clone(), version: 5, source: "code-review", rule_id: "r $EVIL", title: "Bug $id $EVIL", impact: "Breaks $EVIL", reproduction: "Run $EVIL", expected: "Works $EVIL", path: "src/$EVIL.blood", side: "new", start_line: 10, end_line: 12 }
+}
+
+priv fn review_panel(review: CrReviewSummaryView, admin: bool, open: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    render_cr_review_panel(mut b, "/repos/acme/ichor/crs/7", review, admin, open)
+    b.to_str() ?? ""
+}
+
+priv fn test_review_gate(findings: Vec<CrReviewFindingView>) -> CrReviewSummaryView {
+    CrReviewSummaryView { has_review: true, verdict: "FAIL", state: "complete", round_no: 1, can_land: false, open_p0_p1: 1, open_p2_p3: 1, cost_usd: "0.42", daily_usd: "1.10", reason: "Why $EVIL", rev_num: 3, head_sha: "4401737abcdef0", findings: findings.clone() }
+}
+
+/// The part of the panel for one finding.
+priv fn finding_part(html: str, id: i64) -> str { html.split("<li id=\"finding-$id\">")[1].split("</li>")[0].clone() }
+
+test "the review panel holds the gate and gives each finding only its own actions" {
+    let gate = test_review_gate([test_finding(1, "P3", "verified_fixed"), test_finding(2, "P2", "open"), test_finding(3, "P1", "open"), test_finding(4, "P0", "fixed"), test_finding(5, "P2", "deferred"), CrReviewFindingView { task_id: 88, ..test_finding(6, "P3", "deferred") }])
+    let admin = review_panel(gate, true, true)
+    assert_balanced("<!doctype html><html lang=\"en\"><body>$admin</body></html>")
+    assert_ascii(admin)
+    assert !admin.contains(EVIL)
+    for part in [">FAIL</span>", "Round 1 of 3", "1 blocker open", "1 minor open", "Held from landing", "$$0.42", "$$1.10", "Request re-review", "href=\"#finding-4\">Jump to blocker", "src/$EVIL_SAFE.blood:10-12"] { assert admin.contains(part) }
+    let order: Vec<i64> = [4, 3, 2, 5, 1, 6]
+    for i in 1..order.len() { assert (admin.find("<li id=\"finding-${order[i - 1]}\"") ?? 99_999) < (admin.find("<li id=\"finding-${order[i]}\"") ?? 0) }
+    let base = "/repos/acme/ichor/crs/7"
+    assert_form(admin, "$base/review-trigger", ["rev_num", "head_sha"])
+    assert_form(admin, "$base/findings", ["rev_num", "head_sha", "title", "severity", "path", "side", "start_line", "end_line", "impact", "reproduction", "expected"])
+    assert_form(admin, "$base/findings/3/resolve", ["rev_num", "head_sha", "expected_version", "reason", "action"])
+    assert_form(admin, "$base/review-override", ["rev_num", "head_sha", "finding_id", "expected_version", "reason"])
+    assert finding_part(admin, 3).contains("name=\"expected_version\" value=\"5\"")
+    assert_form(admin, "$base/findings/5/task", ["rev_num", "head_sha", "expected_version"])
+    assert !admin.contains("findings/6/task")
+    assert admin.contains("Follow-up task #88")
+    assert count_of(admin, "$base/review-override") == 2
+
+    let member = review_panel(gate, false, true)
+    assert !member.contains("review-override")
+    assert !member.contains("$$0.42")
+    assert !member.contains("$$1.10")
+    let actions: Vec<(str, i64, str)> = [("a", 1, "reopen"), ("a", 2, "fixed,deferred,wont_fix"), ("a", 3, "fixed,wont_fix"), ("a", 4, "verified_fixed,wont_fix,reopen"), ("a", 5, "reopen"), ("m", 2, "fixed,deferred,wont_fix"), ("m", 3, "fixed"), ("m", 4, "verified_fixed,reopen")]
+    for a in actions {
+        let part = finding_part(if a.0 == "a" { admin } else { member }, a.1)
+        let found: Vec<str> = []
+        for word in ["fixed", "verified_fixed", "deferred", "wont_fix", "reopen"] {
+            if part.contains("name=\"action\" value=\"$word\"") { found.push(word.clone()) }
+        }
+        assert std.text.join(found, ",") == a.2
+    }
+}
+
+test "a closed change request only shows its review" {
+    let gate = test_review_gate([test_finding(3, "P1", "open"), CrReviewFindingView { side: "unplaced", waiver_reason: "ok $EVIL", ..test_finding(4, "P0", "open") }])
+    let html = review_panel(gate, true, false)
+    assert !html.contains("<form")
+    assert !html.contains("<button")
+    assert !html.contains("Held from landing")
+    assert html.contains("Unplaced")
+    assert html.contains("ok $EVIL_SAFE")
+    assert !finding_part(review_panel(gate, true, true), 4).contains("review-override")
+}
+
+test "the review panel follows a run from none to the last round" {
+    let none = review_panel(CrReviewSummaryView {}, true, true)
+    assert none.contains("Not reviewed")
+    assert none.contains(">Request review</button>")
+    assert !none.contains("$$")
+    let running = review_panel(CrReviewSummaryView { has_review: true, state: "running", round_no: 2 }, false, true)
+    assert running.contains("<span class=\"st busy\">Running</span>")
+    assert !running.contains("review-trigger")
+    let spent = review_panel(CrReviewSummaryView { has_review: true, verdict: "NEEDS_HUMAN", state: "complete", round_no: 3 }, false, true)
+    assert spent.contains("NEEDS HUMAN")
+    assert spent.contains("All 3 automatic rounds are used.")
+    assert !spent.contains("review-trigger")
+    assert review_panel(CrReviewSummaryView { has_review: true, verdict: "PASS", state: "complete", round_no: 1 }, false, true).contains("No findings on this revision.")
+}
+
+test "a change request page takes the review and keeps comments full width" {
+    provide { std.sys.MemFs } {
+        let badges = viewer_badges(seeded_snapshot()?, true)
+        let comments: Vec<CrCommentView> = [test_comment("c1", "a.sql", 11, false)]
+        let with_review = render_cr_detail_page(badges, test_repo("ichor", "private"), test_cr(7, true, "ready"), 3, 3, 0, DIFF.trim(), [], comments, "", "", .Some(test_review_gate([test_finding(3, "P1", "open")])))
+        assert_page(with_review, "/crs")
+        assert with_review.contains("id=\"code-review\"")
+        assert (with_review.find("id=\"code-review\"") ?? 99_999_999) < (with_review.find("<section id=\"diff\" class=\"dvw\"") ?? 0)
+        assert with_review.contains("id=\"dv-two\"")
+        assert with_review.contains("</tbody><tbody class=\"ctx\" role=\"rowgroup\"><tr class=\"cm\" role=\"row\"><td colspan=\"3\"")
+        let without = render_cr_detail_page(badges, test_repo("ichor", "private"), test_cr(7, true, "ready"), 3, 3, 0, DIFF.trim(), [], comments, "", "")
+        assert_page(without, "/crs")
+        assert !without.contains("id=\"code-review\"")
+    }
+}
+
+test "code review by the ai reviewer is off until an admin allows it" {
+    provide { std.sys.MemFs } {
+        let badges = viewer_badges(seeded_snapshot()?, true)
+        let off = render_ci_reviewer_page(badges, test_settings(37), [], "", "")
+        assert off.contains("name=\"cr_review_enabled\" value=\"1\">")
+        assert off.contains("Allow AI reviewer to inspect Change Request diffs")
+        assert render_ci_reviewer_page(badges, ReviewerSettingsView { cr_review_enabled: true, ..test_settings(37) }, [], "", "").contains("name=\"cr_review_enabled\" value=\"1\" checked>")
     }
 }

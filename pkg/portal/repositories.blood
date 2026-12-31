@@ -43,44 +43,274 @@ priv fn repo_cards(mut s: forge.ForgeStore, repos: Vec<forge.Repo>, url: str, no
     cards
 }
 
-priv fn repository_detail(mut s: forge.ForgeStore, repo: forge.Repo, badges: RailBadges, url: str, guest: bool,
-    q: Map<str, str>, now: i64, kind: str, flash: str) -> http.Response needs { std.sys.Fs, netffi.RawNet } fails { forge.Error } {
-    let tab = form_get(q, "tab", "code")
-    if guest && (tab == "settings" || tab == "crs") { tab = "code" }
-    let git_ref = form_get(q, "ref", repo.default_branch)
-    let path = form_get(q, "path", "")
-    let refs = forge.list_branches(repo.disk_path)?
-    let card = repo_card(mut s, repo, refs, url, now)?
-    let branches: Vec<BranchRowView> = []
-    for b in refs {
-        branches.push(BranchRowView { name: b.name.clone(), sha: b.sha.clone(), is_default: b.is_default, is_agent: agent_branch(b.name) })
+priv fn browse_path_valid(path: str) -> bool {
+    if path.contains("\x00") || path.contains("\\") || path.contains("\r") || path.contains("\n") { return false }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
     }
-    let tree: Vec<TreeRowView> = []
-    let commits: Vec<CommitRowView> = []
-    let crs: Vec<CrRowView> = []
-    let blob: Option<str> = .None
-    let readme = ""
-    if tab == "commits" {
-        for c in forge.list_commits(repo.disk_path, git_ref, 50)? {
-            commits.push(CommitRowView { sha: c.sha.clone(), short_sha: c.sha[0..8].clone(), change_id: c.change_id.clone(),
-                summary: c.subject.clone(), author: c.author_name.clone(), age: age_text(now, c.timestamp) })
+    !path.is_empty()
+}
+
+priv fn browse_tail(raw: str) -> str {
+    let parts: Vec<str> = []
+    for part in raw.split("/") {
+        let value = ""
+        std.url.decode_segment(part, mut value) ?? return ""
+        if value.contains("/") || !browse_path_valid(value) { return "" }
+        parts.push(value)
+    }
+    std.text.join(parts, "/")
+}
+
+priv fn browse_lines(input: str) -> (i64, i64) {
+    let parts = input.split("-")
+    if parts.len() < 1 || parts.len() > 2 { return (0, 0) }
+    for part in parts {
+        if part.is_empty() { return (0, 0) }
+        for i in 0..part.len() { if !std.text.is_ascii_digit(part.byte(i)) { return (0, 0) } }
+    }
+    let first = std.num.parse_i64(parts[0]) ?? 0
+    let last = std.num.parse_i64(parts[parts.len() - 1]) ?? 0
+    if first <= 0 || last <= 0 { return (0, 0) }
+    (first, last)
+}
+
+priv fn repo_sync_label(cfg: PortalConfig, repo: forge.Repo) -> str needs { std.sys.Fs } {
+    let label = if repo.sync_mode == "local_only" { "Only on this machine" } else { "On ichor.run" }
+    let db = bsqlite.Database.open_rw(cfg.db_path) ?? return label
+    defer db.close()
+    let rows = db.query_params("""
+SELECT 1 FROM sync_outbox WHERE repo_id=? OR repo_id IN (SELECT repo_id FROM sync_repository WHERE bare_repo_path=?) LIMIT 1
+""", [sync_text(repo.id), sync_text(repo.disk_path)]) ?? return label
+    if rows.len() == 0 { label } else { "On ichor.run, update waiting" }
+}
+
+priv fn browse_image(path: str) -> str {
+    let name = std.text.ascii_lower_str(path)
+    if name.ends_with(".png") { return "image/png" }
+    if name.ends_with(".jpeg") || name.ends_with(".jpg") { return "image/jpeg" }
+    if name.ends_with(".gif") { return "image/gif" }
+    if name.ends_with(".webp") { return "image/webp" }
+    if name.ends_with(".avif") { return "image/avif" }
+    if name.ends_with(".svg") { return "image/svg+xml" }
+    ""
+}
+
+const RAW_FILE_LIMIT: i64 = 10_485_760
+
+priv fn raw_response(disk: str, p: BrowsePlace, download: bool) -> http.Response needs { netffi.RawNet } fails { forge.Error } {
+    if p.sha.is_empty() || p.path.is_empty() { return http.Response.status(404) }
+    let .Some(file) = forge.read_file(disk, p.sha, p.path, RAW_FILE_LIMIT)? else { return http.Response.status(404) }
+    if file.size < 0 { return http.Response.status(404) }
+    if file.size > RAW_FILE_LIMIT { return http.Response.text(413, "File exceeds 10 MB. Run git clone ${p.clone_url}") }
+    let mime = browse_image(p.path)
+    if mime.is_empty() {
+        mime = if !file.bytes.contains(0) && (try std.bytes.validate_utf8(file.bytes)).is_ok() {
+            "text/plain; charset=utf-8"
+        } else { "application/octet-stream" }
+    }
+    let response = http.Response.bytes(200, move file.bytes).with_content_type(mime)
+    if download || mime == "application/octet-stream" {
+        return response.with_header("Content-Disposition", "attachment")
+    }
+    response
+}
+
+priv fn browse_age(now: i64, at: i64) -> str {
+    if at <= 0 { return "" }
+    if at >= now { return "just now" }
+    let age = now - at
+    if age < 60 { return "${age}s ago" }
+    if age < 3600 { return "${age / 60}m ago" }
+    if age < 86400 { return "${age / 3600}h ago" }
+    "${age / 86400}d ago"
+}
+
+priv fn browse_tree_rows(disk: str, sha: str, dir: str, now: i64, details: bool)
+    -> Vec<TreeRowView> needs { netffi.RawNet } fails { forge.Error } {
+    let entries = forge.list_tree(disk, sha, dir)?
+    let history = if details { forge.path_commits(disk, sha, dir)? } else { Map.new<str, forge.PathCommit>() }
+    let rows: Vec<TreeRowView> = []
+    for item in entries {
+        let path = if dir.is_empty() { item.name.clone() } else { "$dir/${item.name}" }
+        let kind = if item.kind == "commit" { "module" } else if item.mode == "120000" { "link" } else { item.kind.clone() }
+        let row = TreeRowView { name: item.name.clone(), kind, path, size_bytes: item.size }
+        if details && row.kind == "module" { row.note = item.sha.clone() }
+        if details && row.kind == "link" && forge.read_file(disk, sha, row.path, 4096)? is .Some(link) {
+            row.note = std.text.from_utf8(link.bytes) ?? ""
         }
-    } else if tab == "crs" {
-        for cr in s.list_crs(repo.id)? { crs.push(load_cr_row(mut s, repo, cr, cr.current_rev, now)?) }
-    } else if tab == "code" {
-        if !path.is_empty() { blob = forge.read_blob(repo.disk_path, git_ref, path)? }
-        if blob.is_none() {
-            let entries = forge.list_tree(repo.disk_path, git_ref, path) ?? return http.Response.status(404)
-            for item in entries {
-                tree.push(TreeRowView { name: item.name.clone(), kind: item.kind.clone(), size_bytes: item.size,
-                    path: if path.is_empty() { item.name.clone() } else { "$path/${item.name}" } })
+        if history.get_view(item.name) is .Some(last) {
+            row.last_sha = last.sha.clone()
+            row.last_summary = last.subject.clone()
+            row.last_age = browse_age(now, last.timestamp)
+        }
+        rows.push(row)
+    }
+    rows
+}
+
+priv fn browse_readme(disk: str, sha: str, rows: Vec<TreeRowView>) -> str needs { netffi.RawNet } fails { forge.Error } {
+    for name in ["readme.md", "readme", "readme.txt", "readme.rst", "readme.markdown"] {
+        for row in rows {
+            if row.kind == "blob" && std.text.ascii_lower_str(row.name) == name && row.size_bytes <= 524288 {
+                if forge.read_file(disk, sha, row.path, 524288)? is .Some(file) { return std.text.from_utf8(file.bytes) ?? "" }
             }
-            if path.is_empty() { readme = forge.read_readme(repo.disk_path, git_ref)? ?? "" }
         }
-    } else if tab != "settings" && tab != "branches" {
-        return http.Response.status(404)
     }
-    html_response(render_repo_detail_page(badges, card, tab, git_ref, path, tree, blob ?? "", readme, commits, branches, crs, guest, kind, flash))
+    ""
+}
+
+priv fn browse_file(disk: str, p: BrowsePlace, file: forge.FileData, lines: str, now: i64)
+    -> FileView needs { netffi.RawNet } fails { forge.Error } {
+    let (from, to) = browse_lines(lines)
+    let dir = std.path.parent(p.path) ?? ""
+    let view = FileView { show: "large", size_bytes: file.size, from_line: from, to_line: to,
+        siblings: browse_tree_rows(disk, p.sha, dir, now, false)? }
+    if file.size <= RAW_FILE_LIMIT && !browse_image(p.path).is_empty() {
+        view.show = "image"
+    } else if file.size <= 524288 {
+        view.show = "binary"
+        if !file.bytes.contains(0) && (try std.text.from_utf8(file.bytes)) is .Ok(text) {
+            view.show = if text.starts_with("version https://git-lfs.github.com/spec/v1") { "lfs" }
+                else if file.size <= 262144 && text.lines().len() <= 6000 { "code" } else { "plain" }
+            view.lang = detect_lang(p.path)
+            view.text = move text
+        }
+    }
+    view
+}
+
+priv fn browse_commit_row(mut s: forge.ForgeStore, repo: forge.Repo, c: forge.CommitInfo, crs: Vec<forge.ChangeRequest>, guest: bool, now: i64)
+    -> CommitRowView needs { std.sys.Fs } fails { forge.Error } {
+    let row = CommitRowView { sha: c.sha.clone(), short_sha: c.sha[0..8].clone(), change_id: c.change_id.clone(),
+        summary: c.subject.clone(), author: c.author_name.clone(), age: browse_age(now, c.timestamp) }
+    if !guest {
+        for cr in crs {
+            if !c.change_id.is_empty() && c.change_id == cr.change_id { row.cr_number = cr.number; break }
+            if cr.merged_sha == c.sha { row.cr_number = cr.number }
+        }
+        let checks = s.list_check_runs(repo.id, c.sha)?
+        let (passed, failed) = check_counts(checks)
+        if !checks.is_empty() {
+            row.checks = if failed { "failed" } else if passed == checks.len().to_i64() { "passed" } else { "running" }
+        }
+    }
+    row
+}
+
+priv fn repository_detail(mut s: forge.ForgeStore, repo: forge.Repo, badges: RailBadges, cfg: PortalConfig, req: http.Request, guest: bool,
+    q: Map<str, str>, now: i64, kind: str, flash: str) -> http.Response needs { std.sys.Fs, netffi.RawNet } fails { forge.Error } {
+    let rid = req.route_id()
+    let disk = repo.disk_path
+    let p = BrowsePlace { base: "/repos/${repo.owner}/${repo.name}", repo_name: repo.name.clone(), git_ref: repo.default_branch.clone(),
+        clone_url: "${cfg.public_url}/${repo.owner}/${repo.name}.git" }
+    let tab = match rid {
+        ROUTE_REPO => form_get(q, "tab", "")
+        ROUTE_REPO_COMMITS | ROUTE_REPO_COMMIT => "commits"
+        ROUTE_REPO_BRANCHES => "branches"
+        ROUTE_REPO_CHECKS => "checks"
+        _ => "code"
+    }
+    if rid == ROUTE_REPO {
+        if guest && (tab == "crs" || tab == "settings") { tab = "" }
+        if tab == "code" || tab == "commits" || tab == "branches" || (tab.is_empty() && (q.contains("ref") || q.contains("path"))) {
+            let git_ref = form_get(q, "ref", "")
+            if git_ref.is_empty() { git_ref = repo.default_branch.clone() }
+            let path = form_get(q, "path", "")
+            if !browse_path_valid(git_ref) || (!path.is_empty() && !browse_path_valid(path)) { return http.Response.status(400) }
+            let view = if tab == "commits" || tab == "branches" { tab.clone() } else { "tree" }
+            return http.Response.empty(302).with_header("Location", place_url(p, view, git_ref, path))
+        }
+        if tab != "" && tab != "crs" && tab != "settings" { return http.Response.status(404) }
+    }
+
+    let refs = forge.list_refs(disk, repo.default_branch)?
+    let tail = browse_tail(req.param(2) ?? "")
+    let body: BrowseBody = .Missing { what: tail.clone() }
+    if rid == ROUTE_REPO_COMMIT {
+        if forge.split_ref(tail, []) is .Some((sha, _)) { p.git_ref = sha; p.sha = forge.resolve_ref_sha(disk, p.git_ref)? ?? "" }
+    } else if rid >= ROUTE_REPO_TREE && rid <= ROUTE_REPO_COMMITS {
+        if forge.split_ref(tail, refs) is .Some((git_ref, path)) {
+            p.git_ref = git_ref
+            p.path = path
+            p.sha = forge.resolve_ref_sha(disk, p.git_ref)? ?? ""
+        } else { p.git_ref = tail.clone() }
+    } else if !refs.is_empty() {
+        p.sha = forge.resolve_ref_sha(disk, p.git_ref)? ?? ""
+    }
+    if rid == ROUTE_REPO_RAW { return raw_response(disk, p, form_get(q, "download", "") == "1")? }
+
+    let branches: Vec<forge.BranchInfo> = []
+    let menu: Vec<RefRowView> = []
+    let crs: Vec<forge.ChangeRequest> = if guest { [] } else { s.list_crs(repo.id)? }
+    for r in refs {
+        let row = RefRowView { name: r.name.clone(), kind: r.kind.clone(), is_default: r.is_default, age: browse_age(now, r.timestamp) }
+        if r.kind == "branch" {
+            branches.push(forge.BranchInfo { name: r.name.clone(), sha: r.sha.clone(), is_default: r.is_default })
+            row.is_agent = agent_branch(r.name)
+            if rid == ROUTE_REPO_BRANCHES {
+                for cr in crs { if cr.state == "open" && cr.head_branch == r.name { row.cr_number = cr.number; break } }
+            }
+        }
+        if rid == ROUTE_REPO_BRANCHES {
+            let log = forge.log_page(disk, r.sha, "", 0, 1)?
+            if !log.is_empty() { row.summary = log[0].subject.clone() }
+        }
+        menu.push(row)
+    }
+    let card = repo_card(mut s, repo, branches, cfg.public_url, now)?
+    let label = if guest { "" } else { repo_sync_label(cfg, repo) }
+    if tab == "crs" || tab == "settings" {
+        let changes: Vec<CrRowView> = []
+        if tab == "crs" {
+            for cr in crs { changes.push(load_cr_row(mut s, repo, cr, cr.current_rev, now)?) }
+        }
+        return html_response(render_repo_detail_page(badges, card, tab, p.git_ref, "", [], "", "", [], [], changes, guest, kind, flash, label, true))
+    }
+    let checks: Vec<forge.CheckRun> = []
+    if rid == ROUTE_REPO_CHECKS {
+        checks = s.list_recent_check_runs(repo.id, 50)?
+        body = .Empty
+    } else if rid == ROUTE_REPO_BRANCHES {
+        body = .Refs { rows: menu.clone() }
+    } else if rid == ROUTE_REPO && refs.is_empty() {
+        body = .Empty
+    } else if !p.sha.is_empty() {
+        if rid == ROUTE_REPO_COMMITS {
+            let page = std.num.clamp(form_i64(q, "page", 1), 1, std.i64.MAX / 50)
+            let log = forge.log_page(disk, p.sha, p.path, (page - 1).to_u64() * 50, 51)?
+            let rows: Vec<CommitRowView> = []
+            for c in log {
+                if rows.len() == 50 { break }
+                rows.push(browse_commit_row(mut s, repo, c, crs, guest, now)?)
+            }
+            body = .Log { rows, page, more: log.len() > 50 }
+        } else if rid == ROUTE_REPO_COMMIT {
+            let log = forge.log_page(disk, p.sha, "", 0, 1)?
+            if !log.is_empty() {
+                let c = log[0]
+                body = .Commit { commit: CommitView {
+                    row: browse_commit_row(mut s, repo, c, crs, guest, now)?, body: (c.message.strip_prefix(c.subject) ?? "").trim(),
+                    parents: forge.commit_parents(disk, p.sha)?, changes: forge.commit_changes(disk, p.sha)?,
+                } }
+            }
+        } else if rid == ROUTE_REPO_BLOB {
+            let file: Option<forge.FileData> = if p.path.is_empty() { .None } else { forge.read_file(disk, p.sha, p.path, 524288)? }
+            if file is .Some(data) && data.size >= 0 {
+                body = .File { file: browse_file(disk, p, data, form_get(q, "lines", ""), now)? }
+            } else if file.is_none() && (try forge.list_tree(disk, p.sha, p.path)).is_ok() {
+                return http.Response.empty(302).with_header("Location", place_url(p, "tree", p.git_ref, p.path))
+            }
+        } else if (try browse_tree_rows(disk, p.sha, p.path, now, true)) is .Ok(rows) {
+            let readme = browse_readme(disk, p.sha, rows)?
+            body = .Tree { rows, readme }
+        } else if !p.path.is_empty() && forge.read_file(disk, p.sha, p.path, 0)?.is_some() {
+            return http.Response.empty(302).with_header("Location", place_url(p, "blob", p.git_ref, p.path))
+        }
+    }
+    let code: u16 = if body is .Missing { .. } { 404 } else { 200 }
+    http.Response.text(code, render_local_browse_page(badges, badges.viewer, card, label, tab, p, menu, body, checks, kind, flash, guest))
+        .with_content_type("text/html; charset=utf-8")
 }
 
 priv fn edit_repository(mut s: forge.ForgeStore, cfg: PortalConfig, actor_label: str, rid: u32, owner: str, name: str, form: Map<str, str>)
@@ -147,7 +377,7 @@ priv fn delete_repository(mut s: forge.ForgeStore, storage: forge.ForgeStorageCo
     std.sys.Fs.remove_tree(removed) catch { _ => fail forge.Error.Io { detail: "Cannot remove repository directory." } }
 }
 
-priv fn forge_page(mut s: forge.ForgeStore, cfg: PortalConfig, req: http.Request, user: SessionUser, badges: RailBadges,
+priv fn forge_page(mut s: forge.ForgeStore, mut ci: ci_control.CiStore, cfg: PortalConfig, req: http.Request, user: SessionUser, badges: RailBadges,
     repos: Vec<forge.Repo>, query: Map<str, str>, form: Map<str, str>, now: i64, kind: str, flash: str)
     -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Process, netffi.RawNet, netffi.Transport } fails { forge.Error } {
     let rid = req.route_id()
@@ -174,8 +404,10 @@ priv fn forge_page(mut s: forge.ForgeStore, cfg: PortalConfig, req: http.Request
     let .Some(repo) = s.get_repo(owner, name)? else { return http.Response.status(404) }
     if !user.authenticated && repo.visibility != "public" { return login_required(cfg, req) }
     let guest = !user.authenticated || form_get(query, "anon", "") == "1"
-    if guest && (repo.visibility != "public" || rid != ROUTE_REPO) { return http.Response.status(404) }
-    if rid == ROUTE_REPO { return repository_detail(mut s, repo, badges, cfg.public_url, guest, query, now, kind, flash)? }
+    if guest && (repo.visibility != "public" || !guest_repo_route(rid)) { return http.Response.status(404) }
+    if guest_repo_route(rid) || rid == ROUTE_REPO_CHECKS {
+        return repository_detail(mut s, repo, badges, cfg, req, guest, query, now, kind, flash)?
+    }
     if rid == ROUTE_REPO_CI_TOGGLE {
         let enabled = match form_get(form, "ci_enabled", "") {
             "1" | "true" => true
@@ -196,6 +428,6 @@ priv fn forge_page(mut s: forge.ForgeStore, cfg: PortalConfig, req: http.Request
     }
     if rid == ROUTE_VISIBILITY || rid == ROUTE_SETTINGS { return edit_repository(mut s, cfg, user.username, rid, owner, name, form)? }
     let .Some(cr) = s.get_cr_by_number(repo.id, num)? else { return http.Response.status(404) }
-    if rid == ROUTE_CHANGE { return change_page(mut s, repo, cr, badges, cfg.public_url, query, now, kind, flash)? }
-    change_action(mut s, cfg, repo, cr, rid, form, now, user.username)?
+    if rid == ROUTE_CHANGE { return change_page(mut s, mut ci, repo, cr, badges, cfg.public_url, query, now, kind, flash)? }
+    change_action(mut s, cfg, repo, cr, req, form, now, user)?
 }

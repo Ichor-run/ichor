@@ -44,7 +44,7 @@ test "portal router compiles cleanly with all public endpoints" {
     let b = http.RouterBuilder.new()
     register_routes(mut b)?
     let r = b.compile()?
-    assert r.len() == 141
+    assert r.len() == 153
 }
 
 test "form parsing and url decoding handle special chars" {
@@ -1117,7 +1117,7 @@ test "portal security headers cover authenticated pages, login, redirects and he
                 if route == "/healthz" {
                     assert !res.has_header("Content-Security-Policy")
                 } else {
-                    assert res.headers_all("Content-Security-Policy") == ["default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'self'; base-uri 'self'"]
+                    assert res.headers_all("Content-Security-Policy") == ["default-src 'none'; style-src 'unsafe-inline'; font-src data:; img-src 'self' data:; form-action 'self'; frame-ancestors 'self'; base-uri 'self'"]
                 }
             }
             let redirect = http.call_req(http.TestReq.get("/ci"))
@@ -2198,6 +2198,385 @@ test "onboarding Azure sign-in keeps the device code private and forgets the tem
             assert http.call(.Post, "/onboarding/azure/check", SETTINGS_ADMIN).status == 303
             let saved = std.sys.Fs.read_text(file)?
             assert saved.contains("example-subscription") && !saved.contains("sensitive-code") && !saved.contains("temporary-access")
+        }
+    }
+}
+
+test "local browse routes resolve slashed refs and decode each path once for public guests" {
+    provide { std.sys.Host, netffi.RawNet, NoPortalRequests, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        let fs = forge.ForgeStore.open(cfg.db_path)?
+        defer fs.close()
+        let repo = forge.create_bare_repo(mut fs, cfg.forge_storage, "dev", "sample", "", "public", "main")?
+        let root = "/repos/dev/sample"
+        provide { PortalApp(cfg.clone()) } {
+            assert test_body(http.call(.Get, root)).contains("Push a repo you already have")
+            assert http.call(.Get, "$root/tree/unknown").status == 404
+            let html = fixture_git(repo, ["hash-object", "-w", "--stdin"], "<script>never()</script>\nsecond\nthird\n")?
+            let bin = fixture_git(repo, ["hash-object", "-w", "--stdin"], "a\x00b")?
+            let link = fixture_git(repo, ["hash-object", "-w", "--stdin"], "src")?
+            let inner = fixture_git(repo, ["mktree"], "100644 blob $html\ta +%20.html\n100644 blob $bin\ticon.png\n100644 blob $bin\tother.dat\n")?
+            let base = fixture_commit(repo, "main", "", inner, "Base commit")?
+            let tree = fixture_git(repo, ["mktree"], "040000 tree $inner\tsrc\n120000 blob $link\talias\n160000 commit $base\tmodule\n")?
+            let tip = fixture_commit(repo, "agent/fix", base, tree, "Browse fixtures")?
+            let _ = fs.create_check_run(forge.CheckRun { repo_id: repo.id.clone(), commit_sha: tip.clone(), context: "fixture-check", state: "passed" })?
+            let tail = "agent/fix/src/a%20+%2520.html"
+            let listing = test_body(http.call(.Get, "$root/tree/agent/fix"))
+            assert listing.contains("-&gt; src") && listing.contains("@ ${base[0..8]}") && listing.contains("Browse fixtures")
+            assert test_body(http.call(.Get, "$root/tree/agent/fix/src")).contains("a +%20.html")
+            let page = http.call(.Get, "$root/blob/$tail?lines=1-2")
+            assert page.status == 200
+            let body = test_body(page)
+            assert body.contains("id=\"L1\" class=\"on\"") && body.contains("id=\"L2\" class=\"on\"") && !body.contains("id=\"L3\" class=\"on\"")
+            assert test_body(http.call(.Get, "$root/blob/$tail?lines=3")).contains("id=\"L3\" class=\"on\"")
+            let folder = http.call(.Get, "$root/blob/agent/fix/src")
+            assert folder.status == 302 && folder.header("Location") == .Some("$root/tree/agent/fix/src")
+            for target in ["tree/not-found", "blob/not-found/file", "tree/agent/fix/no-dir", "blob/main/missing", "commit/not-sha"] {
+                let missing = http.call(.Get, "$root/$target")
+                assert missing.status == 404 && test_body(missing).contains("is not here") && !test_body(missing).contains("Nothing pushed yet")
+            }
+            assert test_body(http.call(.Get, "$root/blob/main/other.dat")).contains("Binary file.")
+            assert test_body(http.call(.Get, "$root/blob/main/icon.png")).contains("<img src=\"$root/raw/main/icon.png\"")
+            let raw = http.call(.Get, "$root/raw/$tail")
+            assert raw.status == 200 && raw.content_type == "text/plain; charset=utf-8"
+            assert raw.header("X-Content-Type-Options") == .Some("nosniff")
+            assert raw.header("Content-Security-Policy") == .Some("default-src 'none'; style-src 'unsafe-inline'; sandbox")
+            assert raw.header("Content-Disposition").is_none()
+            assert raw.body == .Bytes(std.bytes.of_str("<script>never()</script>\nsecond\nthird\n"))
+            assert http.call(.Get, "$root/raw/$tail?download=1").header("Content-Disposition") == .Some("attachment")
+            assert http.call(.Get, "$root/raw/main/icon.png").content_type == "image/png"
+            let binary = http.call(.Get, "$root/raw/main/other.dat")
+            assert binary.content_type == "application/octet-stream" && binary.header("Content-Disposition") == .Some("attachment")
+            assert binary.body == .Bytes(std.bytes.of_str("a\x00b"))
+            let missing_raw = http.call(.Get, "$root/raw/main/no-file")
+            assert missing_raw.status == 404 && missing_raw.header("Content-Security-Policy") == raw.header("Content-Security-Policy")
+            let big = fixture_git(repo, ["hash-object", "-w", "--stdin"], std.text.repeat("x", 10_485_761))?
+            let big_tree = fixture_git(repo, ["mktree"], "100644 blob $big\tlarge.txt\n")?
+            let _ = fixture_commit(repo, "large", base, big_tree, "Large file")?
+            let oversized = http.call(.Get, "$root/raw/large/large.txt")
+            assert oversized.status == 413 && oversized.header("Content-Security-Policy") == raw.header("Content-Security-Policy")
+            assert test_body(http.call(.Get, "$root/blob/large/large.txt")).contains("too large to show")
+            assert test_body(http.call(.Get, "$root/commits/agent/fix/src")).contains("Browse fixtures")
+            assert test_body(http.call(.Get, "$root/commits/agent/fix?page=2")).contains("No more commits.")
+            assert test_body(http.call(.Get, "$root/commit/$tip")).contains("Browse fixtures")
+            assert test_body(http.call(.Get, "$root/branches")).contains("agent/fix")
+            assert http.call(.Get, "$root/checks").status == 302
+            assert test_body(http.call(.Get, "$root/checks", SETTINGS_ADMIN)).contains("fixture-check")
+            for (tab, target) in [("code", "tree/agent/fix/src"), ("commits", "commits/agent/fix/src"), ("branches", "branches")] {
+                let legacy = http.call(.Get, "$root?tab=$tab&ref=agent%2Ffix&path=src")
+                assert legacy.status == 302 && legacy.header("Location") == .Some("$root/$target")
+            }
+            for tab in ["crs", "settings"] { assert http.call(.Get, "$root?tab=$tab", SETTINGS_ADMIN).status == 200 }
+            repo.visibility = "private"
+            fs.update_repo(repo)?
+            for target in ["tree/main", "blob/$tail", "raw/$tail", "commits/main", "commit/$tip", "branches", "checks"] {
+                assert http.call(.Get, "$root/$target").status == 302
+            }
+        }
+    }
+}
+
+test "onboarding copy is a local read with validated lines and canonical paths" {
+    provide { std.sys.Host, netffi.RawNet, NoPortalRequests, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        let fs = forge.ForgeStore.open(cfg.db_path)?
+        defer fs.close()
+        let _ = forge.create_bare_repo(mut fs, cfg.forge_storage, "dev", "sample", "", "private", "main")?
+        provide { PortalApp(cfg.clone()) } {
+            let copy = "/onboarding?copy=dev%2Fsample"
+            let file = http.call(.Get, "$copy&ref=agent%2Ffix&path=src/a%20b&lines=10-20", SETTINGS_ADMIN)
+            assert file.status == 303 && file.header("Location") == .Some("/repos/dev/sample/blob/agent/fix/src/a%20b?lines=10-20")
+            assert http.call(.Get, "$copy&lines=2%26other", SETTINGS_ADMIN).header("Location") == .Some("/repos/dev/sample/tree/main")
+            assert http.call(.Get, "$copy&path=../x", SETTINGS_ADMIN).status == 400
+            assert http.call(.Get, "/onboarding?copy=../x", SETTINGS_ADMIN).status == 400
+            assert http.call(.Get, "$copy&pair=1", SETTINGS_ADMIN).status == 400
+            let absent = http.call(.Get, "/onboarding?copy=dev/other", SETTINGS_ADMIN)
+            assert absent.status == 200 && test_body(absent).contains("Fork dev/other first.")
+            assert fs.list_repos()?.len() == 1
+        }
+    }
+}
+
+priv fn review_fixture(mut fs: forge.ForgeStore, cfg: PortalConfig, name: str, source: str, file: str)
+    -> (forge.Repo, forge.ChangeRequest, forge.CrRevision) needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { forge.Error } {
+    let repo = forge.create_bare_repo(mut fs, cfg.forge_storage, "dev", name, "", "private", "main")?
+    let base = fixture_commit(repo, "main", "", fixture_git(repo, ["mktree"])?, "base")?
+    let blob = fixture_git(repo, ["hash-object", "-w", "--stdin"], source)?
+    let tree = fixture_git(repo, ["mktree"], "100644 blob $blob\t$file\n")?
+    let _ = fixture_commit(repo, "work", base, tree, "change\n\nChange-Id: review-$name")?
+    let (cr, rev) = forge_cr.upsert_cr(mut fs, repo, forge_cr.CrUpsertInput {
+        repo_id: repo.id.clone(), head_branch: "work", base_branch: "main", title: "Review fixture",
+    })?
+    (repo, cr, rev)
+}
+
+test "CR review actions bind members, versions, interactive waivers and approval to the current head" {
+    provide { std.sys.Host, netffi.RawNet, NoPortalRequests, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        let fs = forge.ForgeStore.open(cfg.db_path)?
+        defer fs.close()
+        let (repo, cr, rev) = review_fixture(mut fs, cfg, "review", "first\nsecond\n", "code.txt")?
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        let root = "/repos/dev/review/crs/1"
+        let member = settings_session("member")
+        let admin = "${settings_session("alex")}\r\nOrigin: https://ichor.example\r\nSec-Fetch-Site: same-origin"
+        let subject = "rev_num=1&head_sha=${rev.commit_sha}"
+        let approve = "repo_slug=dev/review&number=1&rev_num=1"
+        provide { PortalApp(cfg.clone()) } {
+            let stale = http.call(.Post, "$root/findings", member, "rev_num=1&head_sha=old&title=Stale&severity=P1")
+            assert test_payload(test_cookie(stale, "ichor_flash")).starts_with("err|") && fs.list_review_findings(cr.id)?.is_empty()
+            let opened = http.call(.Post, "$root/findings", member, "$subject&severity=P1&title=Broken+output&impact=lost&path=code.txt&side=new&start_line=1&end_line=2&creator_id=fake")
+            assert opened.status == 303
+            let f = fs.list_review_findings(cr.id)?[0].clone()
+            assert f.creator_id == "member" && f.severity == "P1" && fs.list_review_anchors(cr.id, 1)?[0].end_line == 2
+            let page = test_body(http.call(.Get, root, member))
+            assert page.contains("Broken output") && page.contains("Held from landing") && !page.contains("Today $$") && !page.contains("/review-override")
+            let operator = test_body(http.call(.Get, root, admin))
+            assert operator.contains("/review-override") && operator.contains("Today $$")
+            let blocked = http.call(.Post, "/crs/approve-enqueue", admin, approve)
+            assert test_payload(test_cookie(blocked, "ichor_flash")).starts_with("err|Merge blocked by review gate:")
+            assert fs.list_queue(repo.id)?.is_empty()
+            let resolve = "$root/findings/${f.id}/resolve"
+            assert http.call(.Post, resolve, member, "$subject&action=fixed&expected_version=1&reason=proof").status == 303
+            let deny = http.call(.Post, resolve, member, "$subject&action=verified_fixed&expected_version=2&is_admin=1&reason=proof")
+            assert deny.status == 403
+            let old = http.call(.Post, resolve, admin, "$subject&action=verified_fixed&expected_version=1&reason=proof")
+            assert test_payload(test_cookie(old, "ichor_flash")).starts_with("err|")
+            assert !forge_cr.review_gate(mut fs, repo, cr, 1)?.can_land
+            assert http.call(.Post, resolve, admin, "$subject&action=verified_fixed&expected_version=2&reason=checked").status == 303
+            assert forge_cr.review_gate(mut fs, repo, cr, 1)?.can_land
+            assert http.call(.Post, "$root/findings", member, "$subject&severity=P2&title=Minor&impact=delay&path=code.txt&start_line=&side=new").status == 303
+            let minor = fs.list_review_findings(cr.id)?[1].id
+            let .Some(anchor) = fs.get_review_anchor(minor, 1)? else { assert false; return }
+            assert anchor.side == "unplaced" && anchor.start_line == 0 && anchor.end_line == 0
+            assert http.call(.Post, "$root/findings/$minor/resolve", admin, "$subject&action=deferred&expected_version=1&reason=later").status == 303
+            assert http.call(.Post, "$root/findings/$minor/task", member, "$subject&expected_version=2").status == 303
+            assert fs.list_review_tasks(cr.id)?[0].created_by == "member"
+            assert http.call(.Post, "$root/findings", member, "$subject&severity=P1&title=Risk&impact=loss").status == 303
+            let major = fs.list_review_findings(cr.id)?[1].id
+            let waiver = "$subject&finding_id=$major&expected_version=1&reason=accepted"
+            for auth in [member.clone(), SETTINGS_ADMIN, "$SETTINGS_ADMIN\r\nOrigin: https://ichor.example\r\nCookie: ichor_session=invalid",
+                settings_session("alex"), "${settings_session("alex")}\r\nOrigin: https://other.example", admin.replace("same-origin", "cross-site")] {
+                assert http.call(.Post, "$root/review-override", auth, waiver).status == 403
+            }
+            let empty = http.call(.Post, "$root/review-override", admin, "$subject&finding_id=$major&expected_version=1&reason=+")
+            assert empty.status == 400 && !forge_cr.review_gate(mut fs, repo, cr, 1)?.can_land
+            assert http.call(.Post, "$root/review-override", admin, waiver).status == 303
+            assert fs.list_review_findings(cr.id)?[1].waiver_by == "alex" && forge_cr.review_gate(mut fs, repo, cr, 1)?.can_land
+            assert http.call(.Post, "$root/review-trigger", member, subject).status == 303
+            assert fs.list_pending_review_runs(1)?[0].requested_by == "member"
+            assert run_review_worker_step(cfg, now) && !run_review_worker_step(cfg, now)
+            assert fs.list_review_runs(cr.id)?[0].verdict == "PASS"
+            assert http.call(.Post, "/crs/approve-enqueue", admin, approve).status == 303
+            assert fs.list_queue(repo.id)?.len() == 1
+        }
+    }
+}
+
+test "open local review decisions require a same origin browser without authorization" {
+    provide { std.sys.Host, netffi.RawNet, NoPortalRequests, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        cfg.oidc_issuer = ""
+        cfg.admin_token = ""
+        let fs = forge.ForgeStore.open(cfg.db_path)?
+        defer fs.close()
+        let (repo, cr, rev) = review_fixture(mut fs, cfg, "local", "code\n", "code.txt")?
+        let root = "/repos/dev/local/crs/1"
+        let subject = "rev_num=1&head_sha=${rev.commit_sha}"
+        let browser = "Origin: https://ichor.example"
+        let denied = ["", "Origin: https://other.example", "$browser\r\nSec-Fetch-Site: cross-site", "$browser\r\n$SETTINGS_ADMIN"]
+        provide { PortalApp(cfg.clone()) } {
+            for title in ["Verify", "Dismiss", "Waive"] {
+                assert http.call(.Post, "$root/findings", browser, "$subject&severity=P0&title=$title&impact=loss").status == 303
+            }
+            let findings = fs.list_review_findings(cr.id)?
+            let verify = "$root/findings/${findings[0].id}/resolve"
+            let dismiss = "$root/findings/${findings[1].id}/resolve"
+            let proof = "$subject&action=verified_fixed&expected_version=2&reason=checked"
+            let decline = "$subject&action=wont_fix&expected_version=1&reason=duplicate"
+            let waiver = "$subject&finding_id=${findings[2].id}&expected_version=1&reason=accepted"
+            assert http.call(.Post, verify, browser, "$subject&action=fixed&expected_version=1&reason=patched").status == 303
+            for auth in denied {
+                assert http.call(.Post, "$root/review-override", auth, waiver).status == 403
+                assert http.call(.Post, verify, auth, proof).status == 403
+                assert http.call(.Post, dismiss, auth, decline).status == 403
+            }
+            let complete = "$subject&action=human_complete&reason=checked"
+            let blocked = http.call(.Post, "$root/review-override", browser, complete)
+            assert test_payload(test_cookie(blocked, "ichor_flash")).starts_with("err|") && fs.list_review_runs(cr.id)?.is_empty()
+            assert http.call(.Post, verify, browser, proof).status == 303
+            assert http.call(.Post, dismiss, "Sec-Fetch-Site: same-origin", decline).status == 303
+            assert http.call(.Post, "$root/review-override", browser, waiver).status == 303
+            let updated = fs.list_review_findings(cr.id)?
+            assert updated[0].state == "verified_fixed" && updated[1].state == "wont_fix" && updated[2].waiver_by == "local"
+            assert forge_cr.review_gate(mut fs, repo, cr, 1)?.can_land
+            let _ = fs.create_review_run(forge.CrReviewRun {
+                cr_id: cr.id, rev_num: 1, head_sha: rev.commit_sha.clone(), base_sha: rev.base_sha.clone(),
+                head_ref: cr.head_branch.clone(), target_ref: cr.base_branch.clone(), request_key: "local-review",
+                trigger: "manual", requested_by: "local", state: "complete", verdict: "NEEDS_HUMAN", round_no: 1,
+            })?
+            assert test_body(http.call(.Get, root, browser)).contains("Record human review pass")
+            for auth in denied { assert http.call(.Post, "$root/review-override", auth, complete).status == 403 }
+            assert http.call(.Post, "$root/review-override", browser, complete).status == 303
+            assert http.call(.Post, "$root/review-override", browser, complete).status == 303
+            let pass = fs.list_review_runs(cr.id)?[0].clone()
+            assert pass.trigger == "human_complete" && pass.requested_by == "local" && forge_cr.review_gate(mut fs, repo, cr, 1)?.can_land
+        }
+        cfg.public_url = "http://localhost:18577"
+        provide { PortalApp(cfg.clone()) } {
+            let complete = "$subject&action=human_complete&reason=loopback"
+            assert http.call(.Post, "$root/review-override", "Origin: http://127.0.0.1:18577", complete).status == 303
+            assert http.call(.Post, "$root/review-override", "Origin: http://[::1]:18577", complete).status == 303
+            assert http.call(.Post, "$root/review-override", "Origin: http://127.0.0.1:18578", complete).status == 403
+            assert http.call(.Post, "$root/review-override", "Origin: http://evil.example:18577", complete).status == 403
+        }
+    }
+}
+
+test "CR review worker finds suppressed tests locally without exporting code" {
+    provide { std.sys.Host, netffi.RawNet, NoPortalRequests, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        let fs = forge.ForgeStore.open(cfg.db_path)?
+        defer fs.close()
+        let (repo, cr, rev) = review_fixture(mut fs, cfg, "policy", "it.skip('case')\n", "case.test.js")?
+        let now = 1700000000i64
+        provide { PortalApp(cfg.clone()) } {
+            assert test_reviewer_save("$TEST_REVIEWER_FORM&api_key=fixture-key").starts_with("ok|")
+            let .Some(settings) = load_reviewer(cfg) else { assert false; return }
+            assert !settings.cr_review_enabled
+            let trigger = http.call(.Post, "/repos/dev/policy/crs/1/review-trigger", settings_session("member"), "rev_num=1&head_sha=${rev.commit_sha}")
+            assert trigger.status == 303
+            assert run_review_worker_step(cfg, now)
+            let run = fs.list_review_runs(cr.id)?[0].clone()
+            assert run.verdict == "FAIL" && run.state == "complete" && run.round_no == 1
+            let finding = fs.list_review_findings(cr.id)?[0].clone()
+            assert finding.rule_id == "suppression" && finding.severity == "P1" && finding.origin_run_id == run.id
+            assert !forge_cr.review_gate(mut fs, repo, cr, 1)?.can_land
+        }
+    }
+}
+
+layer PortalCrTransport: netffi.Transport {
+    fn request(method: str, url: str, headers_nl: str, body: str, timeout_ms: u64) -> netffi.HttpReply fails { netffi.Error } {
+        assert method == "POST" && headers_nl.contains("Bearer fixture-key") && timeout_ms > 0
+        assert body.contains("H1") && body.contains("affected_test") && body.contains("first") && !body.contains("fixture-key")
+        if url.contains("timeout") { fail netffi.Error.Transport { code: 28, detail: "timeout" } }
+        let content = std.json.encode(r#"{"schema":1,"complete":true,"findings":[{"hunk":"H1","side":"new","start":1,"end":1,"severity":"P2","title":"Missing guard","rule":"validation","impact":"Bad input","reproduction":"Empty input","expected":"Reject"}]}"#)
+        netffi.HttpReply { status: 200, headers: "", body: "{\"choices\":[{\"message\":{\"content\":$content},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4}}" }
+    }
+}
+
+test "CR review worker reloads opt-in, maps hunk aliases and shares measured and uncertain spend" {
+    provide { std.sys.Host, netffi.RawNet, PortalCrTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        let fs = forge.ForgeStore.open(cfg.db_path)?
+        defer fs.close()
+        let (repo, cr, rev) = review_fixture(mut fs, cfg, "model", "first\n", "code.blood")?
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        let ci = ci_control.CiStore.open_and_migrate(ci_file(cfg, "ci_control.db"))?
+        defer ci.close()
+        let _ = ci.create_check(ci_control.CiCheck { repo_id: repo.id.clone(), name: "test", adapter: "blood", command: "blood test", lang_tier: 1 })?
+        let graph = ci_graph.GraphStore.open_and_migrate(ci_file(cfg, "ci_graph.db"))?
+        defer graph.close()
+        let _ = graph.upsert_node(ci_graph.GraphNode { repo_id: repo.id.clone(), adapter: "blood", name: "affected_test", file_path: "code.blood", kind: "test" })?
+        let subject = "rev_num=1&head_sha=${rev.commit_sha}"
+        let trigger = "/repos/dev/model/crs/1/review-trigger"
+        let form = "$TEST_REVIEWER_FORM&cr_review_enabled=1&api_key=fixture-key"
+        provide { PortalApp(cfg.clone()) } {
+            assert test_reviewer_save(form).starts_with("ok|")
+            assert test_body(http.call(.Get, "/ci/reviewer", SETTINGS_ADMIN)).contains("name=\"cr_review_enabled\" value=\"1\" checked")
+            assert http.call(.Post, trigger, settings_session("member"), subject).status == 303
+            assert run_review_worker_step(cfg, now)
+            let run = fs.list_review_runs(cr.id)?[0].clone()
+            assert run.verdict == "PASS" && run.round_no == 1 && !run.worker_nonce.is_empty()
+            let row = fs.list_review_findings(cr.id)?[0].clone()
+            assert row.title == "Missing guard" && row.origin_run_id == run.id
+            let anchor = fs.list_review_anchors(cr.id, 1)?[0].clone()
+            assert anchor.path == "code.blood" && anchor.match_kind == "exact" && anchor.start_line == 1
+            assert ci.sum_reviewer_spend_micros_since(0)? == 96
+            assert test_reviewer_save(form.replace("review.example", "timeout.example")).starts_with("ok|")
+            assert http.call(.Post, trigger, settings_session("member"), subject).status == 303
+            assert run_review_worker_step(cfg, now + 1)
+            assert fs.list_review_runs(cr.id)?[0].verdict == "NEEDS_HUMAN"
+            let held = ci.sum_reviewer_spend_micros_since(0)?
+            assert held > 96
+            assert test_reviewer_save(form.replace("daily_cap_usd=5", "daily_cap_usd=0.50")).starts_with("ok|")
+            let _ = ci.create_review(ci_control.CiReviewRecord { repo_id: repo.id.clone(), trigger_kind: "needs_spec_fix",
+                ref_id: "other", token_cost_micros: 500_000, created_at: now })?
+            assert http.call(.Post, trigger, settings_session("member"), subject).status == 303
+            assert run_review_worker_step(cfg, now + 2)
+            let latest = fs.list_review_runs(cr.id)?[0].clone()
+            assert latest.round_no == 3 && latest.verdict == "NEEDS_HUMAN" && latest.reason == "budget_exceeded"
+            assert ci.sum_reviewer_spend_micros_since(0)? == held + 500_000
+            let extra = forge_cr.schedule_review_run(mut fs, cr, rev, "review-v1", "deterministic_only", "member", "extra", now + 3)
+            assert extra.is_ok() && run_review_worker_step(cfg, now + 3)
+            let capped = fs.list_review_runs(cr.id)?[0].clone()
+            assert capped.state == "complete" && capped.reason == "round_limit" && capped.verdict == "NEEDS_HUMAN"
+            assert !run_review_worker_step(cfg, now + 4)
+            let root = "/repos/dev/model/crs/1"
+            let admin = "${settings_session("alex")}\r\nOrigin: https://ichor.example"
+            assert test_body(http.call(.Get, root, admin)).contains("Record human review pass")
+            let tree = fixture_git(repo, ["rev-parse", "work^{tree}"])?
+            let _ = fixture_commit(repo, "work", rev.commit_sha, tree, "empty push")?
+            let (updated, head) = forge_cr.upsert_cr(mut fs, repo, forge_cr.CrUpsertInput { repo_id: repo.id.clone(), head_branch: "work" })?
+            let page = test_body(http.call(.Get, root, admin))
+            assert page.contains("NEEDS HUMAN") && page.contains("Record human review pass")
+            assert !test_body(http.call(.Get, "$root?rev=1", admin)).contains("human_complete")
+            assert_form(page, "$root/review-override", ["action", "rev_num", "head_sha", "reason"])
+            assert page.contains("name=\"action\" value=\"human_complete\"") && page.contains("name=\"reason\" required")
+            let member = "${settings_session("member")}\r\nOrigin: https://ichor.example"
+            assert !test_body(http.call(.Get, root, member)).contains("human_complete")
+            let complete = "rev_num=2&head_sha=${head.commit_sha}&action=human_complete"
+            for auth in [member, "$SETTINGS_ADMIN\r\nOrigin: https://ichor.example", admin.replace("ichor.example", "other.example")] {
+                assert http.call(.Post, "$root/review-override", auth, "$complete&reason=verified").status == 403
+            }
+            assert http.call(.Post, "$root/review-override", admin, "$complete&reason=+").status == 400
+            let stale = http.call(.Post, "$root/review-override", admin, "$subject&action=human_complete&reason=verified")
+            assert test_payload(test_cookie(stale, "ichor_flash")).starts_with("err|") && !forge_cr.review_gate(mut fs, repo, updated, 2)?.can_land
+            assert http.call(.Post, "$root/review-override", admin, "$complete&reason=verified").status == 303
+            let pass = fs.list_review_runs(cr.id)?[0].clone()
+            assert pass.trigger == "human_complete" && pass.requested_by == "alex" && pass.head_sha == head.commit_sha
+            assert forge_cr.review_gate(mut fs, repo, updated, 2)?.can_land
+            assert !test_body(http.call(.Get, root, admin)).contains("human_complete")
+        }
+    }
+}
+
+test "repo pages show the sync status for the mapped local repository only" {
+    provide { std.sys.Host, netffi.RawNet, NoPortalRequests, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = settings_test_config(dir.path())?
+        let fs = forge.ForgeStore.open(cfg.db_path)?
+        defer fs.close()
+        let repo = forge.create_bare_repo(mut fs, cfg.forge_storage, "dev", "sync", "", "public", "main")?
+        let local = ichor_sync.SyncLocalStore.open_and_migrate(cfg.db_path)?
+        local.close()
+        let db = bsqlite.Database.open_rw(cfg.db_path)?
+        defer db.close()
+        let _ = db.exec("INSERT INTO sync_outbox VALUES('foreign','other','{}',1)")?
+        provide { PortalApp(cfg.clone()) } {
+            let root = "/repos/dev/sync"
+            assert test_body(http.call(.Get, root, SETTINGS_ADMIN)).contains("Only on this machine")
+            repo.sync_mode = "public_mirror"
+            fs.update_repo(repo)?
+            assert test_body(http.call(.Get, "$root?tab=settings", SETTINGS_ADMIN)).contains(">On ichor.run<")
+            let _ = db.exec_params("INSERT INTO sync_repository VALUES('remote',?,1,1,'')", [sync_text(repo.disk_path)])?
+            let _ = db.exec("INSERT INTO sync_outbox VALUES('pending','remote','{}',1)")?
+            assert test_body(http.call(.Get, root, SETTINGS_ADMIN)).contains("On ichor.run, update waiting")
+            assert !test_body(http.call(.Get, root)).contains("update waiting")
         }
     }
 }

@@ -36,6 +36,14 @@ priv fn catalog() -> Vec<Tool> {
             required: ["owner", "repo", "number"], optional: ["unresolved_only"] },
         Tool { name: "cr_review", description: "Submit an approve, changes_requested or comment verdict.", write: true,
             required: ["owner", "repo", "number", "state"], optional: ["rev_num", "summary", "label", "score_bps", "comments"] },
+        Tool { name: "cr_review_status", description: "Read review eligibility, blocking findings and automated rounds.",
+            required: ["owner", "repo", "number"], optional: ["rev_num"] },
+        Tool { name: "cr_review_findings", description: "List findings with original and current anchors and follow-up task IDs.",
+            required: ["owner", "repo", "number"], optional: ["rev_num", "severity", "state", "after_id", "limit"] },
+        Tool { name: "cr_review_resolve", description: "Record a finding decision. Agents can only claim a fix.", write: true,
+            required: ["owner", "repo", "number", "rev_num", "head_sha", "finding_id", "expected_version", "action", "reason"] },
+        Tool { name: "cr_review_trigger", description: "Queue or join review of the current head.", write: true,
+            required: ["owner", "repo", "number", "rev_num", "head_sha", "request_key"] },
         Tool { name: "check_status", description: "List check runs for a commit.", required: ["owner", "repo", "sha"] },
         Tool { name: "check_log", description: "Read the ANSI-free tail of a check log, defaulting to 150 lines.",
             required: ["owner", "repo", "check_id"], optional: ["tail_lines"] },
@@ -58,7 +66,13 @@ priv fn schema_property(key: str) -> str {
         "overlay_entries" => r#"{"type":"array","items":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string"},"description":"Relative path and file contents or existing Git blob ID."}}"#
         "repos" | "scopes" | "deleted_paths" => "{\"type\":\"array\",\"items\":{\"type\":\"string\"}}"
         "disable_github_actions" | "read_only" | "unresolved_only" => "{\"type\":\"boolean\"}"
-        "cr_number" | "number" | "check_id" | "rev_num" | "rev" | "stack_parent_number" => "{\"type\":\"integer\",\"minimum\":1}"
+        "cr_number" | "number" | "check_id" | "rev_num" | "rev" | "stack_parent_number" | "finding_id" | "expected_version" => "{\"type\":\"integer\",\"minimum\":1}"
+        "after_id" => r#"{"type":"integer","minimum":0}"#
+        "limit" => r#"{"type":"integer","minimum":1,"maximum":100,"default":50}"#
+        "severity" => r#"{"type":"string","enum":["P0","P1","P2","P3"]}"#
+        "action" => r#"{"type":"string","enum":["fixed","deferred","wont_fix","reopen"]}"#
+        "head_sha" => r#"{"type":"string","pattern":"^([0-9a-f]{40}|[0-9a-f]{64})$"}"#
+        "request_key" | "reason" => r#"{"type":"string","minLength":1}"#
         "comments" => "{\"type\":\"array\",\"items\":{\"type\":\"object\"}}"
         "base_rev" | "tail_lines" | "start_line" | "end_line" | "expires_at" => "{\"type\":\"integer\",\"minimum\":0}"
         "score_bps" => "{\"type\":\"integer\"}"
@@ -117,6 +131,7 @@ priv fn change_operation(mut s: forge.ForgeStore, who: Caller, repo: forge.Repo,
     number: i64, args: std.json.Value) -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } fails { forge.Error } {
     if tool == "cr_upsert" { return upsert_change(mut s, who, repo, args)? }
     let .Some(cr) = s.get_cr_by_number(repo.id, number)? else { return error(404, "change not found") }
+    if tool.starts_with("cr_review_") { return review_operation(mut s, who, repo, cr, tool, args)? }
     if tool == "ichor_flag_needs_spec_fix" {
         if !who.admin && !forge.branch_allowed(who.token, "refs/heads/${cr.head_branch}") { return error(403, "branch not granted") }
         return http.Response.json(200, forge_cr.flag_cr_needs_spec_fix(mut s, cr.id, actor_kind(who), actor(who), field_text(args, "reason"))?)
@@ -132,7 +147,7 @@ priv fn change_operation(mut s: forge.ForgeStore, who: Caller, repo: forge.Repo,
     if cr.state != "open" || rev != cr.current_rev { return error(409, "change is closed or revision is stale") }
     if tool == "cr_review" {
         let state = text_or(args, "state", field_text(args, "verdict_state"))
-        if state != "approve" && state != "changes_requested" && state != "comment" { return error(400, "invalid verdict") }
+        if state != "approve" && state != "changes_requested" && state != "request_changes" && state != "comment" { return error(400, "invalid verdict") }
         let comments: Vec<forge_cr.InlineCommentInput> = []
         if args.get_view("comments") is .Some(items) {
             comments = std.json.decode<Vec<forge_cr.InlineCommentInput>>(items.encode()) ?? return error(400, "invalid comments")
@@ -150,16 +165,33 @@ priv fn change_operation(mut s: forge.ForgeStore, who: Caller, repo: forge.Repo,
 
 priv fn change_tool(mut s: forge.ForgeStore, who: Caller, owner: str, name: str, tool: str,
     number: i64, args: std.json.Value) -> http.Response needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    if tool.starts_with("cr_review_") {
+        if owner.is_empty() || field_text(args, "repo").is_empty() || field_num(args, "number") < 1 { return error(400, "invalid_subject") }
+        if !who.admin && who.token.id == 0 { return review_error(403, "forbidden") }
+    }
     let scope = match tool {
+        "cr_review_status" | "cr_review_findings" => "cr:read"
+        "cr_review_resolve" | "cr_review_trigger" => if forge.scope_allowed(who.token, "cr:write") { "cr:write" } else { "cr:review" }
         "cr_diff" => "cr:read"
         "cr_upsert" | "ichor_flag_needs_spec_fix" => "cr:write"
         "cr_review" => "cr:review"
         "queue_enqueue" => "queue:write"
         _ => return error(400, "unknown change operation")
     }
-    let repo = access(mut s, who, owner, name, scope) catch { e => return e }
+    if tool.starts_with("cr_review_") && !who.admin && !forge.scope_allowed(who.token, scope) { return review_error(403, "forbidden") }
+    let repo = access(mut s, who, owner, name, scope) catch { e => {
+        if tool.starts_with("cr_review_") && e.status == 403 { return review_error(403, "forbidden") }
+        return e
+    } }
+    if tool.starts_with("cr_review_") && !who.admin && !forge.repo_allowed(who.token, repo.id) { return review_error(403, "forbidden") }
     change_operation(mut s, who, repo, tool, number, args) catch {
-        forge.Error.Invalid { detail } => error(400, detail)
+        forge.Error.Invalid { detail } => {
+            if detail == "forbidden" { return review_error(403, detail) }
+            if detail == "stale_head" || detail == "stale_finding" || detail == "round_limit" {
+                return review_conflict(mut s, repo, number, field_num(args, "finding_id"), detail) ?? review_error(409, detail)
+            }
+            error(400, detail)
+        }
         forge.Error.Git { .. } => error(422, "invalid branch or revision")
         forge.Error.Db { .. } | forge.Error.Io { .. } => error(500, "change operation failed")
     }
@@ -434,4 +466,97 @@ priv fn verify_tool(mut s: forge.ForgeStore, cfg: McpConfig, who: Caller, tool: 
     std.sys.Fs.make_dir_all(cfg.storage.logs_dir) ?? return error(500, "cannot create verification directory")
     std.sys.Fs.write_atomic(file, std.json.encode(records)) ?? return error(500, "cannot save verification queue")
     json(200, move reply)
+}
+
+priv fn review_error(code: u16, reason: str) -> http.Response {
+    json(code, "{\"error\":${std.json.encode(reason)}}")
+}
+
+priv fn review_conflict(mut s: forge.ForgeStore, repo: forge.Repo, number: i64, finding_id: i64, reason: str)
+    -> http.Response needs { std.sys.Fs } fails { forge.Error } {
+    let .Some(cr) = s.get_cr_by_number(repo.id, number)? else { return review_error(409, reason) }
+    let .Some(rev) = s.get_revision(cr.id, cr.current_rev)? else { return review_error(409, reason) }
+    let extra = ""
+    if reason == "stale_finding" && s.get_review_finding(finding_id)? is .Some(f) && f.cr_id == cr.id {
+        extra = ",\"finding_id\":$finding_id,\"version\":${f.version}"
+    }
+    if reason == "round_limit" {
+        let url = "/repos/${repo.owner}/${repo.name}/crs/$number"
+        extra = ",\"max_rounds\":${forge_cr.MAX_AUTOMATED_ROUNDS},\"review_url\":${std.json.encode(url)}"
+    }
+    json(409, "{\"error\":${std.json.encode(reason)},\"rev_num\":${rev.rev_num},\"head_sha\":${std.json.encode(rev.commit_sha)}$extra}")
+}
+
+priv fn review_findings_page(mut s: forge.ForgeStore, cr: forge.ChangeRequest, rev: forge.CrRevision, args: std.json.Value)
+    -> http.Response needs { std.sys.Fs } fails { forge.Error } {
+    let after = field_num(args, "after_id")
+    let limit = if args.get_view("limit").is_some() { field_num(args, "limit") } else { 50 }
+    let severity = field_text(args, "severity")
+    let state = field_text(args, "state")
+    if after < 0 || limit < 1 || limit > 100 { return review_error(400, "invalid_page") }
+    if args.get_view("after_id") is .Some(value) && value.as_i64().is_none() { return review_error(400, "invalid_page") }
+    if args.get_view("severity").is_some() && severity != "P0" && severity != "P1" && severity != "P2" && severity != "P3" {
+        return review_error(400, "invalid_severity")
+    }
+    if args.get_view("state").is_some() && state != "open" && state != "fixed" && state != "verified_fixed" &&
+        state != "deferred" && state != "wont_fix" { return review_error(400, "invalid_state") }
+    let findings = s.list_review_findings(cr.id)?
+    findings.sort_by { a, b => a.id.cmp(b.id) }
+    let items: Vec<str> = []
+    let cursor: i64 = 0
+    let last: i64 = 0
+    for f in findings {
+        if f.id <= after || f.origin_rev > rev.rev_num || (!severity.is_empty() && f.severity != severity) ||
+            (!state.is_empty() && f.state != state) { continue }
+        if items.len().to_i64() == limit {
+            cursor = last
+            break
+        }
+        let origin = s.get_review_anchor(f.id, f.origin_rev)?
+        let current = s.get_review_anchor(f.id, rev.rev_num)?
+        let task = s.get_review_task(f.id)? ?? forge.CrReviewTask {}
+        let encoded = std.json.encode(f)
+        let row = encoded[0..encoded.len() - 1].clone()
+        row.push(",\"origin_anchor\":${std.json.encode(origin)},\"current_anchor\":${std.json.encode(current)},\"task_id\":${task.id}}")
+        items.push(row)
+        last = f.id
+    }
+    json(200, "{\"cr_id\":${cr.id},\"rev_num\":${rev.rev_num},\"head_sha\":${std.json.encode(rev.commit_sha)},\"findings\":[${std.text.join(items, ",")}],\"next_cursor\":$cursor}")
+}
+
+priv fn review_operation(mut s: forge.ForgeStore, who: Caller, repo: forge.Repo, cr: forge.ChangeRequest,
+    tool: str, args: std.json.Value) -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { forge.Error } {
+    let read = tool == "cr_review_status" || tool == "cr_review_findings"
+    let number = if read && args.get_view("rev_num").is_none() { cr.current_rev } else { field_num(args, "rev_num") }
+    if !read && !who.admin && !forge.branch_allowed(who.token, "refs/heads/${cr.head_branch}") { return review_error(403, "forbidden") }
+    if number < 1 { return review_error(400, "invalid_revision") }
+    if !read && (number != cr.current_rev || cr.state != "open") { fail forge.Error.Invalid { detail: "stale_head" } }
+    let .Some(rev) = s.get_revision(cr.id, number)? else { return review_error(404, "revision_not_found") }
+    if tool == "cr_review_status" { return http.Response.json(200, forge_cr.review_gate(mut s, repo, cr, number)?) }
+    if tool == "cr_review_findings" { return review_findings_page(mut s, cr, rev, args)? }
+    if field_text(args, "head_sha") != rev.commit_sha { fail forge.Error.Invalid { detail: "stale_head" } }
+    let principal = if who.admin { "admin" } else { "token:${who.token.id}" }
+    if tool == "cr_review_trigger" {
+        let key = field_text(args, "request_key")
+        if key.trim().is_empty() { return review_error(400, "invalid_request_key") }
+        let (run, joined) = match forge_cr.schedule_review_run(mut s, cr, rev, "review-v1", "manual", principal, key, now_seconds()) {
+            .Ok(result) => result
+            .Err(e) => fail e
+        }
+        return json(200, "{\"run_id\":${run.id},\"joined\":$joined,\"round_no\":${run.round_no},\"max_rounds\":${forge_cr.MAX_AUTOMATED_ROUNDS},\"state\":${std.json.encode(run.state)}}")
+    }
+    let id = field_num(args, "finding_id")
+    let version = field_num(args, "expected_version")
+    let action = field_text(args, "action")
+    let reason = field_text(args, "reason")
+    let agent = actor_kind(who) == "agent"
+    let can_review = who.admin || forge.scope_allowed(who.token, "cr:review")
+    if action == "verified_fixed" || (action != "fixed" && (agent || !can_review)) { return review_error(403, "forbidden") }
+    if id < 1 || version < 1 || reason.trim().is_empty() { return review_error(400, "invalid_resolution") }
+    let (f, audit) = match forge_cr.transition_review_finding(mut s, cr, rev, id, version, action, principal, agent, false, can_review, reason, now_seconds()) {
+        .Ok(result) => result
+        .Err(e) => fail e
+    }
+    let gate = forge_cr.review_gate(mut s, repo, cr, number)?
+    json(200, "{\"finding\":${std.json.encode(f)},\"audit_id\":$audit,\"gate\":${std.json.encode(gate)}}")
 }

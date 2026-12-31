@@ -77,13 +77,11 @@ const HUB_CSS: str = """
 .take .duo{display:grid;grid-template-columns:1.35fr 1fr;gap:var(--s2)}.take .btn{width:100%;min-height:42px}.take>p{margin:10px 0 18px;font-size:12.5px;color:var(--dim)}
 .ways .seg{margin-bottom:var(--s2)}.ways .way{display:none}.ways:has(#way-ichor:checked) .w1,.ways:has(#way-git:checked) .w2{display:block}.ways .way p{margin-top:6px;font-size:12.5px;color:var(--dim)}
 .hub .cols{margin-top:0}.tip{display:flex;flex-wrap:wrap;align-items:center;gap:2px 12px;padding:10px 16px;border-bottom:1px solid var(--line);font-size:13px}.tip b{font-weight:550;flex:1 1 240px;min-width:0;overflow-wrap:anywhere}
-.log2,.tip span{min-width:0}.log2 li{position:relative;padding:0 0 16px 22px}.log2 li::before{content:"";position:absolute;left:0;top:5px;width:9px;height:9px;border-radius:50%;background:var(--bg);box-shadow:inset 0 0 0 2px var(--gf)}.log2 li:not(:last-child)::after{content:"";position:absolute;left:4px;top:17px;bottom:-2px;width:1px;background:var(--ctl)}.log2 li:last-child{padding:0 0 0 22px}.log2 b{display:block;font-weight:550;line-height:1.35;overflow-wrap:anywhere}.log2 span{font-size:12.5px;color:var(--dim)}.log2 .st{display:flex;margin-top:2px}
-.crumb{display:flex;flex-wrap:wrap;align-items:center;gap:2px 6px;min-width:0;overflow-wrap:anywhere}.crumb a{text-decoration:none;color:var(--gold-ink)}.crumb a:hover{text-decoration:underline}
+.log2,.tip span{min-width:0}.log2 li{position:relative;padding:0 0 16px 22px}.log2 li::before{content:"";position:absolute;left:0;top:5px;width:9px;height:9px;border-radius:50%;background:var(--bg);box-shadow:inset 0 0 0 2px var(--gf)}.log2 li:not(:last-child)::after{content:"";position:absolute;left:4px;top:17px;bottom:-2px;width:1px;background:var(--ctl)}.log2 li:last-child{padding:0 0 0 22px}.log2 b,.log2 strong{display:block;font-weight:550;line-height:1.35;overflow-wrap:anywhere}.log2 span{font-size:12.5px;color:var(--dim)}.log2 .st{display:flex;margin-top:2px}
 .cp{display:none;float:right;margin-left:12px;padding:0 8px;border-radius:4px;background:var(--gold);color:var(--on-gold);font:600 12.5px/20px var(--sans);text-decoration:none;user-select:none;-webkit-user-select:none}tr:target .cp{display:block}
-.md{font-size:15px;line-height:1.6;overflow-wrap:anywhere}.md>*+*{margin-top:14px}.md h2{font-size:22px;letter-spacing:-.015em}.md h3{font-size:17px}.md *+h2,.md *+h3{margin-top:26px}.md li{margin-left:20px;list-style:disc}.md ol li{list-style:decimal}.md li+li{margin-top:4px}.md code{font:13px var(--mono);background:var(--well);border:1px solid var(--line);border-radius:4px;padding:1px 5px}.md pre code{border:0;padding:0;background:none}.md a{color:var(--gold-ink)}
 .hub footer{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:4px 20px;padding:18px var(--s6) 28px;border-top:1px solid var(--line);color:var(--dim);font-size:13px}.hub footer a{padding-block:12px}
 @container page (max-width:930px){.about{grid-template-columns:minmax(0,1fr)}.hub .side{grid-template-columns:minmax(0,1fr);grid-row:auto}}
-@media (max-width:759px){.hub footer{padding-inline:var(--s4)}.hub .seg label{min-height:40px}.crumb a{padding-block:10px}.take .btn{padding:0 8px}.log2 b{font-size:15px}}
+@media (max-width:759px){.hub footer{padding-inline:var(--s4)}.hub .seg label{min-height:40px}.take .btn{padding:0 8px}.log2 b{font-size:15px}}
 """
 
 /// The gold heart, 620 px wide on black, as AVIF. The page draws it with `mix-blend-mode:screen`.
@@ -283,55 +281,12 @@ pub fn render_ichor_hero_page(stats: HubHeroStats, featured: Vec<HubRepoCard>) -
 /// Forking posts to `/hub/<owner>/<repo>/fork`; everything else on the page only reads.
 pub fn render_hub_repo_page(repo: HubRepoPageView) -> str {
     let r = repo
-    let slug = "${url_part(r.owner, false)}/${url_part(r.name, false)}"
+    let slug = hub_slug(r)
     let here = "/$slug?ref=${url_part(r.current_ref, false)}"
     let b = std.bytes.Bytes.with_capacity(98_304)
-    b.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\"><title>")
-    escape_into(mut b, "${r.owner}/${r.name}")
-    b.push_str(" - ichor.run</title><meta name=\"description\" content=\"")
-    escape_into(mut b, if r.description.is_empty() { "A public repo on ichor.run." } else { r.description })
-    b.push_str("\">")
-    b.push_str(ICON)
-    b.push_str("<style>")
-    b.push_str(TOKENS)
-    b.push_str(CSS)
-    b.push_str(HUB_CSS)
-    b.push_str("</style></head><body><a class=\"skip\" href=\"#main\">Skip to content</a><div class=\"hub\"><header class=\"bar\"><a class=\"brand\" href=\"/\" aria-label=\"ichor.run\"><svg class=\"mark\" viewBox=\"0 0 32 42\" fill=\"url(#m1)\" aria-hidden=\"true\"><defs><linearGradient id=\"m1\" x2=\".88\" y2=\"1\">")
-    b.push_str(FLAME_STOPS)
-    b.push_str(FLAME)
-    b.push_str(WORDMARK)
-    b.push_str("</a><a class=\"btn push\" href=\"/account\">Account</a><a class=\"btn\" href=\"/#main\">Get Ichor</a></header><main id=\"main\"><div class=\"about\"><div><h1><span>")
-    escape_into(mut b, r.owner)
-    b.push_str(" /</span>")
-    escape_into(mut b, r.name)
-    b.push_str("</h1>")
-    if !r.description.is_empty() {
-        b.push_str("<p class=\"txt\">")
-        escape_into(mut b, r.description)
-        b.push_str("</p>")
-    }
-    if r.live {
-        status(mut b, "ok", "${live_text(r.host_kind)}, ${up_text(r.up_days)}")
-    } else {
-        status(mut b, "off", synced_text(r.synced_ago))
-    }
-    b.push_str("<p class=\"facts\">")
-    if !r.forked_from.is_empty() {
-        b.push_str("<span>Forked from <a href=\"/${url_part(r.forked_from, true)}\">")
-        escape_into(mut b, r.forked_from)
-        b.push_str("</a></span>")
-    }
-    b.push_str("<span><b>${grouped(nat(r.forks))}</b> ${noun(r.forks, "fork", "forks")}</span>")
-    if r.size_bytes > 0 { b.push_str("<span><b>${core.format_bytes(nat(r.size_bytes))}</b></span>") }
-    if !r.license.is_empty() {
-        b.push_str("<span>")
-        escape_into(mut b, r.license)
-        b.push_str("</span>")
-    }
-    b.push_str("</p></div><div class=\"take\"><div class=\"duo\"><form method=\"post\" action=\"/hub/$slug/fork\"><button class=\"btn main\">Fork to my Ichor</button></form><a class=\"btn\" href=\"ichor://open/$slug\">Open in Ichor</a></div><p>Works from a phone: your Mac picks the fork up when it wakes. On that Mac now? <a href=\"ichor://fork/$slug\">Fork in the app</a>. Checks stay off until you allow them.</p>")
-    b.push_str("<div class=\"ways\"><div class=\"seg\" role=\"radiogroup\" aria-label=\"How to clone\"><label><input type=\"radio\" name=\"way\" id=\"way-ichor\" checked>Clone with Ichor</label><label><input type=\"radio\" name=\"way\" id=\"way-git\">Plain Git</label></div><div class=\"way w1\"><code class=\"clone\" tabindex=\"0\" aria-label=\"Clone with Ichor\">ichor clone $slug</code><p>Recommended. It goes through your own Ichor, so you can push to your copy.</p></div><div class=\"way w2\"><code class=\"clone\" tabindex=\"0\" aria-label=\"Read-only Git clone\">git clone ")
-    escape_into(mut b, r.base_url)
-    b.push_str("/$slug.git</code><p>Read-only. For package managers and cloud agents.</p></div></div></div></div><div class=\"cols\"><div>")
+    open_hub(mut b, r, "", false, false)
+    hub_about(mut b, r)
+    b.push_str("<div class=\"cols\"><div>")
     hub_code(mut b, r, slug, here)
     b.push_str("</div><aside class=\"side\" aria-label=\"History\"><section><h2>Recent commits</h2>")
     if r.commits.is_empty() {
@@ -351,8 +306,79 @@ pub fn render_hub_repo_page(repo: HubRepoPageView) -> str {
         }
         b.push_str("</ol>")
     }
-    b.push_str("</section></aside></div></main><footer><span>Served by ichor.run. Checks run on the owner's own machine.</span><a href=\"https://github.com/Ichor-run/ichor\">Ichor is open source</a></footer></div>")
+    b.push_str("</section></aside></div>")
+    close_hub(mut b)
+}
+
+priv fn hub_slug(r: HubRepoPageView) -> str { "${url_part(r.owner, false)}/${url_part(r.name, false)}" }
+
+/// Everything up to the start of `main`. `page` goes before the repo in the title. `night` pins the
+/// dark look and `serif` loads the display face, which only the top of a repo uses.
+priv fn open_hub(mut b: std.bytes.Bytes, r: HubRepoPageView, page: str, night: bool, serif: bool) {
+    b.push_str("<!doctype html><html lang=\"en\"${if night { " data-theme=\"dark\"" } else { "" }}><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\"><title>")
+    if !page.is_empty() { escape_into(mut b, "$page - ") }
+    escape_into(mut b, "${r.owner}/${r.name}")
+    b.push_str(" - ichor.run</title><meta name=\"description\" content=\"")
+    escape_into(mut b, if r.description.is_empty() { "A public repo on ichor.run." } else { r.description })
+    b.push_str("\">")
+    b.push_str(ICON)
+    b.push_str("<style>")
+    if serif { hero_font(mut b, "normal", SERIF) }
+    b.push_str(TOKENS)
+    b.push_str(CSS)
+    b.push_str(BROWSE_CSS)
+    b.push_str(HUB_CSS)
+    b.push_str("</style></head><body${if night { " class=\"night\"" } else { "" }}><a class=\"skip\" href=\"#main\">Skip to content</a><div class=\"hub\"><header class=\"bar\"><a class=\"brand\" href=\"/\" aria-label=\"ichor.run\"><svg class=\"mark\" viewBox=\"0 0 32 42\" fill=\"url(#m1)\" aria-hidden=\"true\"><defs><linearGradient id=\"m1\" x2=\".88\" y2=\"1\">")
+    b.push_str(FLAME_STOPS)
+    b.push_str(FLAME)
+    b.push_str(WORDMARK)
+    b.push_str("</a><a class=\"btn push\" href=\"/account\">Account</a><a class=\"btn\" href=\"/#main\">Get Ichor</a></header><main id=\"main\">")
+}
+
+priv fn close_hub(mut b: std.bytes.Bytes) -> str {
+    b.push_str("</main><footer><span>Served by ichor.run. Checks run on the owner's own machine.</span><a href=\"https://github.com/Ichor-run/ichor\">Ichor is open source</a></footer></div>")
     close_page(mut b)
+}
+
+priv fn hub_status(mut b: std.bytes.Bytes, r: HubRepoPageView) {
+    if r.live {
+        status(mut b, "ok", "${live_text(r.host_kind)}, ${up_text(r.up_days)}")
+    } else {
+        status(mut b, "off", synced_text(r.synced_ago))
+    }
+}
+
+/// What the repo is, and how to fork, open or clone it.
+priv fn hub_about(mut b: std.bytes.Bytes, r: HubRepoPageView) {
+    let slug = hub_slug(r)
+    b.push_str("<div class=\"about\"><div><h1><span>")
+    escape_into(mut b, r.owner)
+    b.push_str(" /</span>")
+    escape_into(mut b, r.name)
+    b.push_str("</h1>")
+    if !r.description.is_empty() {
+        b.push_str("<p class=\"txt\">")
+        escape_into(mut b, r.description)
+        b.push_str("</p>")
+    }
+    hub_status(mut b, r)
+    b.push_str("<p class=\"facts\">")
+    if !r.forked_from.is_empty() {
+        b.push_str("<span>Forked from <a href=\"/${url_part(r.forked_from, true)}\">")
+        escape_into(mut b, r.forked_from)
+        b.push_str("</a></span>")
+    }
+    b.push_str("<span><b>${grouped(nat(r.forks))}</b> ${noun(r.forks, "fork", "forks")}</span>")
+    if r.size_bytes > 0 { b.push_str("<span><b>${core.format_bytes(nat(r.size_bytes))}</b></span>") }
+    if !r.license.is_empty() {
+        b.push_str("<span>")
+        escape_into(mut b, r.license)
+        b.push_str("</span>")
+    }
+    b.push_str("</p></div><div class=\"take\"><div class=\"duo\"><form method=\"post\" action=\"/hub/$slug/fork\"><button class=\"btn main\">Fork to my Ichor</button></form><a class=\"btn\" href=\"ichor://open/$slug\">Open in Ichor</a></div><p>Works from a phone: your Mac picks the fork up when it wakes. On that Mac now? <a href=\"ichor://fork/$slug\">Fork in the app</a>. Checks stay off until you allow them.</p>")
+    b.push_str("<div class=\"ways\"><div class=\"seg\" role=\"radiogroup\" aria-label=\"How to clone\"><label><input type=\"radio\" name=\"way\" id=\"way-ichor\" checked>Clone with Ichor</label><label><input type=\"radio\" name=\"way\" id=\"way-git\">Plain Git</label></div><div class=\"way w1\"><code class=\"clone\" tabindex=\"0\" aria-label=\"Clone with Ichor\">ichor clone $slug</code><p>Recommended. It goes through your own Ichor, so you can push to your copy.</p></div><div class=\"way w2\"><code class=\"clone\" tabindex=\"0\" aria-label=\"Read-only Git clone\">git clone ")
+    escape_into(mut b, r.base_url)
+    b.push_str("/$slug.git</code><p>Read-only. For package managers and cloud agents.</p></div></div></div></div>")
 }
 
 /// The shared look, then the page's own rules.
@@ -487,112 +513,7 @@ priv fn hub_code(mut b: std.bytes.Bytes, r: HubRepoPageView, slug: str, here: st
     b.push_str("</tbody></table></div>")
     if !r.readme_text.is_empty() {
         b.push_str("<section aria-label=\"Readme\"><div class=\"panel pad md\">")
-        markdown_into(mut b, r.readme_text)
+        render_markdown_into(mut b, r.readme_text, BrowsePlace { hub: true, base: "/$slug", repo_name: r.name.clone(), git_ref: r.current_ref.clone(), path: r.current_path.clone() })
         b.push_str("</div></section>")
     }
-}
-
-/// Headings, lists, fenced code and paragraphs. Everything else, raw HTML included, is shown as text.
-priv fn markdown_into(mut b: std.bytes.Bytes, text: str) {
-    let open: str = ""
-    for raw in text.lines() {
-        if open == "pre" {
-            if raw.starts_with("```") {
-                b.push_str("</code></pre>")
-                open = ""
-            } else {
-                escape_into(mut b, raw)
-                b.push_str("\n")
-            }
-            continue
-        }
-        let line = raw.trim()
-        let level: u64 = 0
-        while level < line.len() && line.byte(level) == '#' { level += 1 }
-        let digits: u64 = 0
-        while digits < line.len() && line.byte(digits) >= '0' && line.byte(digits) <= '9' { digits += 1 }
-        let kind = if line.starts_with("```") { "pre" } else if line.is_empty() { "" } else if level > 0 && level < 7 && line[level..line.len()].starts_with(" ") { "h" } else if line.starts_with("- ") || line.starts_with("* ") { "ul" } else if digits > 0 && line[digits..line.len()].starts_with(". ") { "ol" } else { "p" }
-        if !open.is_empty() && open != kind {
-            b.push_str("</$open>")
-            open = ""
-        }
-        match kind {
-            "" => {}
-            "pre" => {
-                b.push_str("<pre tabindex=\"0\"><code>")
-                open = "pre"
-            }
-            "h" => {
-                let tag = if level == 1 { "h2" } else { "h3" }
-                b.push_str("<$tag>")
-                markdown_line(mut b, line[level + 1..line.len()].trim())
-                b.push_str("</$tag>")
-            }
-            "p" => {
-                b.push_str(if open == "p" { " " } else { "<p>" })
-                markdown_line(mut b, line)
-                open = "p"
-            }
-            _ => {
-                if open.is_empty() { b.push_str("<$kind>") }
-                b.push_str("<li>")
-                markdown_line(mut b, line[if kind == "ul" { 2 } else { digits + 2 }..line.len()])
-                b.push_str("</li>")
-                open = kind.clone()
-            }
-        }
-    }
-    if open == "pre" { b.push_str("</code></pre>") } else if !open.is_empty() { b.push_str("</$open>") }
-}
-
-/// Code spans, bold and web links inside one line. An image becomes its description.
-priv fn markdown_line(mut b: std.bytes.Bytes, s: str) {
-    let end = s.len()
-    let i: u64 = 0
-    let from: u64 = 0
-    while i < end {
-        let c = s.byte(i)
-        if c == '`' {
-            if std.text.find_sub_in(s, i + 1, end, "`") is .Some(close) {
-                escape_into(mut b, s[from..i])
-                b.push_str("<code>")
-                escape_into(mut b, s[i + 1..close])
-                b.push_str("</code>")
-                i = close + 1
-                from = i
-                continue
-            }
-        } else if c == '*' && i + 2 < end && s.byte(i + 1) == '*' {
-            if std.text.find_sub_in(s, i + 2, end, "**") is .Some(close) {
-                escape_into(mut b, s[from..i])
-                b.push_str("<b>")
-                escape_into(mut b, s[i + 2..close])
-                b.push_str("</b>")
-                i = close + 2
-                from = i
-                continue
-            }
-        } else if c == '[' {
-            if std.text.find_sub_in(s, i, end, "](") is .Some(mid) {
-                if std.text.find_sub_in(s, mid, end, ")") is .Some(close) {
-                    let url = s[mid + 2..close].trim()
-                    let image = i > from && s.byte(i - 1) == '!'
-                    escape_into(mut b, s[from..if image { i - 1 } else { i }])
-                    let web = !image && (url.starts_with("https://") || url.starts_with("http://"))
-                    if web {
-                        b.push_str("<a rel=\"nofollow noopener noreferrer\" href=\"")
-                        escape_into(mut b, url)
-                        b.push_str("\">")
-                    }
-                    escape_into(mut b, s[i + 1..mid])
-                    if web { b.push_str("</a>") }
-                    i = close + 1
-                    from = i
-                    continue
-                }
-            }
-        }
-        i += 1
-    }
-    escape_into(mut b, s[from..end])
 }

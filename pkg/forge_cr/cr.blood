@@ -99,6 +99,9 @@ pub fn upsert_cr(mut store: forge.ForgeStore, repo: forge.Repo, inp: CrUpsertInp
         author_kind: inp.author_kind.clone(), author_label: inp.author_label.clone(),
         author_token_id: inp.author_token_id, agent_run_id: inp.agent_run_id.clone(), created_at: now,
     }
+    let old_head = cr.head_branch.clone()
+    let old_target = cr.base_branch.clone()
+    let old_parent = cr.stack_parent_id
     cr.title = inp.title.clone()
     cr.body = inp.body.clone()
     cr.head_branch = inp.head_branch.clone()
@@ -109,7 +112,7 @@ pub fn upsert_cr(mut store: forge.ForgeStore, repo: forge.Repo, inp: CrUpsertInp
         cr.id = store.create_cr(cr)?
     } else {
         let prev = revision(mut store, cr.id, cr.current_rev)?
-        if prev.commit_sha == sha {
+        if prev.commit_sha == sha && old_head == cr.head_branch && old_target == cr.base_branch && old_parent == cr.stack_parent_id {
             store.update_cr(cr)?
             store.commit()?
             return (cr, prev)
@@ -120,6 +123,17 @@ pub fn upsert_cr(mut store: forge.ForgeStore, repo: forge.Repo, inp: CrUpsertInp
     }
     let rev = new_revision(repo, cr, tip)?
     rev.id = store.create_revision(rev)?
+    if rev.rev_num > 1 {
+        retire_active(mut store, cr, rev, "new revision", now)?
+        let findings = store.list_review_findings(cr.id)?
+        if !findings.is_empty() {
+            let diff = compute_cr_diff(mut store, repo, cr.id, rev.rev_num, 0, "") catch {
+                forge.Error.Git { .. } => StructuredDiff { from_sha: rev.base_sha.clone(), to_sha: rev.commit_sha.clone(), files: [], raw_unified: "" }
+                _ => ?
+            }
+            let _ = reanchor_current(mut store, repo, cr, rev, diff, findings, now)?
+        }
+    }
     store.commit()?
     (cr, rev)
 }
@@ -128,8 +142,13 @@ pub fn submit_atomic_review(mut store: forge.ForgeStore, cr_id: i64, inp: Atomic
     store.begin()?
     errdefer { let _ = try store.rollback() }
     let now = now_seconds()
+    if inp.verdict_state == "approve" && inp.actor_kind == "agent" { fail forge.Error.Invalid { detail: "forbidden" } }
+    if inp.verdict_state == "approve" && inp.author_token_id != 0 {
+        let .Some(token) = store.get_token(inp.author_token_id)? else { fail forge.Error.Invalid { detail: "forbidden" } }
+        if token.kind == "agent" { fail forge.Error.Invalid { detail: "forbidden" } }
+    }
     let verdict = forge.CrVerdict {
-        cr_id, rev_num: inp.rev_num, state: inp.verdict_state.clone(), label: inp.label.clone(),
+        cr_id, rev_num: inp.rev_num, state: if inp.verdict_state == "request_changes" { "changes_requested" } else { inp.verdict_state.clone() }, label: inp.label.clone(),
         score_bps: inp.score_bps, actor_kind: inp.actor_kind.clone(), actor_label: inp.actor_label.clone(),
         author_token_id: inp.author_token_id, summary: inp.body.clone(), created_at: now,
     }

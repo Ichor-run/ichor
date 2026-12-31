@@ -495,3 +495,111 @@ test "api key is redacted from http error responses" {
         assert ws_res.raw_error.contains("[REDACTED]")
     }
 }
+
+priv fn cr_input() -> CrReviewPromptInput {
+    CrReviewPromptInput {
+        repo_slug: "example/project", cr_number: 5, rev_num: 2, head_sha: "1111111111111111111111111111111111111111",
+        hunks: [CrReviewHunkInput { alias: "H1", path: "save.blood", header: "@@ -4,1 +4,1 @@", content: "+save(value)" }],
+        impacted_tests: ["save_empty"], policy_notes: ["Keep old values"],
+    }
+}
+
+priv fn cr_config() -> ReviewerConfig {
+    ReviewerConfig {
+        enabled: true, cr_review_enabled: true, endpoint_url: "https://review.example", api_key: "fixture-key",
+        timeout_ms: 9123, model: r#"{"schema":1,"complete":true,"findings":[{"hunk":"H1","side":"new","start":4,"end":4,"severity":"P1","title":"Empty save"}]}"#,
+    }
+}
+
+layer CrTransport: netffi.Transport {
+    fn request(method: str, url: str, headers_nl: str, body: str, timeout_ms: u64) -> netffi.HttpReply fails { netffi.Error } {
+        if method != "POST" || timeout_ms != 9123 || !headers_nl.contains("fixture-key") || body.len() > 32768 ||
+            !body.contains("save_empty") || !body.contains("H1") || !body.contains("1024") || body.contains("fixture-key") ||
+            body.contains("private-value") || (url.contains("redaction") && !body.contains("[REDACTED]")) {
+            return netffi.HttpReply { status: 400, body: "invalid request", headers: "" }
+        }
+        let bytes = std.bytes.of_str(body)
+        let root = std.json.Cursor.new(bytes.view_of())
+        let content = std.json.encode(root.str_or("model", "") ?? "")
+        if url.ends_with("/v1/messages") {
+            return netffi.HttpReply { status: 200, headers: "",
+                body: "{\"content\":[{\"type\":\"text\",\"text\":$content}],\"usage\":{\"input_tokens\":25,\"output_tokens\":7}}" }
+        }
+        let stop = if url.contains("truncated") { "length" } else { "stop" }
+        let usage = if url.contains("no-usage") { "{}" } else { "{\"prompt_tokens\":12,\"completion_tokens\":4}" }
+        netffi.HttpReply { status: 200, headers: "",
+            body: "{\"choices\":[{\"message\":{\"content\":$content},\"finish_reason\":\"$stop\"}],\"usage\":$usage}" }
+    }
+}
+
+test "CR opt-in defaults off for existing settings and rejects large envelopes before transport" {
+    provide { PanicIfCalledTransport } {
+        let old = std.json.decode<ReviewerConfig>(r#"{"enabled":true}"#)?
+        assert !old.cr_review_enabled && !ReviewerConfig {}.cr_review_enabled
+        let cfg = cr_config()
+        cfg.cr_review_enabled = false
+        let off = invoke_cr_reviewer(cfg, cr_input())
+        assert !off.ok && !off.complete && off.error.contains("disabled")
+        cfg.cr_review_enabled = true
+        let input = cr_input()
+        for _ in 0..4096 { input.hunks[0].content.push("abcdefgh") }
+        let large = invoke_cr_reviewer(cfg, input)
+        assert !large.ok && !large.complete && large.error.contains("32 KiB")
+        cfg.per_review_cap_usd_micros = 1
+        assert invoke_cr_reviewer(cfg, cr_input()).error.contains("budget")
+    }
+}
+
+test "CR parses a typed finding and measured usage on both providers" {
+    provide { CrTransport } {
+        let cfg = cr_config()
+        let result = invoke_cr_reviewer(cfg, cr_input())
+        assert result.ok && result.complete && result.findings.len() == 1
+        assert result.findings[0].hunk == "H1" && result.findings[0].title == "Empty save"
+        assert result.input_tokens == 12 && result.output_tokens == 4 && result.cost_micros == 96
+        cfg.provider = "anthropic"
+        cfg.model = r#"{"schema":1,"complete":true,"findings":[]}"#
+        let other = invoke_cr_reviewer(cfg, cr_input())
+        assert other.ok && other.complete && other.findings.is_empty()
+        assert other.input_tokens == 25 && other.output_tokens == 7 && other.cost_micros == 180
+    }
+}
+
+test "CR rejects malformed, truncated or invented findings without losing the usage receipt" {
+    provide { CrTransport } {
+        let cfg = cr_config()
+        let valid = cfg.model.clone()
+        for invalid in ["{", "null", "$valid trailing", r#"{"schema":1,"complete":true}"#,
+            r#"{"schema":1,"complete":true,"findings":null}"#, r#"{"schema":1,"complete":true,"findings":{}}"#,
+            r#"{"schema":1,"complete":true,"findings":[null]}"#, valid.replace("}]", "},{\"hunk\":\"H8\"}]"),
+            valid.replace("true", "false"), valid.replace("schema\":1", "schema\":2"),
+            valid.replace("H1", "H2"), valid.replace("new", "both"), valid.replace("P1", "P4"),
+            valid.replace("Empty save", "  "), valid.replace("start\":4", "start\":0"),
+            valid.replace("end\":4", "end\":3"), valid.replace("\"side\":\"new\",", ""),
+            valid.replace("\"hunk\":", "\"hunk\":\"H2\",\"hunk\":"),
+            valid.replace("\"findings\":", "\"action\":\"approve\",\"findings\":")] {
+            cfg.model = invalid.clone()
+            let bad = invoke_cr_reviewer(cfg, cr_input())
+            assert !bad.ok && !bad.complete && !bad.error.is_empty() && bad.findings.is_empty()
+            assert bad.cost_micros == 96
+        }
+        cfg.model = valid
+        cfg.endpoint_url = "https://truncated.example"
+        assert !invoke_cr_reviewer(cfg, cr_input()).ok
+    }
+}
+
+test "CR redacts source and context before encoding and retains a missing usage estimate" {
+    provide { CrTransport } {
+        let cfg = cr_config()
+        cfg.endpoint_url = "https://redaction-no-usage.example"
+        let input = cr_input()
+        input.hunks[0].content = "+save(value)\n+API_KEY=\"private-value\"\n+Authorization: Bearer private-value\n+fixture-key"
+        input.hunks.push(CrReviewHunkInput { alias: "H2", path: "deploy/.env", header: "", content: "VALUE=private-value" })
+        input.policy_notes.push("password: private-value")
+        input.impacted_tests.push("token=private-value")
+        input.prior_findings_summary = "-----BEGIN PRIVATE KEY-----\nprivate-value\n-----END PRIVATE KEY-----"
+        let result = invoke_cr_reviewer(cfg, input)
+        assert result.ok && result.complete && result.cost_micros >= 15360 && result.input_tokens == 0
+    }
+}

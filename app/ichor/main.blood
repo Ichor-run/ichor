@@ -115,6 +115,8 @@ pub fn main() -> u8 {
                 defer handle.release()
                 let poller = fork { poll_hub_loop(cfg, handle) }
                 defer { std.tasks.Task.join_ok(move poller) }
+                let reviewer = fork { review_worker_loop(cfg, handle) }
+                defer { std.tasks.Task.join_ok(move reviewer) }
                 defer handle.shutdown()
                 serve_portal(cfg, port.to_u16(), handle)
             } else {
@@ -160,6 +162,14 @@ priv fn serve_hooks(db: str, secret: str, ready: std.sync.Channel<http.ServerHan
     provide { portal.HookApp(db.clone(), secret.clone()), http.Exchange.FromApp, http.Ticker.None,
         http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
         server.run()?
+    }
+}
+
+priv fn review_worker_loop(cfg: portal.PortalConfig, handle: http.ServerHandle)
+    needs { std.sys.Fs, std.sys.Clock, netffi.RawNet, netffi.Transport } {
+    while !handle.is_done() {
+        let _ = portal.run_review_worker_step(cfg, std.sys.Clock.wall().ns / 1_000_000_000)
+        std.sys.Clock.sleep(std.time.seconds(2))
     }
 }
 

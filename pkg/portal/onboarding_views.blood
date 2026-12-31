@@ -260,10 +260,7 @@ priv fn hub_step(mut b: std.bytes.Bytes, ob: OnboardingStateView, admin: bool) {
         hidden(mut b, "publish", "0")
         b.push_str("<button class=\"sw\" role=\"switch\" aria-checked=\"true\" aria-label=\"Publish on ichor.run\"></button></form>")
     } else {
-        open_ask(mut b, "publish", "btn", "Publish", "", "Publish ${ob.repo_slug}?", "Anyone on the internet will be able to read, clone and fork it, with its full history. Ichor scans for secrets first and stops if it finds one.", "/onboarding/hub/publish")
-        hidden(mut b, "repo", ob.repo_slug)
-        hidden(mut b, "publish", "1")
-        close_ask(mut b, "publish", "<button class=\"btn main\">Scan and publish</button>")
+        publish_ask(mut b, "Publish", ob.repo_slug)
     }
     b.push_str("</div>")
     if ob.secret_findings > 0 {
@@ -271,6 +268,14 @@ priv fn hub_step(mut b: std.bytes.Bytes, ob: OnboardingStateView, admin: bool) {
     } else {
         b.push_str("<p class=\"ro\">${icon("shield")}${if ob.secret_findings == 0 { "Secret scan passed. It runs again on every sync." } else { "The secret scan reads the full history before anything leaves this machine." }}</p>")
     }
+}
+
+/// Asks before a repo goes on ichor.run. `slug` is `owner/name`.
+priv fn publish_ask(mut b: std.bytes.Bytes, label: str, slug: str) {
+    open_ask(mut b, "publish", "btn", label, "", "Publish $slug?", "Anyone on the internet will be able to read, clone and fork it, with its full history. All branches and tags are included. Ichor scans for secrets first and stops if it finds one.", "/onboarding/hub/publish")
+    hidden(mut b, "repo", slug)
+    hidden(mut b, "publish", "1")
+    close_ask(mut b, "publish", "<button class=\"btn main\">Scan and publish</button>")
 }
 
 priv fn agents_step(mut b: std.bytes.Bytes, ob: OnboardingStateView, admin: bool) {

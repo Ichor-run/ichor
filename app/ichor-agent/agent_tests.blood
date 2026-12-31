@@ -23,15 +23,111 @@ test "strict macOS Seatbelt runs the system Git shim and confines file access" {
             assert !dir.is_empty()
             let sentinel = d.join("sentinel")?
             std.sys.write_text(sentinel, "outside")?
-            let script = "/usr/bin/git --version && ! /bin/cat '$sentinel' && ! /usr/bin/touch '$sentinel.write' && /usr/bin/touch '$dir/tmp/ok'"
-            let cmd = sandbox_command(.Strict, dir, dir, job_env(dir, "test"), script)
+            let workspace = d.join("workspace")?
+            std.sys.Fs.symlink(dir, workspace)?
+            let script = """
+/usr/bin/git --version
+mkdir sub && cd sub && git init repo
+if cat /etc/passwd || ls /Users || cat '$sentinel' || touch '$sentinel.write'; then exit 1; fi
+touch '$dir/tmp/ok'
+"""
+            let cmd = sandbox_command(.Strict, workspace, workspace, job_env(workspace, "test"), script)
             assert cmd.is_some()
             if cmd is .Some(run) {
                 let result = std.sys.Process.run_status(run)?
                 assert result.status is .Code(0) && result.stdout.contains("git version ")
+                assert std.sys.Fs.exists("$dir/sub/repo/.git/HEAD")?
                 assert std.sys.Fs.exists("$dir/tmp/ok")? && !std.sys.Fs.exists("$sentinel.write")?
                 assert std.sys.Fs.read_text(sentinel)? == "outside"
             }
+        }
+    }
+}
+
+test "review capability keeps the original node fields decodable" {
+    if std.os.target() is .MacOs {
+        provide { std.sys.Host } {
+            let hb = core.LocalNode {
+                id: "node", name: "worker", os: "macos", arch: "arm64", endpoint: "", max_slots: 1, active_slots: 0,
+                cpu_pct: 0, mem_used_gb: 0, mem_total_gb: 4, load_1m_x100: 0, last_heartbeat_s: 10, online: true,
+            }
+            let payload = with_review_capability(std.json.encode(hb))
+            assert payload.contains(r#""capabilities":["review_ro_v1"]"#)
+            assert std.json.decode<core.LocalNode>(payload)?.id == "node"
+        }
+    }
+}
+
+test "review_ro_v1 Seatbelt confines writes to scratch and denies loopback" {
+    if std.os.target() is .MacOs {
+        provide { std.sys.Host, netffi.RawNet } {
+            let d = std.r#test.TempDir.new()?
+            defer d.close_quiet()
+            let source = d.join("source")?
+            std.sys.Fs.create_dir(source)?
+            std.sys.write_text("$source/original", "clean")?
+            let scratch = job_directory(d.path()) ?? ""
+            assert !scratch.is_empty()
+            let outside = d.join("outside")?
+            std.sys.write_text(outside, "private")?
+            let script = r#"test "$(cat original)" = clean
+test -z "$ICHOR_AGENT_TOKEN" && test -d "$HOME" && test -d "$TMPDIR"
+if cat /etc/passwd || ls /Users || cat "$1"; then exit 1; fi
+! touch new
+! rm original
+! sh -c 'echo corrupt > original'
+! touch "$1.write"
+echo success > "$HOME/result"
+cd "$TMPDIR"
+echo scratch > output
+/usr/bin/git --version
+if /usr/bin/nc -nvz -G 1 127.0.0.1 9 2>"$TMPDIR/net"; then exit 1; fi
+grep -q '127.0.0.1.*Operation not permitted' "$TMPDIR/net""#
+            let cmd = build_review_ro_sandbox_command(source, scratch, ["/bin/sh", "-ec", script, "check", outside.clone()])
+            assert cmd.is_some()
+            if cmd is .Some(run) {
+                let result = std.sys.Process.run_status(run)?
+                assert result.status is .Code(0) && result.stdout.contains("git version ")
+                assert std.sys.Fs.read_text("$source/original")? == "clean"
+                assert !std.sys.Fs.exists("$source/new")? && !std.sys.Fs.exists("$outside.write")?
+                assert std.sys.Fs.read_text("$scratch/home/result")? == "success\n"
+                assert std.sys.Fs.read_text("$scratch/tmp/output")? == "scratch\n"
+            }
+            assert build_review_ro_sandbox_command(source, source, ["/bin/true"]).is_none()
+            assert build_review_ro_sandbox_command(source, d.path(), ["/bin/true"]).is_none()
+            assert build_review_ro_sandbox_command(source, scratch, []).is_none()
+        }
+    }
+}
+
+test "read-only proof pair distinguishes supporting, vacuous, reopened and unrelated failures" {
+    if std.os.target() is .MacOs {
+        provide { std.sys.Host, netffi.RawNet } {
+            let d = std.r#test.TempDir.new()?
+            defer d.close_quiet()
+            let a = d.join("fixed")?
+            let b = d.join("reverted")?
+            let scratch = d.join("scratch")?
+            for dir in [a.clone(), b.clone(), scratch.clone()] { std.sys.Fs.create_dir(dir)? }
+            std.sys.write_text("$a/value", "good")?
+            std.sys.write_text("$b/value", "bad")?
+            let check = r#"test ! -e "$HOME/seen"
+touch "$HOME/seen"
+if [ "$(cat value)" != good ]; then echo 'private diagnostic'; echo 'assert: expected good' >&2; exit 1; fi"#
+            let marker = "assert: expected good"
+            let proof = run_review_proof_pair(a, b, scratch, check, marker, 5)
+            assert proof.outcome == "supporting_proof" && proof.exit_a == 0 && proof.exit_b == 1
+            assert proof.assertion_fingerprint.len() == 64 && !std.json.encode(proof).contains("private diagnostic")
+            let vacuous = run_review_proof_pair(a, b, scratch, "test -f value", marker, 5)
+            assert vacuous.outcome == "vacuous_test" && vacuous.exit_a == 0 && vacuous.exit_b == 0
+            let red = run_review_proof_pair(b, a, scratch, check, marker, 5)
+            assert red.outcome == "reopen" && red.exit_a == 1 && red.exit_b == 0
+            assert red.assertion_fingerprint == proof.assertion_fingerprint
+            assert run_review_proof_pair(a, b, scratch, check, "wrong marker", 5).outcome == "inconclusive"
+            assert run_review_proof_pair(a, b, scratch, "echo unrelated; exit 1", marker, 5).outcome == "inconclusive"
+            assert run_review_proof_pair(a, b, scratch, check, "", 5).outcome == "inconclusive"
+            assert run_review_proof_pair(a, b, scratch, "sleep 3", marker, 1).outcome == "inconclusive"
+            assert std.sys.Fs.list(scratch)?.is_empty()
         }
     }
 }

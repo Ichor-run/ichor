@@ -1,0 +1,1315 @@
+namespace portal
+
+// Repository browsing, drawn the same way in the local portal and on ichor.run. The callers load
+// the data; `place_url` is the only function that knows how either site spells an address.
+
+/// Where the reader is. `base` is the encoded address of the repo, `/repos/o/r` in the portal and
+/// `/o/r` on the hub. `git_ref` is a branch, a tag or a commit; `sha` is the commit it points at.
+/// `clone_url` is only needed for an empty repo.
+pub struct BrowsePlace {
+    pub hub: bool = false
+    pub base: str
+    pub repo_name: str
+    pub git_ref: str
+    pub sha: str = ""
+    pub path: str = ""
+    pub clone_url: str = ""
+}
+
+/// `kind` is `tree`, `blob`, `link` or `module`; `path` is the full path from the repo root. `note`
+/// is where a link points or the commit a module is pinned to. The `last_` fields name the newest
+/// commit that touched the row, and stay empty when it is too old to look up.
+pub struct TreeRowView {
+    pub name: str
+    pub kind: str
+    pub path: str
+    pub size_bytes: i64 = 0
+    pub note: str = ""
+    pub last_sha: str = ""
+    pub last_summary: str = ""
+    pub last_age: str = ""
+}
+
+/// `checks` is `passed`, `failed`, `running` or empty. `cr_number` is 0 without a change request.
+pub struct CommitRowView {
+    pub sha: str
+    pub short_sha: str
+    pub summary: str
+    pub author: str
+    pub age: str
+    pub change_id: str = ""
+    pub checks: str = ""
+    pub cr_number: i64 = 0
+}
+
+/// `kind` is `branch` or `tag`.
+pub struct RefRowView {
+    pub name: str
+    pub kind: str
+    pub is_default: bool = false
+    pub is_agent: bool = false
+    pub summary: str = ""
+    pub age: str = ""
+    pub cr_number: i64 = 0
+}
+
+/// `show` is `code`, `plain`, `image`, `binary`, `large` or `lfs`. `from_line` and `to_line` mark a
+/// range; the page corrects one that is reversed or too long. `siblings` are the folder's rows.
+pub struct FileView {
+    pub show: str
+    pub text: str = ""
+    pub lang: str = ""
+    pub size_bytes: i64 = 0
+    pub from_line: i64 = 0
+    pub to_line: i64 = 0
+    pub siblings: Vec<TreeRowView> = []
+}
+
+/// `changes` compares with the first of `parents`.
+pub struct CommitView {
+    pub row: CommitRowView
+    pub body: str = ""
+    pub parents: Vec<str> = []
+    pub changes: forge.CommitChanges
+}
+
+/// `page` counts from 1. `what` names the branch, commit or path that is not there.
+pub enum BrowseBody {
+    Tree { rows: Vec<TreeRowView>, readme: str }
+    File { file: FileView }
+    Log { rows: Vec<CommitRowView>, page: i64, more: bool }
+    Commit { commit: CommitView }
+    Refs { rows: Vec<RefRowView> }
+    Empty
+    Missing { what: str }
+}
+
+/// Branches, and tags, listed in the menu before "All branches" takes over.
+const MENU_REFS: u64 = 50
+
+/// How far one Markdown span may reach. It keeps a hostile README from costing quadratic time.
+const MD_SPAN: u64 = 2_000
+
+/// Quotes and lists nested deeper than this are shown as text.
+const MD_DEPTH: u64 = 8
+
+/// Loaded after `CSS`. The forked diff needs 900 px of page; below that its switch hides.
+pub const BROWSE_CSS: str = """
+.night{--bg:#0a0a0a;--panel:#131210;--well:#0c0b0a}.night .about h1{font:400 clamp(44px,6cqi,68px)/.98 "Instrument Serif","Times New Roman",serif;letter-spacing:-.028em}.night .about h1 span{font:400 14px/1.4 var(--sans)}
+.slim{display:flex;flex-wrap:wrap;align-items:center;gap:4px 16px;margin-bottom:var(--s3)}.slim h1{font-size:15px;white-space:normal;overflow-wrap:anywhere}.slim h1 span{font-weight:400;color:var(--dim)}.slim a{text-decoration:none}.slim a:hover{text-decoration:underline}
+.crumb{display:flex;flex-wrap:wrap;align-items:center;gap:2px 6px;min-width:0;font-size:13px;overflow-wrap:anywhere}.crumb a{text-decoration:none;color:var(--gold-ink)}.crumb a:hover{text-decoration:underline}
+.ref{position:relative;min-width:0}.ref>summary{display:inline-flex;align-items:center;gap:8px;min-height:34px;max-width:min(320px,100%);padding:0 12px;border:1px solid var(--ctl);border-radius:6px;background:var(--panel);list-style:none;font-size:13.5px}.ref>summary::-webkit-details-marker{display:none}.ref>summary svg{color:var(--gold-ink);width:15px;height:15px}.ref>summary b{font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ref>summary::after{content:"";width:6px;height:6px;border:solid var(--dim);border-width:0 1.6px 1.6px 0;rotate:45deg;margin-top:-3px;flex:none}.ref[open]>summary{border-color:var(--gf)}.ref.s>summary{min-height:28px;padding:0 10px;font-size:12.5px}
+.pop{position:absolute;z-index:8;top:calc(100% + 6px);left:0;width:max-content;min-width:260px;max-width:min(420px,calc(100vw - 32px));max-height:min(420px,60dvh);overflow-y:auto;padding:var(--s2);border:1px solid var(--line);border-radius:10px;background:var(--panel);box-shadow:0 18px 50px #0005}.pop h3{padding:8px 8px 4px;font-size:12.5px;font-weight:500;color:var(--dim)}
+.pop a{display:flex;align-items:center;gap:12px;min-height:34px;padding:4px 8px;border-radius:6px;text-decoration:none}.pop a:hover{background:var(--hover)}.pop a>span:first-child{flex:1;min-width:0;overflow-wrap:anywhere}.pop [aria-current]{background:var(--gold-wash);color:var(--gold-ink)}.pop .all{margin-top:4px;padding-top:4px;border-top:1px solid var(--line)}
+.tree{table-layout:fixed}.tree td{height:40px}.tree .who1{width:34%}.tree .sz{width:84px}.tree .age{width:92px}.tree .msg{color:var(--dim)}.tree .msg a{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-decoration:none}.tree .msg a:hover{color:var(--ink);text-decoration:underline}.tree tbody tr:first-child td{border-top:0}.tree thead th{height:0;padding-block:0;font-size:0;line-height:0}.tree span.nm:hover{text-decoration:none}
+.split{display:grid;grid-template-columns:216px minmax(0,1fr);gap:var(--s5);align-items:start}.kin{position:sticky;top:calc(var(--bar) + 16px);max-height:calc(100dvh - var(--bar) - 32px);overflow-y:auto;scrollbar-width:thin;font-size:13px}.kin a{display:block;padding:5px 8px;border-radius:6px;text-decoration:none;color:var(--dim);overflow-wrap:anywhere}.kin a:hover{background:var(--hover);color:var(--ink)}.kin [aria-current]{background:var(--gold-wash);color:var(--gold-ink);font-weight:600}.hub .kin{top:16px;max-height:calc(100dvh - 32px)}
+.fbar{position:sticky;top:var(--bar);z-index:4;display:flex;flex-wrap:wrap;align-items:center;gap:6px 14px;padding:10px 0;background:var(--bg)}.hub .fbar{top:0}.acts2{display:flex;flex-wrap:wrap;gap:6px}.rng .pop{left:auto;right:0;min-width:0;width:240px;display:grid;gap:10px;padding:12px}
+.src tr{scroll-margin-top:calc(var(--bar) + 76px)}.src tr:target td:last-child{user-select:all;-webkit-user-select:all}.src .on td{background:var(--gold-wash)}.src .on .ln,.src tr:target .ln{color:var(--gold-ink);box-shadow:inset 2px 0 0 var(--gf)}#picked{scroll-margin-top:calc(var(--bar) + 76px)}
+.code{--k:light-dark(#835300,#f7c566);--s:light-dark(#1d6b40,#8fcf9f);--c:light-dark(#6a675f,#98948a);--n:light-dark(#8a3d78,#d79ac6);--t:light-dark(#245a9e,#8fbde8)}.code .xk{color:var(--k)}.code .xs{color:var(--s)}.code .xc{color:var(--c)}.code .xn{color:var(--n)}.code .xt{color:var(--t)}.code .xf{color:var(--ink);font-weight:600}
+.shot{display:grid;place-items:center;padding:var(--s5)}.shot img{max-width:100%;max-height:80dvh;height:auto}
+.chead{margin-bottom:var(--s5)}.chead h2{font-size:20px;letter-spacing:-.015em;text-wrap:balance;overflow-wrap:anywhere}.chead pre{margin-top:var(--s3);max-width:92ch}.chead .facts{align-items:center}.pager{display:flex;justify-content:space-between;gap:var(--s3);margin-top:var(--s4)}
+.parts .file>summary{top:var(--bar)}.hub .file>summary{top:0}.over{display:flex;flex-wrap:wrap;align-items:center;gap:4px 14px;padding:10px 16px}.parts .file{scroll-margin-top:calc(var(--bar) + 8px)}
+.dvw .seg label{padding:0 12px}
+@container page (min-width:900px){.dvw:has(#dv-two:checked) :is(table.code,.code tbody){display:block}.dvw:has(#dv-two:checked) .code colgroup{display:none}
+.dvw:has(#dv-two:checked) .code tr{display:grid;grid-template-columns:52px minmax(0,1fr) 52px}.dvw:has(#dv-two:checked) .code td:last-child{grid-column:2;grid-row:1}.dvw:has(#dv-two:checked) .code td:nth-child(2){grid-column:3;grid-row:1}
+.dvw:has(#dv-two:checked) .code .chg{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-auto-flow:dense;background:var(--well)}.dvw:has(#dv-two:checked) .code .chg tr{grid-template-columns:52px minmax(0,1fr)}.dvw:has(#dv-two:checked) .chg .del{grid-column:1}.dvw:has(#dv-two:checked) .chg .add{grid-column:2;border-left:1px solid var(--line)}
+.dvw:has(#dv-two:checked) .chg .del td:nth-child(2),.dvw:has(#dv-two:checked) .chg .add td:nth-child(1){display:none}.dvw:has(#dv-two:checked) .code .chg .add td:nth-child(2){grid-column:1}
+.dvw:has(#dv-two:checked) .code .cm{grid-template-columns:minmax(0,1fr)}.dvw:has(#dv-two:checked) .code .cm td{grid-column:1}}
+@container page (max-width:899px){.dvw .seg:has(#dv-two){display:none}}
+.md{font-size:15px;line-height:1.6;overflow-wrap:anywhere}.md>*+*,.md blockquote>*+*,.md .call>*+*,.md li>*+*{margin-top:14px}.md h2{font-size:22px;letter-spacing:-.015em}.md h3{font-size:17px}.md *+h2,.md *+h3{margin-top:26px}.md li{margin-left:20px;list-style:disc}.md ol>li{list-style:decimal}.md li+li,.md li>ul,.md li>ol{margin-top:4px}.md code{font:13px var(--mono);background:var(--well);border:1px solid var(--line);border-radius:4px;padding:1px 5px}.md pre code{border:0;padding:0;background:none}.md a{color:var(--gold-ink)}.md img{max-width:100%;height:auto;vertical-align:middle}.md hr{border:0;border-top:1px solid var(--line)}
+.md blockquote{margin-inline:0;padding-left:16px;border-left:3px solid var(--line);color:var(--dim)}.md .call{padding:10px 16px;border-left:3px solid var(--gf);background:var(--gold-wash);border-radius:0 6px 6px 0}.md .call>b:first-child{display:block}.md .call.hot{border-color:var(--bad);background:var(--bad-wash)}.md .scroll{overflow-x:auto;border:1px solid var(--line);border-radius:6px}.md table{width:auto;min-width:100%;overflow-wrap:normal}.md th{color:var(--ink);font-weight:600}.md td{height:auto}.md thead+tbody tr:first-child td{border-top:1px solid var(--line)}
+@container page (max-width:1024px){.split{grid-template-columns:minmax(0,1fr)}.kin{display:none}}
+@container tbl (max-width:720px){.tree .msg{display:none}.tree .who1{width:auto}}
+@container tbl (max-width:480px){.tree .sz{display:none}.tree .age{width:88px}}
+@media (max-width:759px){.file>summary,.pop a,.ref>summary,.ref.s>summary{min-height:44px}.crumb a,.slim a,.over a,.chead .facts a{display:inline-flex;align-items:center;min-height:44px;min-width:24px}.ref>summary{font-size:14px}.at .ref,.at .crumb{flex-basis:100%}.tree td{height:48px}.tree .nm{min-height:44px}.fbar{position:static}.fbar .acts2{margin-left:0;flex-basis:100%;display:grid;grid-template-columns:repeat(auto-fit,minmax(78px,1fr))}.acts2 .btn,.rng>summary{padding:0 6px!important;justify-content:center;width:100%}.rng .pop{left:0;right:auto}.src .ln a{display:block;margin:0 -5px;padding:0 5px}.tabs{overflow-x:auto;justify-content:flex-start;scrollbar-width:none}.tabs a{height:44px;padding:0 10px}.over a{margin-left:0}.file>summary a,.list td>a,.list td .repo,.log2 .repo,.tree .msg a{display:inline-flex;align-items:center;min-height:44px;min-width:32px}.list td>a:not(.job){margin-block:-10px}.parts .sec{position:relative}.parts .ref{position:static}.parts .pop{left:0;right:0;width:auto;max-width:none}}
+"""
+
+/// The address of a view, already safe inside an attribute. `view` is `tree`, `blob`, `raw`,
+/// `commits`, `commit` (with the commit in `git_ref`), `branches` or `checks`. The hub keeps its
+/// parameters in one order, so each page has one cache key.
+priv fn place_url(p: BrowsePlace, view: str, git_ref: str, path: str) -> str {
+    if view == "branches" || view == "checks" {
+        return if p.hub { "${p.base}?view=$view" } else { "${p.base}/$view" }
+    }
+    if !p.hub {
+        let tail = if path.is_empty() { "" } else { "/${url_part(path, true)}" }
+        return "${p.base}/$view/${url_part(git_ref, true)}$tail"
+    }
+    if view == "commit" { return "${p.base}?view=commit&amp;sha=${url_part(git_ref, false)}" }
+    let out = if view == "commits" { "${p.base}?view=commits&amp;" } else { "${p.base}?" }
+    out.push("ref=${url_part(git_ref, false)}")
+    if !path.is_empty() { out.push("&amp;path=${url_part(path, true)}") }
+    if view == "raw" { out.push("&amp;raw=1") }
+    out
+}
+
+/// Adds one parameter to an address from `place_url`. `pair` is markup-safe.
+priv fn add_query(url: str, pair: str) -> str {
+    if url.contains("?") { "$url&amp;$pair" } else { "$url?$pair" }
+}
+
+/// Everything under the tabs. A page that uses it also needs `BROWSE_CSS`.
+pub fn render_browse_body(mut b: std.bytes.Bytes, p: BrowsePlace, refs: Vec<RefRowView>, body: BrowseBody) {
+    match body {
+        .Tree { rows, readme } => {
+            open_browse_bar(mut b, p, refs, "tree")
+            if !p.path.is_empty() { b.push_str("<a class=\"btn s push\" href=\"${place_url(p, "commits", p.git_ref, p.path)}\">History</a>") }
+            b.push_str("</div>")
+            tree_panel(mut b, p, rows)
+            if !readme.is_empty() {
+                b.push_str("<section aria-label=\"Readme\"><div class=\"panel pad md\">")
+                render_markdown_into(mut b, readme, p)
+                b.push_str("</div></section>")
+            }
+        }
+        .File { file } => {
+            open_browse_bar(mut b, p, refs, "blob")
+            b.push_str("</div>")
+            file_panel(mut b, p, file)
+        }
+        .Log { rows, page, more } => {
+            open_browse_bar(mut b, p, refs, "commits")
+            b.push_str("</div>")
+            log_panel(mut b, p, rows, page, more)
+        }
+        .Commit { commit } => commit_panel(mut b, p, commit)
+        .Refs { rows } => {
+            ref_table(mut b, p, rows, "branch", "Branches", "No branches yet.")
+            ref_table(mut b, p, rows, "tag", "Tags", "No tags yet.")
+        }
+        .Empty => empty_panel(mut b, p)
+        .Missing { what } => {
+            b.push_str("<div class=\"panel empty\"><h2>Not found</h2><p class=\"brk\"><b>")
+            escape_into(mut b, what)
+            b.push_str("</b> is not here. It may have been renamed or deleted.</p><div class=\"acts\">")
+            let known = !p.sha.is_empty()
+            for r in refs {
+                if r.name == p.git_ref { known = true }
+            }
+            if known && !p.git_ref.is_empty() {
+                b.push_str("<a class=\"btn\" href=\"${place_url(p, "tree", p.git_ref, "")}\">Files on ")
+                escape_into(mut b, clip(p.git_ref, 40))
+                b.push_str("</a>")
+            }
+            b.push_str("<a class=\"btn\" href=\"${p.base}\">Default branch</a></div></div>")
+        }
+    }
+}
+
+/// The ref menu and the path. Leaves the row open for actions.
+priv fn open_browse_bar(mut b: std.bytes.Bytes, p: BrowsePlace, refs: Vec<RefRowView>, view: str) {
+    b.push_str("<div class=\"sec at\">")
+    ref_menu(mut b, p, refs, view)
+    b.push_str("<nav class=\"crumb\" aria-label=\"Path\">")
+    let folder = if view == "commits" { "commits" } else { "tree" }
+    if p.path.is_empty() {
+        b.push_str("<b>")
+        escape_into(mut b, p.repo_name)
+        b.push_str("</b></nav>")
+        return
+    }
+    b.push_str("<a href=\"${place_url(p, folder, p.git_ref, "")}\">")
+    escape_into(mut b, p.repo_name)
+    b.push_str("</a>")
+    let at: str = ""
+    for part in p.path.split("/") {
+        if part.is_empty() { continue }
+        at = if at.is_empty() { part.clone() } else { "$at/$part" }
+        b.push_str("<span class=\"dim\">/</span>")
+        if at == p.path {
+            b.push_str("<b>")
+            escape_into(mut b, part)
+            b.push_str("</b>")
+        } else {
+            b.push_str("<a href=\"${place_url(p, folder, p.git_ref, at)}\">")
+            escape_into(mut b, part)
+            b.push_str("</a>")
+        }
+    }
+    b.push_str("</nav>")
+}
+
+/// Branches and tags as links that keep the current path. Sharing a name with the page's other
+/// menus makes the browser close one when another opens.
+priv fn ref_menu(mut b: std.bytes.Bytes, p: BrowsePlace, refs: Vec<RefRowView>, view: str) {
+    let named = false
+    for r in refs {
+        if r.name == p.git_ref { named = true }
+    }
+    let label = if named || p.sha.is_empty() || p.git_ref != p.sha { p.git_ref.clone() } else { "Commit ${clip(p.sha, 8)}" }
+    b.push_str("<details class=\"ref\" name=\"menu\"><summary aria-label=\"Branch or tag, now ")
+    escape_into(mut b, label)
+    b.push_str("\">${icon("Repos")}<b>")
+    escape_into(mut b, label)
+    b.push_str("</b></summary><div class=\"pop\">")
+    ref_group(mut b, p, refs, view, "branch", "Branches")
+    ref_group(mut b, p, refs, view, "tag", "Tags")
+    b.push_str("<div class=\"all\"><a href=\"${place_url(p, "branches", "", "")}\"><span>All branches</span></a></div></div></details>")
+}
+
+priv fn ref_group(mut b: std.bytes.Bytes, p: BrowsePlace, refs: Vec<RefRowView>, view: str, kind: str, title: str) {
+    let shown: u64 = 0
+    for first in [true, false] {
+        for r in refs {
+            if r.kind != kind || r.is_default != first || shown == MENU_REFS { continue }
+            if shown == 0 { b.push_str("<h3>$title</h3><ul>") }
+            shown += 1
+            let current = if r.name == p.git_ref { " aria-current=\"true\"" } else { "" }
+            b.push_str("<li><a href=\"${place_url(p, view, r.name, p.path)}\"$current><span>")
+            escape_into(mut b, r.name)
+            b.push_str("</span>")
+            ref_tags(mut b, r)
+            b.push_str("</a></li>")
+        }
+    }
+    if shown > 0 { b.push_str("</ul>") }
+}
+
+priv fn ref_tags(mut b: std.bytes.Bytes, r: RefRowView) {
+    if r.is_default { b.push_str(" <span class=\"tag\">Default</span>") }
+    if r.is_agent { b.push_str(" <span class=\"tag\">Agent</span>") }
+}
+
+/// Folders first, then everything else, each without regard to case.
+priv fn tree_panel(mut b: std.bytes.Bytes, p: BrowsePlace, rows: Vec<TreeRowView>) {
+    if rows.is_empty() {
+        empty(mut b, "This folder is empty.")
+        return
+    }
+    let sorted = rows.clone()
+    sorted.sort_by(|x: TreeRowView, y: TreeRowView| -> Ordering {
+        let by_kind = tree_rank(x).cmp(tree_rank(y))
+        if by_kind != .Equal { return by_kind }
+        std.text.ascii_lower_str(x.name).cmp(std.text.ascii_lower_str(y.name))
+    })
+    open_table(mut b, "tree", "Files", [("who1", "Name"), ("msg", "Last commit"), ("sz r", "Size"), ("age r", "Age")])
+    b.push_str("<tbody>")
+    for t in sorted {
+        let dir = t.kind == "tree"
+        b.push_str("<tr role=\"row\"><td role=\"cell\" class=\"who1\">")
+        if t.kind == "module" {
+            b.push_str("<span class=\"nm dir\">${icon("dir")}<span>")
+        } else {
+            b.push_str("<a class=\"nm${if dir { " dir" } else { "" }}\" href=\"${place_url(p, if dir { "tree" } else { "blob" }, p.git_ref, t.path)}\">${icon(if dir { "dir" } else { "file" })}<span>")
+        }
+        escape_into(mut b, t.name)
+        if !t.note.is_empty() {
+            b.push_str(" <span class=\"dim\">${if t.kind == "link" { "-&gt; " } else { "@ " }}")
+            escape_into(mut b, if t.kind == "module" { clip(t.note, 8) } else { t.note })
+            b.push_str("</span>")
+        }
+        b.push_str(if t.kind == "module" { "</span></span>" } else { "</span></a>" })
+        b.push_str("</td><td role=\"cell\" class=\"msg\">")
+        if !t.last_sha.is_empty() {
+            b.push_str("<a href=\"${place_url(p, "commit", t.last_sha, "")}\">")
+            escape_into(mut b, t.last_summary)
+            b.push_str("</a>")
+        }
+        b.push_str("</td><td role=\"cell\" class=\"sz r n dim\">")
+        if t.kind == "blob" { b.push_str(core.format_bytes(nat(t.size_bytes))) }
+        b.push_str("</td><td role=\"cell\" class=\"age r n dim\">")
+        escape_into(mut b, t.last_age)
+        b.push_str("</td></tr>")
+    }
+    b.push_str("</tbody>")
+    close_table(mut b)
+}
+
+priv fn tree_rank(t: TreeRowView) -> u64 {
+    if t.kind == "tree" || t.kind == "module" { 0 } else { 1 }
+}
+
+priv fn file_panel(mut b: std.bytes.Bytes, p: BrowsePlace, file: FileView) {
+    let source = file.show == "code" || file.show == "plain" || file.show == "lfs"
+    let text = if source { file.text.replace("\r\n", "\n") } else { "" }
+    let rows: Vec<str> = []
+    if file.show == "code" {
+        rows = highlight_lines(text, file.lang)
+        if text.ends_with("\n") { let _ = rows.pop() ?? "" }
+    } else {
+        for line in text.lines() { rows.push(escape_html(line)) }
+    }
+    if text.is_empty() { rows.clear() }
+    let (from, to) = line_range(file.from_line, file.to_line, rows.len())
+    let raw = place_url(p, "raw", p.git_ref, p.path)
+
+    let kin = false
+    for s in file.siblings {
+        if s.kind == "blob" || s.kind == "link" { kin = true }
+    }
+    if kin {
+        b.push_str("<div class=\"split\"><nav class=\"kin\" aria-label=\"Files in this folder\">")
+        for s in file.siblings {
+            if s.kind != "blob" && s.kind != "link" { continue }
+            let current = if s.path == p.path { " aria-current=\"page\"" } else { "" }
+            b.push_str("<a href=\"${place_url(p, "blob", p.git_ref, s.path)}\"$current>")
+            escape_into(mut b, s.name)
+            b.push_str("</a>")
+        }
+        b.push_str("</nav><div>")
+    }
+
+    b.push_str("<div class=\"fbar\"><span class=\"dim sm\">")
+    if !rows.is_empty() { b.push_str("${count_text(rows.len(), "line", "lines")}, ") }
+    b.push_str("${core.format_bytes(nat(file.size_bytes))}</span><div class=\"acts2 push\">")
+    if !rows.is_empty() { line_menu(mut b, p, from, to) }
+    if file.show != "binary" { b.push_str("<a class=\"btn s\" href=\"$raw\">Raw</a>") }
+    b.push_str("<a class=\"btn s\" href=\"${if p.hub { raw } else { add_query(raw, "download=1") }}\" download>Download</a><a class=\"btn s\" href=\"${place_url(p, "commits", p.git_ref, p.path)}\">History</a>")
+    if p.hub {
+        let picked = if from > 0 { "&amp;lines=$from-$to" } else { "" }
+        b.push_str("<a class=\"btn s\" href=\"ichor://copy${p.base}?ref=${url_part(p.git_ref, false)}&amp;path=${url_part(p.path, true)}$picked\">Open in Ichor</a>")
+    }
+    b.push_str("</div></div>")
+
+    match file.show {
+        "image" => {
+            b.push_str("<div class=\"panel shot\"><img src=\"$raw\" alt=\"")
+            escape_into(mut b, p.path)
+            b.push_str("\"></div>")
+        }
+        "binary" => empty(mut b, "Binary file. Download it to open it.")
+        "large" => empty(mut b, "This file is too large to show here. Open it raw or download it.")
+        _ => {
+            if file.show == "lfs" { b.push_str("<div class=\"flash info\">${icon("info")}<div>This file is stored in Git LFS. Below is its pointer; a clone downloads the file itself.</div></div>") }
+            if rows.is_empty() {
+                empty(mut b, "This file is empty.")
+            } else {
+                b.push_str("<div class=\"panel pane\"><table class=\"code src\" aria-label=\"File\"><tbody>")
+                for i in 0..rows.len() {
+                    let n = i + 1
+                    let on = if n >= from && n <= to { " class=\"on\"" } else { "" }
+                    let first = if n == from { " id=\"picked\"" } else { "" }
+                    b.push_str("<tr id=\"L$n\"$on><td class=\"ln\"$first><a href=\"#L$n\">$n</a></td><td>")
+                    b.push_str(rows[i])
+                    b.push_str("</td></tr>")
+                }
+                b.push_str("</tbody></table></div>")
+            }
+        }
+    }
+    if kin { b.push_str("</div></div>") }
+}
+
+/// The range to mark, in order and inside the file. (0, 0) marks nothing.
+priv fn line_range(from: i64, to: i64, count: u64) -> (u64, u64) {
+    if count == 0 || (from <= 0 && to <= 0) { return (0, 0) }
+    let a = nat(if from > 0 { from } else { to })
+    let z = nat(if to > 0 { to } else { from })
+    (std.num.min(std.num.min(a, z), count), std.num.min(std.num.max(a, z), count))
+}
+
+/// A form, because a fragment can only pick one line.
+priv fn line_menu(mut b: std.bytes.Bytes, p: BrowsePlace, from: u64, to: u64) {
+    let action = if p.hub { p.base.clone() } else { place_url(p, "blob", p.git_ref, p.path) }
+    let value = if from == 0 { "" } else if from == to { "$from" } else { "$from-$to" }
+    b.push_str("<details class=\"ref rng s\" name=\"menu\"><summary>Lines</summary><form class=\"pop\" method=\"get\" action=\"$action#picked\">")
+    if p.hub {
+        hidden(mut b, "ref", p.git_ref)
+        hidden(mut b, "path", p.path)
+    }
+    b.push_str("<label class=\"f\"><span>Line or range</span><input name=\"lines\" value=\"$value\" placeholder=\"10-20\" pattern=\"[0-9]+(-[0-9]+)?\" title=\"A line such as 10, or a range such as 10-20\" autocomplete=\"off\" required></label><button class=\"btn\">Mark lines</button></form></details>")
+}
+
+priv fn checks_pill(mut b: std.bytes.Bytes, checks: str) {
+    match checks {
+        "passed" => status(mut b, "ok", "Checks passed")
+        "failed" => status(mut b, "bad", "Checks failed")
+        "running" => status(mut b, "busy", "Checks running")
+        _ => {}
+    }
+}
+
+/// Change requests never leave the owner's machine, so the hub has no link to one.
+priv fn cr_link(mut b: std.bytes.Bytes, p: BrowsePlace, number: i64) {
+    if number > 0 && !p.hub { b.push_str("<a href=\"${p.base}/crs/$number\">CR #$number</a>") }
+}
+
+priv fn log_panel(mut b: std.bytes.Bytes, p: BrowsePlace, rows: Vec<CommitRowView>, page: i64, more: bool) {
+    if rows.is_empty() {
+        empty(mut b, if page > 1 { "No more commits." } else { "No commits here." })
+    } else {
+        let cols: Vec<(str, str)> = [("", "Commit"), ("", "Author"), ("", "Checks")]
+        if !p.hub { cols.push(("x1", "Change")) }
+        cols.push(("", "SHA"))
+        cols.push(("r", "Age"))
+        open_table(mut b, "list", "Commits", cols)
+        b.push_str("<tbody>")
+        for c in rows {
+            let href = place_url(p, "commit", c.sha, "")
+            b.push_str("<tr role=\"row\"><td role=\"cell\"><a class=\"job repo\" href=\"$href\"><strong>")
+            escape_into(mut b, c.summary)
+            b.push_str("</strong></a></td><td role=\"cell\" class=\"dim brk\">")
+            escape_into(mut b, c.author)
+            b.push_str("</td><td role=\"cell\" class=\"n\">")
+            checks_pill(mut b, c.checks)
+            if !p.hub {
+                b.push_str("</td><td role=\"cell\" class=\"x1 n dim\">")
+                if c.cr_number > 0 {
+                    cr_link(mut b, p, c.cr_number)
+                } else if !c.change_id.is_empty() {
+                    b.push_str("<span class=\"mono\">")
+                    escape_into(mut b, clip(c.change_id, 12))
+                    b.push_str("</span>")
+                }
+            }
+            b.push_str("</td><td role=\"cell\" class=\"mono n dim\">")
+            escape_into(mut b, c.short_sha)
+            b.push_str("</td><td role=\"cell\" class=\"r n dim\">")
+            escape_into(mut b, c.age)
+            b.push_str("</td></tr>")
+        }
+        b.push_str("</tbody>")
+        close_table(mut b)
+    }
+    if page < 2 && !more { return }
+    let here = place_url(p, "commits", p.git_ref, p.path)
+    b.push_str("<nav class=\"pager\" aria-label=\"Pages\">")
+    if page > 1 {
+        let newer = if page == 2 { here.clone() } else { add_query(here, "page=${page - 1}") }
+        b.push_str("<a class=\"btn\" rel=\"prev\" href=\"$newer\">Newer</a>")
+    }
+    if more { b.push_str("<a class=\"btn push\" rel=\"next\" href=\"${add_query(here, "page=${std.num.max(page, 1) + 1}")}\">Older</a>") }
+    b.push_str("</nav>")
+}
+
+priv fn commit_panel(mut b: std.bytes.Bytes, p: BrowsePlace, c: CommitView) {
+    b.push_str("<div class=\"chead\"><h2>")
+    escape_into(mut b, c.row.summary)
+    b.push_str("</h2><p class=\"facts\"><span><b>")
+    escape_into(mut b, c.row.author)
+    b.push_str("</b></span><span>")
+    escape_into(mut b, c.row.age)
+    b.push_str("</span><span class=\"mono grab brk\">")
+    escape_into(mut b, c.row.sha)
+    b.push_str("</span>")
+    checks_pill(mut b, c.row.checks)
+    cr_link(mut b, p, c.row.cr_number)
+    b.push_str("<a href=\"${place_url(p, "tree", c.row.sha, "")}\">Files at this commit</a></p>")
+    if !c.body.trim().is_empty() {
+        b.push_str("<pre tabindex=\"0\">")
+        escape_into(mut b, c.body.trim())
+        b.push_str("</pre>")
+    }
+    b.push_str("<p class=\"facts\">")
+    if c.parents.is_empty() {
+        b.push_str("<span>First commit, so everything in it is new.</span>")
+    } else {
+        b.push_str("<span>${if c.parents.len() == 1 { "Parent" } else { "Merge of" }}</span>")
+        for parent in c.parents {
+            b.push_str("<a class=\"mono\" href=\"${place_url(p, "commit", parent, "")}\">")
+            escape_into(mut b, clip(parent, 8))
+            b.push_str("</a>")
+        }
+        if c.parents.len() > 1 { b.push_str("<span>Changes are against the first parent.</span>") }
+    }
+    b.push_str("</p></div>")
+
+    let files = c.changes.files
+    if files.is_empty() {
+        empty(mut b, "This commit changes no files.")
+        return
+    }
+    let added: i64 = 0
+    let removed: i64 = 0
+    let left_out: u64 = 0
+    for f in files {
+        added += f.added
+        removed += f.removed
+        if !f.shown { left_out += 1 }
+    }
+    b.push_str("<section id=\"diff\" class=\"dvw parts\" aria-label=\"Changes\"><div class=\"sec\"><span><b>${count_text(files.len(), "file", "files")}</b> <span class=\"plus\">+${grouped(nat(added))}</span> <span class=\"minus\">-${grouped(nat(removed))}</span></span><details class=\"ref s\" name=\"menu\"><summary>Files</summary><ul class=\"pop\">")
+    for i in 0..files.len() {
+        b.push_str("<li><a href=\"#f$i\"><span>")
+        escape_into(mut b, files[i].path)
+        b.push_str("</span>")
+        change_counts(mut b, files[i], "")
+        b.push_str("</a></li>")
+    }
+    b.push_str("</ul></details>")
+    if left_out < files.len() { diff_toggle(mut b, "seg push") }
+    b.push_str("</div>")
+    if left_out > 0 { b.push_str("<div class=\"flash info\" role=\"status\">${icon("info")}<div>${count_text(left_out, "file is", "files are")} too large to compare here. ${if left_out == 1 { "It is" } else { "They are" }} listed with a link instead.</div></div>") }
+
+    let lines = c.changes.patch.lines()
+    let parts = diff_files(lines)
+    let at: u64 = 0
+    let placed: Vec<str> = []
+    for i in 0..files.len() {
+        let f = files[i]
+        if !f.shown {
+            b.push_str("<div class=\"panel file over\" id=\"f$i\"><span class=\"mono brk\">")
+            change_name(mut b, f)
+            b.push_str("</span>")
+            change_counts(mut b, f, "push ")
+            b.push_str("<a href=\"${place_url(p, "blob", c.row.sha, f.path)}\">Open file</a></div>")
+            continue
+        }
+        // A file that turns into a link is one change but two diffs, both under the same path.
+        let start = at
+        if at < parts.len() { at += 1 }
+        while at > start && at < parts.len() && parts[at].path == parts[at - 1].path { at += 1 }
+        let note = if f.binary { "Binary" } else if start < at { parts[start].note.clone() } else { "" }
+        b.push_str("<details class=\"panel file\" id=\"f$i\" open><summary><span class=\"mono\">")
+        change_name(mut b, f)
+        b.push_str("</span>")
+        if !note.is_empty() { b.push_str("<span class=\"tag\">$note</span>") }
+        change_counts(mut b, f, "push ")
+        if note != "Deleted" {
+            b.push_str("<a class=\"sm\" href=\"${place_url(p, "blob", c.row.sha, f.path)}\" aria-label=\"Open ")
+            escape_into(mut b, f.path)
+            b.push_str("\">Open</a>")
+        }
+        b.push_str("</summary>")
+        for k in start..at { diff_table(mut b, lines, parts[k], k, [], "", false, mut placed) }
+        b.push_str("</details>")
+    }
+    b.push_str("</section>")
+}
+
+priv fn change_name(mut b: std.bytes.Bytes, f: forge.FileChange) {
+    if !f.old_path.is_empty() && f.old_path != f.path {
+        escape_into(mut b, f.old_path)
+        b.push_str(" -&gt; ")
+    }
+    escape_into(mut b, f.path)
+}
+
+priv fn change_counts(mut b: std.bytes.Bytes, f: forge.FileChange, class: str) {
+    if f.binary {
+        b.push_str("<span class=\"${class}sm n dim\">Binary</span>")
+    } else {
+        b.push_str("<span class=\"${class}sm n\"><span class=\"plus\">+${grouped(nat(f.added))}</span> <span class=\"minus\">-${grouped(nat(f.removed))}</span></span>")
+    }
+}
+
+priv fn ref_table(mut b: std.bytes.Bytes, p: BrowsePlace, rows: Vec<RefRowView>, kind: str, title: str, none: str) {
+    let count: u64 = 0
+    for r in rows {
+        if r.kind == kind { count += 1 }
+    }
+    b.push_str("<section><div class=\"sec\"><h2>$title</h2><span class=\"dim\">${grouped(count)}</span></div>")
+    if count == 0 {
+        b.push_str("<p class=\"dim\">$none</p></section>")
+        return
+    }
+    let cols: Vec<(str, str)> = [("", "Name"), ("", "Last commit")]
+    if !p.hub { cols.push(("", "Change")) }
+    cols.push(("r", "Age"))
+    open_table(mut b, "list", title, cols)
+    b.push_str("<tbody>")
+    for first in [true, false] {
+        for r in rows {
+            if r.kind != kind || r.is_default != first { continue }
+            b.push_str("<tr role=\"row\"><td role=\"cell\"><a class=\"job\" href=\"${place_url(p, "tree", r.name, "")}\">")
+            escape_into(mut b, r.name)
+            b.push_str("</a>")
+            ref_tags(mut b, r)
+            b.push_str("</td><td role=\"cell\" class=\"dim brk\">")
+            escape_into(mut b, r.summary)
+            if !p.hub {
+                b.push_str("</td><td role=\"cell\" class=\"n\">")
+                cr_link(mut b, p, r.cr_number)
+            }
+            b.push_str("</td><td role=\"cell\" class=\"r n dim\">")
+            escape_into(mut b, r.age)
+            b.push_str("</td></tr>")
+        }
+    }
+    b.push_str("</tbody>")
+    close_table(mut b)
+    b.push_str("</section>")
+}
+
+priv fn empty_panel(mut b: std.bytes.Bytes, p: BrowsePlace) {
+    if p.hub {
+        empty(mut b, "Nothing has been synced here yet.")
+        return
+    }
+    b.push_str("<div class=\"panel pad\"><h2>Push a repo you already have</h2><pre class=\"gap\" tabindex=\"0\">git remote add ichor ")
+    escape_into(mut b, p.clone_url)
+    b.push_str("\ngit push -u ichor ")
+    escape_into(mut b, p.git_ref)
+    b.push_str("</pre></div><section class=\"panel pad\"><h2>Start from nothing</h2><pre class=\"gap\" tabindex=\"0\">git clone ")
+    escape_into(mut b, p.clone_url)
+    b.push_str(" work\ncd work\ngit switch -c ")
+    escape_into(mut b, p.git_ref)
+    b.push_str("\necho \"# ")
+    escape_into(mut b, p.repo_name)
+    b.push_str("\" &gt; README.md\ngit add README.md\ngit commit -m \"First commit\"\ngit push -u origin ")
+    escape_into(mut b, p.git_ref)
+    b.push_str("</pre></section>")
+}
+
+/// The newest check runs of a repo. With `base`, each commit links to its page.
+pub fn render_repo_checks_panel(mut b: std.bytes.Bytes, runs: Vec<forge.CheckRun>, base: str = "") {
+    if runs.is_empty() {
+        empty(mut b, "No checks have run yet.")
+        return
+    }
+    open_table(mut b, "list", "Checks", [("", "Check"), ("", "Result"), ("", "Commit"), ("r", "Took"), ("r", "Started")])
+    b.push_str("<tbody>")
+    for r in runs {
+        let (tone, word) = match r.state {
+            "success" | "passed" => ("ok", "Passed")
+            "failure" | "failed" | "error" => ("bad", "Failed")
+            "cancelled" | "skipped" | "neutral" => ("off", r.state.clone())
+            _ => ("busy", r.state.clone())
+        }
+        b.push_str("<tr role=\"row\"><td role=\"cell\">")
+        let linked = local_or_web(r.target_url)
+        if linked {
+            b.push_str("<a class=\"job\" href=\"")
+            escape_into(mut b, r.target_url)
+            b.push_str("\">")
+        } else {
+            b.push_str("<span class=\"job\">")
+        }
+        escape_into(mut b, r.context)
+        b.push_str(if linked { "</a>" } else { "</span>" })
+        if !r.summary.is_empty() {
+            b.push_str("<span class=\"sub\">")
+            escape_into(mut b, r.summary)
+            b.push_str("</span>")
+        }
+        b.push_str("</td><td role=\"cell\">")
+        status(mut b, tone, word)
+        b.push_str("</td><td role=\"cell\" class=\"mono n\">")
+        if base.is_empty() || r.commit_sha.is_empty() {
+            escape_into(mut b, clip(r.commit_sha, 8))
+        } else {
+            b.push_str("<a href=\"$base/commit/${url_part(r.commit_sha, false)}\">")
+            escape_into(mut b, clip(r.commit_sha, 8))
+            b.push_str("</a>")
+        }
+        b.push_str("</td><td role=\"cell\" class=\"r n dim\">${if r.duration_ms > 0 { format_duration(nat(r.duration_ms) / 1000) } else { "" }}</td><td role=\"cell\" class=\"r n dim\">${format_when(r.created_at)}</td></tr>")
+        if tone == "bad" && !r.log_tail.is_empty() {
+            b.push_str("<tr class=\"logrow\" role=\"row\"><td colspan=\"5\" role=\"cell\"><details><summary>Show the end of the log</summary><div class=\"log\" tabindex=\"0\" role=\"region\" aria-label=\"Log tail\">")
+            escape_into(mut b, plain_log(r.log_tail))
+            b.push_str("</div></details></td></tr>")
+        }
+    }
+    b.push_str("</tbody>")
+    close_table(mut b)
+}
+
+/// Every browsing page of the local portal. `active_tab` is `code`, `commits`, `branches` or
+/// `checks`; `checks` draws `checks` in place of `body`. `sync_label` is "Only on this machine",
+/// "On ichor.run", or "On ichor.run, update waiting"; empty leaves it out. A viewer who is not
+/// signed in gets the read-only page, and `guest` shows that page to someone who is.
+pub fn render_local_browse_page(badges: RailBadges, viewer: ViewerContext, repo: RepoCardView, sync_label: str, active_tab: str, p: BrowsePlace, refs: Vec<RefRowView>, body: BrowseBody, checks: Vec<forge.CheckRun>, flash_kind: str, flash_msg: str, guest: bool = false) -> str {
+    let b = std.bytes.Bytes.with_capacity(131_072)
+    let out = guest || !viewer.authenticated
+    let admin = viewer.is_admin && !out
+    let tab = match active_tab {
+        "commits" | "branches" => active_tab.clone()
+        "checks" => if out { "code" } else { "checks" }
+        _ => "code"
+    }
+    let blank = body is .Empty
+    let landing = tab == "code" && (blank || (p.path.is_empty() && body is .Tree { .. }))
+    open_repo(mut b, with_viewer(badges, viewer), repo, out, flash_kind, flash_msg, BROWSE_CSS)
+    if landing { repo_lead(mut b, repo, out, admin, sync_label, admin && !blank && sync_label == "Only on this machine") }
+    if !out && (landing || tab == "checks") { fork_gate(mut b, repo, admin) }
+    let at = if p.git_ref.is_empty() { repo.default_branch.clone() } else { p.git_ref.clone() }
+    repo_tabs(mut b, repo, tab, out, place_url(p, "commits", at, ""), if at == repo.default_branch { "" } else { place_url(p, "tree", at, "") })
+    if tab == "checks" {
+        render_repo_checks_panel(mut b, checks, p.base)
+    } else if blank {
+        let place = p.clone()
+        place.git_ref = at
+        if place.clone_url.is_empty() { place.clone_url = repo.clone_url.clone() }
+        render_browse_body(mut b, place, refs, body)
+        if !out && repo.visibility != "public" { b.push_str("<p class=\"dim gap-m\">Private until you publish it.</p>") }
+    } else {
+        render_browse_body(mut b, p, refs, body)
+    }
+    close_main(mut b)
+    close_page(mut b)
+}
+
+/// Every browsing page of ichor.run. Nothing on it depends on who is reading, so one copy can be
+/// cached for everyone. Only the top of a repo has the large header and `recent`. The old page's
+/// `current_*`, `files`, `commits`, `blob_content` and `readme_text` are not read here.
+pub fn render_hub_browse_page(repo: HubRepoPageView, p: BrowsePlace, refs: Vec<RefRowView>, recent: Vec<CommitRowView>, body: BrowseBody) -> str {
+    let b = std.bytes.Bytes.with_capacity(131_072)
+    let landing = body is .Empty || (p.path.is_empty() && body is .Tree { .. })
+    open_hub(mut b, repo, p.path, true, landing)
+    if landing {
+        hub_about(mut b, repo)
+    } else {
+        b.push_str("<div class=\"slim\"><h1><span>")
+        escape_into(mut b, repo.owner)
+        b.push_str(" / </span><a href=\"${p.base}\">")
+        escape_into(mut b, repo.name)
+        b.push_str("</a></h1>")
+        hub_status(mut b, repo)
+        b.push_str("</div>")
+    }
+    let home = false
+    let branches: i64 = 0
+    for r in refs {
+        if r.kind == "branch" { branches += 1 }
+        if r.is_default && r.name == p.git_ref { home = true }
+    }
+    let tab = match body {
+        .Log { .. } | .Commit { .. } => "commits"
+        .Refs { .. } => "branches"
+        _ => "code"
+    }
+    b.push_str("<nav class=\"tabs\" aria-label=\"Repo\">")
+    repo_tab(mut b, if home || p.git_ref.is_empty() { p.base } else { place_url(p, "tree", p.git_ref, "") }, tab == "code", "Code", 0)
+    if !p.git_ref.is_empty() { repo_tab(mut b, place_url(p, "commits", p.git_ref, ""), tab == "commits", "Commits", 0) }
+    repo_tab(mut b, place_url(p, "branches", "", ""), tab == "branches", "Branches", branches)
+    b.push_str("</nav>")
+    let aside = landing && !recent.is_empty()
+    if aside { b.push_str("<div class=\"cols\"><div>") }
+    render_browse_body(mut b, p, refs, body)
+    if aside {
+        b.push_str("</div><aside class=\"side\" aria-label=\"History\"><section><h2>Recent commits</h2><ol class=\"log2\">")
+        for c in recent {
+            b.push_str("<li><a class=\"repo\" href=\"${place_url(p, "commit", c.sha, "")}\"><strong>")
+            escape_into(mut b, c.summary)
+            b.push_str("</strong></a><span>")
+            escape_into(mut b, "${c.author}, ${c.age}")
+            b.push_str(" <span class=\"mono\">")
+            escape_into(mut b, c.short_sha)
+            b.push_str("</span></span>")
+            checks_pill(mut b, c.checks)
+            b.push_str("</li>")
+        }
+        b.push_str("</ol></section></aside></div>")
+    }
+    close_hub(mut b)
+}
+
+/// Markdown as a README uses it: headings, lists, quotes and callouts, tables, fenced code, links
+/// and images. `p.path` is the folder the text sits in. Raw HTML never reaches the page: a line
+/// that is only tags is dropped and any other tag is shown as text.
+pub fn render_markdown_into(mut b: std.bytes.Bytes, text: str, p: BrowsePlace) {
+    let slugs: Map<str, u64> = Map.new()
+    let lines: Vec<str> = []
+    for line in text.replace("\r\n", "\n").replace("\t", "    ").lines() { lines.push(line.clone()) }
+    md_blocks(mut b, lines, p, 0, mut slugs)
+}
+
+priv fn md_blocks(mut b: std.bytes.Bytes, lines: Vec<str>, p: BrowsePlace, depth: u64, mut slugs: Map<str, u64>) {
+    let i: u64 = 0
+    let count = lines.len()
+    let closes = true
+    while i < count {
+        let line = lines[i]
+        let t = line.trim()
+        let indent = md_indent(line)
+        if t.is_empty() || md_only_tags(t) {
+            i += 1
+            continue
+        }
+        if t.starts_with("<!--") {
+            let k = if closes { i } else { count }
+            while k < count && !lines[k].contains("-->") { k += 1 }
+            closes = k < count
+            i = if closes { k + 1 } else { i + 1 }
+            continue
+        }
+        let fence = md_fence(t)
+        if fence > 0 || indent >= 4 {
+            b.push_str("<pre tabindex=\"0\"><code>")
+            if fence > 0 { i += 1 }
+            while i < count {
+                let raw = lines[i]
+                let bare = raw.trim()
+                if fence > 0 {
+                    if md_fence(bare) >= fence && bare.byte(0) == t.byte(0) && md_run(bare, 0) == bare.len() {
+                        i += 1
+                        break
+                    }
+                } else if !bare.is_empty() && md_indent(raw) < 4 {
+                    break
+                }
+                escape_into(mut b, md_dedent(raw, if fence > 0 { indent } else { 4 }))
+                b.push_str("\n")
+                i += 1
+            }
+            b.push_str("</code></pre>")
+            continue
+        }
+        let level = md_heading(t)
+        if level > 0 {
+            let title = t[level..t.len()].trim()
+            let end = title.len()
+            while end > 0 && title.byte(end - 1) == '#' { end -= 1 }
+            if end == 0 || title.byte(end - 1) != ' ' { end = title.len() }
+            md_title(mut b, title[0..end].trim(), if level == 1 { "h2" } else { "h3" }, p, mut slugs)
+            i += 1
+            continue
+        }
+        if md_rule(t) {
+            b.push_str("<hr>")
+            i += 1
+            continue
+        }
+        if t.starts_with(">") && depth < MD_DEPTH {
+            let inner: Vec<str> = []
+            while i < count {
+                let q = lines[i].trim()
+                if !q.starts_with(">") { break }
+                let skip: u64 = if q.starts_with("> ") { 2 } else { 1 }
+                inner.push(q[skip..q.len()].clone())
+                i += 1
+            }
+            let label = match inner[0].trim() {
+                "[!NOTE]" => "Note"
+                "[!TIP]" => "Tip"
+                "[!IMPORTANT]" => "Important"
+                "[!WARNING]" => "Warning"
+                "[!CAUTION]" => "Caution"
+                _ => ""
+            }
+            if label.is_empty() {
+                b.push_str("<blockquote>")
+                md_blocks(mut b, inner, p, depth + 1, mut slugs)
+                b.push_str("</blockquote>")
+            } else {
+                inner[0] = ""
+                b.push_str("<div class=\"call${if label == "Warning" || label == "Caution" { " hot" } else { "" }}\"><b>$label</b>")
+                md_blocks(mut b, inner, p, depth + 1, mut slugs)
+                b.push_str("</div>")
+            }
+            continue
+        }
+        let item = md_item(line)
+        if item.0 > 0 && depth < MD_DEPTH {
+            i = md_list(mut b, lines, i, p, depth, mut slugs)
+            continue
+        }
+        if t.contains("|") && i + 1 < count && md_divider(lines[i + 1]) {
+            i = md_table(mut b, lines, i, p)
+            continue
+        }
+        let para = t.clone()
+        i += 1
+        let under = ""
+        while i < count {
+            let next = lines[i].trim()
+            if next.is_empty() { break }
+            if md_underline(next, '=') || md_underline(next, '-') {
+                under = if next.byte(0) == '=' { "h2" } else { "h3" }
+                i += 1
+                break
+            }
+            if md_starts(lines[i]) { break }
+            para.push("\n")
+            para.push(next)
+            i += 1
+        }
+        if under.is_empty() {
+            b.push_str("<p>")
+            md_inline(mut b, para, p, 0, false)
+            b.push_str("</p>")
+        } else {
+            md_title(mut b, para, under, p, mut slugs)
+        }
+    }
+}
+
+/// A list from `start`, with whatever is nested in its items. Returns the line after it.
+priv fn md_list(mut b: std.bytes.Bytes, lines: Vec<str>, start: u64, p: BrowsePlace, depth: u64, mut slugs: Map<str, u64>) -> u64 {
+    let count = lines.len()
+    let first = md_item(lines[start])
+    let base = md_indent(lines[start])
+    let tag = if first.1 { "ol" } else { "ul" }
+    b.push_str(if first.1 && first.2 != 1 { "<ol start=\"${first.2}\">" } else { "<$tag>" })
+    let i = start
+    while i < count {
+        let head = md_item(lines[i])
+        if head.0 == 0 || head.1 != first.1 || md_indent(lines[i]) > base + 1 || md_indent(lines[i]) + 1 < base { break }
+        let inner: Vec<str> = [lines[i][head.0..lines[i].len()].clone()]
+        i += 1
+        let gap = false
+        while i < count {
+            let line = lines[i]
+            if line.trim().is_empty() {
+                gap = true
+                inner.push("")
+                i += 1
+                continue
+            }
+            if md_indent(line) < base + 2 && (gap || md_starts(line)) { break }
+            gap = false
+            inner.push(md_dedent(line, head.0))
+            i += 1
+        }
+        // The first lines are the item itself, not a paragraph in it.
+        let lead: str = ""
+        let k: u64 = 0
+        while k < inner.len() && !inner[k].trim().is_empty() && !md_starts(inner[k]) {
+            if k > 0 { lead.push("\n") }
+            lead.push(inner[k].trim())
+            k += 1
+        }
+        b.push_str("<li>")
+        md_inline(mut b, lead, p, 0, false)
+        let rest: Vec<str> = []
+        for r in k..inner.len() { rest.push(inner[r].clone()) }
+        md_blocks(mut b, rest, p, depth + 1, mut slugs)
+        b.push_str("</li>")
+    }
+    b.push_str("</$tag>")
+    i
+}
+
+priv fn md_table(mut b: std.bytes.Bytes, lines: Vec<str>, start: u64, p: BrowsePlace) -> u64 {
+    let head = md_cells(lines[start])
+    let right: Vec<bool> = []
+    for c in md_cells(lines[start + 1]) { right.push(c.ends_with(":") && !c.starts_with(":")) }
+    b.push_str("<div class=\"scroll\" tabindex=\"0\" role=\"region\" aria-label=\"Table\"><table><thead><tr>")
+    for k in 0..head.len() {
+        b.push_str(if k < right.len() && right[k] { "<th class=\"r\">" } else { "<th>" })
+        md_inline(mut b, head[k], p, 0, false)
+        b.push_str("</th>")
+    }
+    b.push_str("</tr></thead><tbody>")
+    let i = start + 2
+    while i < lines.len() && lines[i].contains("|") {
+        let cells = md_cells(lines[i])
+        b.push_str("<tr>")
+        for k in 0..std.num.min(cells.len(), head.len()) {
+            b.push_str(if k < right.len() && right[k] { "<td class=\"r\">" } else { "<td>" })
+            md_inline(mut b, cells[k], p, 0, false)
+            b.push_str("</td>")
+        }
+        b.push_str("</tr>")
+        i += 1
+    }
+    b.push_str("</tbody></table></div>")
+    i
+}
+
+/// The cells of one row. `\|` is a bar inside a cell.
+priv fn md_cells(line: str) -> Vec<str> {
+    let t = line.trim()
+    let from: u64 = if t.starts_with("|") { 1 } else { 0 }
+    let out: Vec<str> = []
+    let cell: str = ""
+    let i = from
+    let start = from
+    while i < t.len() {
+        if t.byte(i) == '\\' && i + 1 < t.len() && t.byte(i + 1) == '|' {
+            cell.push(t[start..i])
+            cell.push("|")
+            i += 2
+            start = i
+        } else if t.byte(i) == '|' {
+            cell.push(t[start..i])
+            out.push(cell.trim().clone())
+            cell = ""
+            i += 1
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    cell.push(t[start..t.len()])
+    if !cell.trim().is_empty() { out.push(cell.trim().clone()) }
+    out
+}
+
+/// The `| --- | ---: |` line under a table's head.
+priv fn md_divider(line: str) -> bool {
+    let t = line.trim()
+    if !t.contains("|") || !t.contains("-") { return false }
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c != '|' && c != '-' && c != ':' && c != ' ' { return false }
+    }
+    true
+}
+
+priv fn md_title(mut b: std.bytes.Bytes, title: str, tag: str, p: BrowsePlace, mut slugs: Map<str, u64>) {
+    let inner = std.bytes.Bytes.new()
+    md_inline(mut inner, title, p, 0, false)
+    let html = inner.to_str() ?? ""
+    let slug = md_slug(html)
+    if slug.is_empty() {
+        b.push_str("<$tag>")
+    } else {
+        let seen = slugs.get(slug) ?? 0
+        slugs.insert(slug.clone(), seen + 1)
+        b.push_str("<$tag id=\"h-$slug${if seen > 0 { "-$seen" } else { "" }}\">")
+    }
+    b.push_str(html)
+    b.push_str("</$tag>")
+}
+
+/// The name other pages link a heading by, from its rendered text.
+priv fn md_slug(html: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let skip: u8 = 0
+    for i in 0..html.len() {
+        let c = html.byte(i)
+        if skip != 0 {
+            if c == skip { skip = 0 }
+        } else if c == '<' {
+            skip = '>'
+        } else if c == '&' {
+            skip = ';'
+        } else if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32)
+        } else if c == ' ' || c == '\n' {
+            b.push_byte('-')
+        } else if md_word(c) || c == '-' || c == '_' {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+/// A letter, a digit, or part of a character outside ASCII.
+priv fn md_word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 128
+}
+
+priv fn md_indent(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == ' ' { n += 1 }
+    n
+}
+
+priv fn md_dedent(line: str, n: u64) -> str { line[std.num.min(md_indent(line), n)..line.len()].clone() }
+
+/// How often the byte at `at` repeats from there.
+priv fn md_run(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && s.byte(i) == s.byte(at) { i += 1 }
+    i - at
+}
+
+priv fn md_fence(t: str) -> u64 {
+    if !t.starts_with("```") && !t.starts_with("~~~") { return 0 }
+    let n = md_run(t, 0)
+    if t.byte(0) == '`' && t[n..t.len()].contains("`") { 0 } else { n }
+}
+
+priv fn md_heading(t: str) -> u64 {
+    if !t.starts_with("#") { return 0 }
+    let n = md_run(t, 0)
+    if n < 7 && n < t.len() && t.byte(n) == ' ' { n } else { 0 }
+}
+
+priv fn md_underline(t: str, mark: u8) -> bool { t.len() > 1 && t.byte(0) == mark && md_run(t, 0) == t.len() }
+
+priv fn md_rule(t: str) -> bool {
+    let bare = t.replace(" ", "")
+    bare.len() > 2 && (md_underline(bare, '-') || md_underline(bare, '*') || md_underline(bare, '_'))
+}
+
+/// Where the text of a list item starts, whether it is numbered, and its number. 0 is no item.
+priv fn md_item(line: str) -> (u64, bool, u64) {
+    let at = md_indent(line)
+    let i = at
+    while i < line.len() && i < at + 9 && line.byte(i) >= '0' && line.byte(i) <= '9' { i += 1 }
+    if i >= line.len() { return (0, false, 0) }
+    let numbered = i > at
+    let c = line.byte(i)
+    let mark = if numbered { c == '.' || c == ')' } else { c == '-' || c == '*' || c == '+' }
+    if !mark || i + 1 >= line.len() || line.byte(i + 1) != ' ' || md_rule(line.trim()) { return (0, false, 0) }
+    (i + 2, numbered, if numbered { std.num.parse_u64(line[at..i]) ?? 1 } else { 0 })
+}
+
+/// Whether a line ends the paragraph above it.
+priv fn md_starts(line: str) -> bool {
+    let t = line.trim()
+    md_fence(t) > 0 || md_heading(t) > 0 || md_rule(t) || t.starts_with(">") || t.starts_with("<!--") || md_only_tags(t) || md_item(line).0 > 0
+}
+
+/// Whether a line is HTML tags and nothing else.
+priv fn md_only_tags(t: str) -> bool {
+    if t.len() < 3 || t.byte(0) != '<' || t.starts_with("<!--") { return false }
+    let tag = false
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if tag {
+            if c == '>' { tag = false }
+        } else if c == '<' {
+            if i + 1 >= t.len() || !(t.byte(i + 1) == '/' || t.byte(i + 1) == '!' || md_word(t.byte(i + 1))) { return false }
+            tag = true
+        } else if c != ' ' {
+            return false
+        }
+    }
+    !tag
+}
+
+/// Code, emphasis, links and images inside one block. `linked` is set inside a link, which cannot
+/// hold another.
+priv fn md_inline(mut b: std.bytes.Bytes, s: str, p: BrowsePlace, depth: u64, linked: bool) {
+    let end = s.len()
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < end {
+        let c = s.byte(i)
+        let stop = std.num.min(end, i + MD_SPAN)
+        if c == '\\' && i + 1 < end && s.byte(i + 1) > 32 && s.byte(i + 1) < 127 && !md_word(s.byte(i + 1)) {
+            escape_into(mut b, s[from..i])
+            from = i + 1
+            i += 2
+            continue
+        }
+        if c == '`' {
+            let ticks = md_run(s, i)
+            let k = i + ticks
+            while k < stop && (s.byte(k) != '`' || md_run(s, k) != ticks) {
+                k += if s.byte(k) == '`' { md_run(s, k) } else { 1 }
+            }
+            if k < stop {
+                escape_into(mut b, s[from..i])
+                b.push_str("<code>")
+                let code = s[i + ticks..k]
+                escape_into(mut b, if code.trim().is_empty() { code } else { code.trim() })
+                b.push_str("</code>")
+                i = k + ticks
+                from = i
+            } else {
+                i += ticks
+            }
+            continue
+        }
+        if (c == '*' || c == '_') && depth < 4 {
+            let marks = std.num.min(md_run(s, i), 2)
+            let open = i + marks
+            let close = if c == '_' && i > 0 && md_word(s.byte(i - 1)) { 0 } else { md_close(s, open, stop, c, marks) }
+            if close > 0 {
+                let tag = if marks == 2 { "b" } else { "em" }
+                escape_into(mut b, s[from..i])
+                b.push_str("<$tag>")
+                md_inline(mut b, s[open..close], p, depth + 1, linked)
+                b.push_str("</$tag>")
+                i = close + marks
+                from = i
+            } else {
+                i += md_run(s, i)
+            }
+            continue
+        }
+        let image = c == '!' && i + 1 < end && s.byte(i + 1) == '['
+        if c == '[' || image {
+            let open = if image { i + 1 } else { i }
+            let mid = md_pair(s, open, stop, '[', ']')
+            let close = if mid > 0 && mid + 1 < end && s.byte(mid + 1) == '(' { md_pair(s, mid + 1, stop, '(', ')') } else { 0 }
+            if close > 0 {
+                escape_into(mut b, s[from..i])
+                let label = s[open + 1..mid]
+                let to = md_target(s[mid + 2..close], p, image)
+                if image {
+                    let alt = if label.is_empty() { "image" } else { label }
+                    if to.0 == "here" {
+                        b.push_str("<img loading=\"lazy\" src=\"${to.1}\" alt=\"")
+                        escape_into(mut b, label)
+                        b.push_str("\">")
+                    } else if to.0 == "web" && !linked {
+                        b.push_str("<a rel=\"nofollow noopener noreferrer\" href=\"${to.1}\">Image: ")
+                        escape_into(mut b, alt)
+                        b.push_str("</a>")
+                    } else {
+                        escape_into(mut b, alt)
+                    }
+                } else if to.0.is_empty() || linked || depth > 3 {
+                    if depth > 3 { escape_into(mut b, label) } else { md_inline(mut b, label, p, depth + 1, linked) }
+                } else {
+                    b.push_str(if to.0 == "web" { "<a rel=\"nofollow noopener noreferrer\" href=\"${to.1}\">" } else { "<a href=\"${to.1}\">" })
+                    md_inline(mut b, label, p, depth + 1, true)
+                    b.push_str("</a>")
+                }
+                i = close + 1
+                from = i
+                continue
+            }
+        }
+        i += 1
+    }
+    escape_into(mut b, s[from..end])
+}
+
+/// Where an emphasis opened before `at` closes, or 0.
+priv fn md_close(s: str, at: u64, stop: u64, mark: u8, marks: u64) -> u64 {
+    if at >= stop || s.byte(at) == ' ' || s.byte(at) == '\n' { return 0 }
+    let i = at + 1
+    while i < stop {
+        if s.byte(i) != mark {
+            i += 1
+            continue
+        }
+        let run = md_run(s, i)
+        let after = i + run
+        let fits = if marks == 2 { run >= 2 } else { run != 2 }
+        if fits && s.byte(i - 1) != ' ' && s.byte(i - 1) != '\\' && (mark != '_' || after >= s.len() || !md_word(s.byte(after))) {
+            let close = after - marks
+            return if after <= stop { close } else { 0 }
+        }
+        i = after
+    }
+    0
+}
+
+/// Where the bracket at `at` closes, or 0.
+priv fn md_pair(s: str, at: u64, stop: u64, open: u8, close: u8) -> u64 {
+    let depth: u64 = 0
+    let i = at
+    while i < stop {
+        let c = s.byte(i)
+        if c == '\\' {
+            i += 1
+        } else if c == open {
+            depth += 1
+        } else if c == close {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+        i += 1
+    }
+    0
+}
+
+/// Where a link goes: `web`, `here` for this repo, or empty when it may not be followed. The second
+/// part is the address, safe inside an attribute.
+priv fn md_target(raw: str, p: BrowsePlace, image: bool) -> (str, str) {
+    let url: str = raw.trim().replace("\n", " ").split(" ")[0].clone()
+    if url.starts_with("<") && url.ends_with(">") && url.len() > 1 { url = url[1..url.len() - 1].clone() }
+    let lower = std.text.ascii_lower_str(url)
+    if lower.starts_with("https://") || lower.starts_with("http://") { return ("web", escape_html(url)) }
+    if url.is_empty() || url.starts_with("//") || url.contains("\\") { return ("", "") }
+    let cut = url.find("#") ?? url.len()
+    let mark = if cut < url.len() { url_decode(url[cut + 1..url.len()].clone().replace("+", "%2B")) } else { "" }
+    if cut == 0 {
+        return if image || mark.is_empty() { ("", "") } else { ("here", "#h-${url_part(std.text.ascii_lower_str(mark), false)}") }
+    }
+    let path = url_decode(url[0..cut].clone().split("?")[0].replace("+", "%2B"))
+    if path.split("/")[0].contains(":") { return ("", "") }
+    let parts: Vec<str> = []
+    if !path.starts_with("/") {
+        for part in p.path.split("/") {
+            if !part.is_empty() { parts.push(part.clone()) }
+        }
+    }
+    for part in path.split("/") {
+        if part == ".." {
+            if parts.is_empty() { return ("", "") }
+            let _ = parts.pop() ?? ""
+        } else if !part.is_empty() && part != "." {
+            parts.push(part.clone())
+        }
+    }
+    let to = std.text.join(parts, "/")
+    if image { return if to.is_empty() { ("", "") } else { ("here", place_url(p, "raw", p.git_ref, to)) } }
+    if to.is_empty() || path.ends_with("/") { return ("here", place_url(p, "tree", p.git_ref, to)) }
+    let href = place_url(p, "blob", p.git_ref, to)
+    // Only line numbers mean anything on a file page, which shows Markdown as source.
+    let range = mark.split("-")
+    if !mark.starts_with("L") || range.len() > 2 { return ("here", href) }
+    let first = std.num.parse_u64(range[0].replace("L", "")) ?? 0
+    if first == 0 { return ("here", href) }
+    if range.len() == 1 { return ("here", "$href#L$first") }
+    let last = std.num.parse_u64(range[1].replace("L", "")) ?? first
+    ("here", "${add_query(href, "lines=$first-$last")}#L$first")
+}

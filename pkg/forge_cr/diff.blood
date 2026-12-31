@@ -24,6 +24,8 @@ pub struct FileDiff {
     pub old_path: str
     pub new_path: str
     pub status: str
+    pub old_oid: str = ""
+    pub new_oid: str = ""
     pub insertions: i64 = 0
     pub deletions: i64 = 0
     pub hunks: Vec<DiffHunk> = []
@@ -58,7 +60,7 @@ priv fn parse_files(raw: str) -> Vec<FileDiff> fails { forge.Error } {
             new_path = fields[i].clone()
             i += 1
         }
-        files.push(FileDiff { old_path, new_path, status: kind })
+        files.push(FileDiff { old_path, new_path, status: kind, old_oid: info[2].clone(), new_oid: info[3].clone() })
     }
     files
 }
@@ -119,7 +121,7 @@ pub fn compute_cr_diff(mut store: forge.ForgeStore, repo: forge.Repo, cr_id: i64
     let from_sha = if base_rev == 0 { rev.base_sha.clone() } else { revision(mut store, cr_id, base_rev)?.commit_sha }
     let to_sha = rev.commit_sha.clone()
     let args: Vec<str> = [
-        "diff", "--raw", "-z", "--patch", "--unified=3", "--no-color", "--no-ext-diff", "--no-textconv",
+        "diff", "--raw", "--no-abbrev", "--find-renames", "-z", "--patch", "--unified=3", "--no-color", "--no-ext-diff", "--no-textconv",
         from_sha.clone(), to_sha.clone(), "--",
     ]
     if !file_filter.is_empty() { args.push(file_filter.clone()) }
@@ -148,4 +150,60 @@ pub fn compute_cr_diff(mut store: forge.ForgeStore, repo: forge.Repo, cr_id: i64
 
 pub fn diff_to_json(d: StructuredDiff) -> str {
     std.json.encode(d)
+}
+
+priv fn anchor_path(file: FileDiff, side: str) -> str {
+    if side == "old" { file.old_path.clone() } else { file.new_path.clone() }
+}
+
+priv fn side_rows(hunk: DiffHunk, side: str) -> Vec<u64> {
+    let rows: Vec<u64> = []
+    for i in 0..hunk.lines.len() {
+        let line = hunk.lines[i]
+        if (side == "old" && line.old_line > 0) || (side == "new" && line.new_line > 0) { rows.push(i) }
+    }
+    rows
+}
+
+priv fn fingerprint_part(mut data: std.bytes.Bytes, text: str) {
+    data.push_u64_be(text.len())
+    data.push_str(text)
+}
+
+priv fn range_digest(hunk: DiffHunk, rows: [u64], side: str, start: u64, end: u64) -> Option<str> {
+    if start >= end || end > rows.len() { return .None }
+    let changed = false
+    let before = start
+    let after = end
+    while before > 0 && start - before < 3 && hunk.lines[rows[before - 1]].kind == "ctx" { before -= 1 }
+    while after < rows.len() && after - end < 3 && hunk.lines[rows[after]].kind == "ctx" { after += 1 }
+    let data = std.bytes.Bytes.new()
+    data.push_str("review-anchor-v1")
+    fingerprint_part(mut data, side)
+    data.push_u64_be(start - before)
+    data.push_u64_be(end - start)
+    for i in before..after {
+        let line = hunk.lines[rows[i]]
+        if line.kind == "add" || line.kind == "del" { changed = true }
+        fingerprint_part(mut data, line.kind)
+        fingerprint_part(mut data, line.text)
+    }
+    if !changed { return .None }
+    .Some(netffi.hex_encode(std.crypto.sha256(data.view_of())))
+}
+
+pub fn compute_anchor_fingerprint(diff: StructuredDiff, path: str, side: str, start_line: i64, end_line: i64) -> Option<(str, str)> {
+    if start_line < 1 || end_line < start_line || (side != "old" && side != "new") { return .None }
+    for file in diff.files {
+        if anchor_path(file, side) != path { continue }
+        for hunk in file.hunks {
+            let first = if side == "old" { hunk.old_start } else { hunk.new_start }
+            if first < 1 || start_line < first { continue }
+            let rows = side_rows(hunk, side)
+            if range_digest(hunk, rows, side, (start_line - first).to_u64(), (end_line - first).to_u64() + 1) is .Some(digest) {
+                return .Some((hunk.hunk_id.clone(), digest))
+            }
+        }
+    }
+    .None
 }

@@ -1,0 +1,314 @@
+namespace forge
+
+pub struct RefInfo {
+    pub name: str
+    pub kind: str
+    pub sha: str
+    pub timestamp: i64
+    pub is_default: bool = false
+}
+
+pub struct PathCommit {
+    pub sha: str
+    pub subject: str
+    pub timestamp: i64
+}
+
+pub struct FileData {
+    pub mode: str
+    pub size: i64
+    pub bytes: Vec<u8> = []
+}
+
+pub struct FileChange {
+    pub path: str
+    pub old_path: str = ""
+    pub added: i64 = 0
+    pub removed: i64 = 0
+    pub binary: bool = false
+    pub shown: bool = true
+}
+
+pub struct CommitChanges {
+    pub files: Vec<FileChange> = []
+    pub patch: str = ""
+}
+
+priv fn browse_oid(s: str) -> bool {
+    if s.len() < 7 || s.len() > 64 { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_hexdigit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn decode_utf8_lossy(bytes: [u8]) -> str {
+    std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => {
+            let clean = std.bytes.Bytes.with_capacity(bytes.len())
+            clean.push_bytes(bytes)
+            let i: u64 = 0
+            while i < bytes.len() {
+                let width = std.bytes.utf8_step(bytes, i) ?? 0
+                if width == 0 { clean.set(i, '?') }
+                i += std.num.max(1u64, width)
+            }
+            clean.into_str_lossy()
+        }
+    }
+}
+
+priv fn git_metadata(disk: str, args: [str], input: str = "") -> str needs { netffi.RawNet } fails { Error } {
+    let result = git_exec(disk, args, input)?
+    if result.exit_code != 0 { fail Error.Git { detail: decode_utf8_lossy(result.stderr) } }
+    decode_utf8_lossy(result.stdout)
+}
+
+priv fn peel_commit(disk: str, name: str) -> Option<str> needs { netffi.RawNet } fails { Error } {
+    let r = git_exec(disk, ["--literal-pathspecs", "rev-parse", "--verify", "--quiet", "--end-of-options", "${name}^{commit}"], "")?
+    if r.exit_code == 1 { return .None }
+    if r.exit_code != 0 { fail Error.Git { detail: "cannot resolve commit" } }
+    .Some(decode_utf8_lossy(r.stdout).trim())
+}
+
+pub fn resolve_ref_sha(disk: str, git_ref: str) -> Option<str> needs { netffi.RawNet } fails { Error } {
+    if !valid_subpath(git_ref) || git_ref.starts_with("-") || git_ref.contains("..") ||
+        git_ref.contains(":") || git_ref.contains("^") || git_ref.contains("~") ||
+        git_ref.contains("@{") || git_ref.contains("\n") {
+        fail Error.Invalid { detail: "invalid revision" }
+    }
+    if git_ref == "HEAD" || git_ref.starts_with("refs/heads/") || git_ref.starts_with("refs/tags/") ||
+        ((git_ref.len() == 40 || git_ref.len() == 64) && browse_oid(git_ref)) {
+        return peel_commit(disk, git_ref)?
+    }
+    if peel_commit(disk, "refs/heads/$git_ref")? is .Some(head) { return .Some(head) }
+    if peel_commit(disk, "refs/tags/$git_ref")? is .Some(tag) { return .Some(tag) }
+    if browse_oid(git_ref) { return peel_commit(disk, git_ref)? }
+    .None
+}
+
+pub fn list_refs(disk: str, default_branch: str = "") -> Vec<RefInfo> needs { netffi.RawNet } fails { Error } {
+    let refs: Vec<RefInfo> = []
+    let data = git_metadata(disk, ["--literal-pathspecs", "for-each-ref",
+        "--format=%(refname)%09%(objecttype)%09%(objectname)%09%(*objecttype)%09%(*objectname)%09%(creatordate:unix)%09%(HEAD)",
+        "refs/heads/", "refs/tags/"])?
+    for line in data.lines() {
+        let f = line.split("\t")
+        if f.len() != 7 { continue }
+        let branch = f[0].starts_with("refs/heads/")
+        let offset: u64 = if branch { 11 } else { 10 }
+        let name = f[0][offset..f[0].len()].clone()
+        let sha = if f[1] == "commit" { f[2].clone() }
+            else if f[3] == "commit" { f[4].clone() }
+            else if f[3] == "tag" { peel_commit(disk, f[2])? ?? continue }
+            else { continue }
+        let selected = if default_branch.is_empty() { f[6] == "*" } else { name == default_branch }
+        refs.push(RefInfo {
+            name, kind: if branch { "branch" } else { "tag" }, sha,
+            timestamp: std.num.parse_i64(f[5]) ?? 0, is_default: branch && selected,
+        })
+    }
+    refs.sort_by(|a: RefInfo, b: RefInfo| -> Ordering {
+        if a.kind != b.kind { return a.kind.cmp(b.kind) }
+        if a.is_default != b.is_default { return if a.is_default { .Less } else { .Greater } }
+        if a.timestamp != b.timestamp { return b.timestamp.cmp(a.timestamp) }
+        a.name.cmp(b.name)
+    })
+    refs
+}
+
+pub fn split_ref(rest: str, refs: Vec<RefInfo>) -> Option<(str, str)> {
+    let end: u64 = 0
+    for r in refs {
+        let n = r.name.len()
+        if n < end || (n == end && r.kind != "branch") { continue }
+        if rest.starts_with(r.name) && (n == rest.len() || rest.byte(n) == '/') { end = n }
+    }
+    if end == 0 {
+        end = rest.find("/") ?? rest.len()
+        if !browse_oid(rest[0..end]) { return .None }
+    }
+    let path = if end == rest.len() { "" } else { rest[end + 1..rest.len()].clone() }
+    if !path.is_empty() && !valid_subpath(path) { return .None }
+    .Some((rest[0..end].clone(), path))
+}
+
+pub fn path_commits(disk: str, tip: str, dir: str, limit: u64 = 500) -> Map<str, PathCommit> needs { netffi.RawNet } fails { Error } {
+    let out: Map<str, PathCommit> = Map.new()
+    if !dir.is_empty() && !valid_subpath(dir) { fail Error.Invalid { detail: "invalid tree path" } }
+    if limit == 0 { return out }
+    let .Some(sha) = resolve_ref_sha(disk, tip)? else { return out }
+    let cmd: Vec<str> = ["--literal-pathspecs", "log", "-n", "$limit", "--name-only", "--no-renames",
+        "-z", "--format=%x00%H%x00%at%x00%s", sha, "--"]
+    let prefix = if dir.is_empty() { "" } else { "$dir/" }
+    if !prefix.is_empty() { cmd.push(prefix.clone()) }
+    let records = git_metadata(disk, cmd)?.split("\x00")
+    let i: u64 = 0
+    while i + 3 < records.len() {
+        let info = PathCommit {
+            sha: records[i + 1].clone(), timestamp: std.num.parse_i64(records[i + 2]) ?? 0,
+            subject: records[i + 3].clone(),
+        }
+        i += 4
+        let first = i
+        while i < records.len() && !records[i].is_empty() {
+            let start: u64 = if i == first && records[i].starts_with("\n") { 1 } else { 0 }
+            let file = records[i][start..records[i].len()].clone()
+            i += 1
+            if !file.starts_with(prefix) { continue }
+            let end = file.find_from("/", prefix.len()) ?? file.len()
+            let name = file[prefix.len()..end].clone()
+            if !out.contains(name) { out.insert(name, info.clone()) }
+        }
+    }
+    out
+}
+
+pub fn read_file(disk: str, tip: str, path: str, max_bytes: i64) -> Option<FileData> needs { netffi.RawNet } fails { Error } {
+    if !valid_subpath(path) { fail Error.Invalid { detail: "invalid file path" } }
+    let .Some(sha) = resolve_ref_sha(disk, tip)? else { return .None }
+    let data = git_metadata(disk, ["--literal-pathspecs", "ls-tree", "-l", "-z", sha, "--", path.clone()])?
+    let tab = data.find("\t") ?? return .None
+    if data[tab + 1..data.len()] != "$path\x00" { return .None }
+    let f = data[0..tab].clone().split(" ")
+    if f.len() < 4 || f[1] == "tree" { return .None }
+    let size = std.num.parse_i64(f[f.len() - 1]) ?? -1
+    let file = FileData { mode: f[0].clone(), size }
+    if f[1] == "blob" && size >= 0 && size <= max_bytes {
+        let result = git_exec(disk, ["--literal-pathspecs", "cat-file", "blob", f[2].clone()], "")?
+        if result.exit_code != 0 || result.stdout.len() != size.to_u64() {
+            fail Error.Git { detail: "cannot read blob" }
+        }
+        file.bytes = move result.stdout
+    }
+    .Some(file)
+}
+
+pub fn log_page(disk: str, tip: str, path: str, skip: u64, limit: u64) -> Vec<CommitInfo> needs { netffi.RawNet } fails { Error } {
+    let out: Vec<CommitInfo> = []
+    if !path.is_empty() && !valid_subpath(path) { fail Error.Invalid { detail: "invalid history path" } }
+    if limit == 0 { return out }
+    let .Some(sha) = resolve_ref_sha(disk, tip)? else { return out }
+    let cmd: Vec<str> = ["--literal-pathspecs", "rev-list", "--skip=$skip", "--max-count=$limit", sha, "--"]
+    if !path.is_empty() { cmd.push(path.clone()) }
+    let ids = git_metadata(disk, cmd)?
+    if ids.is_empty() { return out }
+    let batch = git_metadata(disk, ["--literal-pathspecs", "cat-file", "--batch"], ids)?
+    let at: u64 = 0
+    while at < batch.len() {
+        let end = batch.find_from("\n", at) ?? batch.len()
+        let fields = batch[at..end].clone().split(" ")
+        if fields.len() != 3 || fields[1] != "commit" || end == batch.len() {
+            fail Error.Git { detail: "invalid cat-file response" }
+        }
+        let size = std.num.parse_u64(fields[2]) catch { _ => fail Error.Git { detail: "invalid object size" } }
+        at = end + 1
+        if size >= batch.len() - at || batch.byte(at + size) != '\n' {
+            fail Error.Git { detail: "truncated commit" }
+        }
+        out.push(parse_commit(fields[0], batch[at..at + size]))
+        at += size + 1
+    }
+    out
+}
+
+priv fn parent_ids(disk: str, oid: str) -> Vec<str> needs { netffi.RawNet } fails { Error } {
+    let ids = git_metadata(disk, ["--literal-pathspecs", "rev-list", "--parents", "-n", "1", oid.clone(), "--"])?.trim().split(" ")
+    ids.slice(1, ids.len())
+}
+
+pub fn commit_parents(disk: str, sha: str) -> Vec<str> needs { netffi.RawNet } fails { Error } {
+    let .Some(oid) = resolve_ref_sha(disk, sha)? else { return [] }
+    parent_ids(disk, oid)?
+}
+
+priv fn hide_parent_paths(mut hidden: Set<str>, path: str) {
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { let _ = hidden.insert(path[0..i].clone()) }
+    }
+}
+
+pub fn commit_changes(disk: str, sha: str, max_lines: i64 = 3000, max_files: u64 = 100, max_bytes: i64 = 524_288)
+    -> CommitChanges needs { netffi.RawNet } fails { Error } {
+    let out = CommitChanges {}
+    let .Some(oid) = resolve_ref_sha(disk, sha)? else { return out }
+    let cmd: Vec<str> = ["--literal-pathspecs", "diff-tree", "-r", "--root", "--no-commit-id", "--find-renames",
+        "--no-ext-diff", "--no-textconv", "--no-color"]
+    let stats = cmd.clone()
+    stats.push("--numstat")
+    stats.push("-z")
+    cmd.push("-p")
+    if !parent_ids(disk, oid)?.is_empty() {
+        stats.push("$oid^1")
+        cmd.push("$oid^1")
+    }
+    stats.push(oid.clone())
+    stats.push("--")
+    cmd.push(oid)
+    cmd.push("--")
+    let records = git_metadata(disk, stats)?.split("\x00")
+    let i: u64 = 0
+    let hidden: Set<str> = Set.new()
+    let remaining = max_lines
+    let shown: u64 = 0
+    while i < records.len() && !records[i].is_empty() {
+        let entry = records[i].clone()
+        i += 1
+        let a = entry.find("\t") ?? fail Error.Git { detail: "invalid numstat" }
+        let b = entry.find_from("\t", a + 1) ?? fail Error.Git { detail: "invalid numstat" }
+        let file = FileChange {
+            path: entry[b + 1..entry.len()].clone(), binary: entry.byte(0) == '-',
+            added: std.num.parse_i64(entry[0..a]) ?? 0, removed: std.num.parse_i64(entry[a + 1..b]) ?? 0,
+        }
+        if file.path.is_empty() {
+            if i + 1 >= records.len() { fail Error.Git { detail: "truncated rename" } }
+            file.old_path = records[i].clone()
+            file.path = records[i + 1].clone()
+            i += 2
+        }
+        file.shown = max_bytes > 0 && shown < max_files && file.added + file.removed <= remaining
+        if file.shown {
+            remaining -= file.added + file.removed
+            shown += 1
+        } else {
+            remaining = -1
+            hide_parent_paths(mut hidden, file.path)
+            hide_parent_paths(mut hidden, file.old_path)
+        }
+        out.files.push(move file)
+    }
+    for file in mut out.files {
+        if !file.shown { break }
+        if hidden.contains(file.path) || hidden.contains(file.old_path) {
+            file.shown = false
+            shown -= 1
+            continue
+        }
+        if !file.old_path.is_empty() { cmd.push(file.old_path.clone()) }
+        cmd.push(file.path.clone())
+    }
+    if shown > 0 {
+        let result = git_exec(disk, cmd, "")?
+        if result.exit_code != 0 { fail Error.Git { detail: "cannot load patch" } }
+        let bytes = result.stdout.view_of()
+        let limit = max_bytes.to_u64()
+        let end = bytes.len()
+        if end > limit {
+            let marker = b"\ndiff --git "
+            let scan_end = std.num.min(bytes.len(), limit + marker.len())
+            end = 0
+            let fits = true
+            for file in mut out.files {
+                if !file.shown { continue }
+                if fits {
+                    let next = std.bytes.find(bytes, end, scan_end, marker)
+                    fits = next < limit
+                    if fits { end = next + 1 }
+                }
+                file.shown = fits
+            }
+        }
+        out.patch = decode_utf8_lossy(bytes[0..end])
+    }
+    out
+}

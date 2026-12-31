@@ -869,3 +869,65 @@ diff --git a/app.py b/app.py
     assert audit_diff_for_tampering(added_line("src/App.vue", "// @ts-ignore"), true, false).blocked
     assert audit_diff_for_tampering(added_line("src/App.svelte", "// @ts-ignore"), true, false).blocked
 }
+
+test "CR spend shares both caps with CI across connections and reserves a run once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let db = dir.join("control.db")?
+        let ci = CiStore.open_and_migrate(db)?
+        defer ci.close()
+        let cr = CiStore.open_and_migrate(db)?
+        defer cr.close()
+        let _ = ci.create_review(CiReviewRecord { repo_id: "other", trigger_kind: "test_bloat", token_cost_micros: 60, created_at: 101 })?
+        let _ = ci.create_review(CiReviewRecord { repo_id: "old", trigger_kind: "test_bloat", token_cost_micros: 10, created_at: 99 })?
+        assert cr.reserve_cr_review_spend("big", "repo", "p", "m", 31, 100, 30, 100, 102).err() == .Some("budget_exceeded")
+        assert cr.reserve_cr_review_spend("one", "repo", "p", "m", 30, 100, 30, 100, 102).ok() == .Some(true)
+        assert ci.reserve_cr_review_spend("one", "repo", "p", "m", 30, 100, 30, 100, 103).ok() == .Some(true)
+        assert ci.reserve_cr_review_spend("one", "other", "p", "m", 30, 100, 30, 100, 103).is_err()
+        assert ci.sum_reviewer_spend_micros_since(100)? == 90
+        assert ci.reserve_cr_review_spend("two", "repo", "p", "m", 11, 100, 30, 100, 103).err() == .Some("budget_exceeded")
+        assert cr.reserve_cr_review_spend("two", "repo", "p", "m", 10, 100, 30, 100, 103).ok() == .Some(true)
+        assert ci.sum_reviewer_spend_micros_since(100)? == 100
+        assert ci.sum_reviewer_spend_micros_since(0)? == 110
+        assert ci.settle_cr_review_spend("two", 0, "released", 104)
+        assert !cr.mark_cr_review_sent("two")
+        assert !cr.settle_cr_review_spend("two", 18, "settled", 105)
+        assert cr.sum_reviewer_spend_micros_since(100)? == 90
+        assert ci.mark_cr_review_sent("one")
+        assert !cr.mark_cr_review_sent("one")
+        assert cr.settle_cr_review_spend("one", 15, "settled", 106)
+        assert ci.reserve_cr_review_spend("one", "repo", "p", "m", 30, 100, 30, 100, 107).ok() == .Some(false)
+        assert ci.sum_reviewer_spend_micros_since(100)? == 75
+        assert ci.reserve_cr_review_spend("three", "repo", "p", "m", 25, 100, 30, 100, 107).ok() == .Some(true)
+        assert cr.sum_reviewer_spend_micros_since(100)? == 100
+    }
+}
+
+test "sent CR spend carries for one day, uncertain spend resets and settled charges cannot be rewritten" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let ci = CiStore.open_and_migrate(dir.join("control.db")?)?
+        defer ci.close()
+        assert ci.reserve_cr_review_spend("one", "repo", "p", "m", 40, 50, 40, 0, 10).ok() == .Some(true)
+        assert !ci.mark_cr_review_sent("absent")
+        assert ci.mark_cr_review_sent("one")
+        assert !ci.mark_cr_review_sent("one")
+        assert !ci.settle_cr_review_spend("one", -1, "settled", 12)
+        assert !ci.settle_cr_review_spend("one", 0, "other", 12)
+        assert ci.sum_reviewer_spend_micros_since(11)? == 40
+        assert ci.sum_reviewer_spend_micros_since(86_410)? == 40
+        assert ci.sum_reviewer_spend_micros_since(86_411)? == 0
+        assert ci.settle_cr_review_spend("one", 0, "uncertain", 12)
+        assert ci.sum_reviewer_spend_micros_since(0)? == 40
+        assert ci.sum_reviewer_spend_micros_since(86_400)? == 0
+        assert !ci.mark_cr_review_sent("one")
+        assert !ci.settle_cr_review_spend("one", 0, "released", 13)
+        assert ci.settle_cr_review_spend("one", 54, "settled", 14)
+        assert !ci.settle_cr_review_spend("one", 1, "settled", 15)
+        assert ci.sum_reviewer_spend_micros_since(0)? == 54
+        assert ci.sum_reviewer_spend_micros_since(11)? == 0
+        assert ci.reserve_cr_review_spend("two", "repo", "p", "m", 1, 50, 40, 0, 16).err() == .Some("budget_exceeded")
+    }
+}

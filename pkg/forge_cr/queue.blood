@@ -65,6 +65,10 @@ pub fn enqueue_cr(mut store: forge.ForgeStore, repo: forge.Repo, cr_id: i64, enq
         let cr = repo_cr(mut store, repo, id)?
         if cr.state == "merged" && id != cr_id { break }
         if cr.state != "open" { fail forge.Error.Invalid { detail: "change request is not open" } }
+        let gate = review_gate(mut store, repo, cr, cr.current_rev)?
+        if !gate.can_land {
+            fail forge.Error.Invalid { detail: "CR $id blocked by review: ${std.json.encode(gate.blocking_ids)} ${std.text.join(gate.pending_reasons, ", ")}" }
+        }
         stack.push(id)
         id = cr.stack_parent_id
     }
@@ -127,7 +131,7 @@ priv fn build_batch(mut store: forge.ForgeStore, repo: forge.Repo, target: str, 
     for row in rows {
         let entry = row.clone()
         let cr = repo_cr(mut store, repo, row.cr_id)?
-        if blocked.contains(cr.stack_parent_id) {
+        if blocked.contains(cr.stack_parent_id) || (cr.state == "open" && !review_gate(mut store, repo, cr, cr.current_rev)?.can_land) {
             blocked.push(cr.id)
             reset_entry(mut store, row, "")?
             continue
@@ -178,11 +182,32 @@ priv fn drop_ref(repo: forge.Repo, name: str) needs { netffi.RawNet } fails { fo
     let _ = git_text(repo, ["update-ref", "-d", name.clone()], "")?
 }
 
+priv fn eligible_queue(mut store: forge.ForgeStore, repo: forge.Repo) -> Vec<forge.QueueEntry> needs { std.sys.Fs } fails { forge.Error } {
+    let eligible: Vec<forge.QueueEntry> = []
+    let ready: Set<i64> = Set.new()
+    for row in store.list_queue(repo.id)? {
+        if row.state == "testing" {
+            eligible.push(row.clone())
+            continue
+        }
+        if row.state != "queued" { continue }
+        let cr = repo_cr(mut store, repo, row.cr_id)?
+        if cr.state == "open" {
+            if !review_gate(mut store, repo, cr, cr.current_rev)?.can_land { continue }
+            if cr.stack_parent_id != 0 && !ready.contains(cr.stack_parent_id) &&
+                repo_cr(mut store, repo, cr.stack_parent_id)?.state != "merged" { continue }
+            let _ = ready.insert(cr.id)
+        }
+        eligible.push(row.clone())
+    }
+    eligible
+}
+
 priv fn pick_batch(mut store: forge.ForgeStore, repo: forge.Repo, cfg: QueueConfig) -> Vec<forge.QueueEntry> needs { std.sys.Fs } fails { forge.Error } {
     if cfg.max_batch_size < 1 || cfg.stack_overflow_pct < 0 || cfg.stack_overflow_pct > 100 {
         fail forge.Error.Invalid { detail: "invalid queue configuration" }
     }
-    let queue = store.list_queue(repo.id)?
+    let queue = eligible_queue(mut store, repo)?
     let selected: Vec<forge.QueueEntry> = []
     let retry = ""
     let busy = false
@@ -200,11 +225,11 @@ priv fn pick_batch(mut store: forge.ForgeStore, repo: forge.Repo, cfg: QueueConf
         let cr = repo_cr(mut store, repo, row.cr_id)?
         let branch = target_branch(repo, cr)
         if !target.is_empty() && branch != target { continue }
+        let chained = ids.contains(cr.stack_parent_id)
+        if cr.stack_parent_id != 0 && !chained && repo_cr(mut store, repo, cr.stack_parent_id)?.state != "merged" { continue }
         if retry.is_empty() {
             if ids.len().to_i64() >= limit { break }
-            let chained = ids.contains(cr.stack_parent_id)
             if ids.len().to_i64() >= size && !chained { break }
-            if cr.stack_parent_id != 0 && !chained && repo_cr(mut store, repo, cr.stack_parent_id)?.state != "merged" { continue }
         }
         if target.is_empty() { target = branch }
         ids.push(row.cr_id)
@@ -279,11 +304,30 @@ priv fn land(mut store: forge.ForgeStore, repo: forge.Repo, target: str, rows: [
         if repo.merge_strategy != "squash" { args.append_cloned(["-p", tip.clone()]) }
         tip = git_text(repo, args, "Merge tested lane ${rows[0].batch_id}\n")?.trim()
     }
-    let result = git_exec(repo, ["update-ref", "--no-deref", head, tip.clone(), base.clone()], "")?
+    let refs: Map<str, str> = Map.new()
+    let commands = "start\n"
+    for row in rows {
+        let cr = repo_cr(mut store, repo, row.cr_id)?
+        let source = "refs/heads/${cr.head_branch}"
+        let reviewed = revision(mut store, cr.id, row.rev_num)?.commit_sha
+        if source == head { fail forge.Error.Invalid { detail: "source and target are identical" } }
+        if refs.lookup(source) is .Some(expected) {
+            if expected != reviewed { return false }
+            continue
+        }
+        let _ = git_text(repo, ["check-ref-format", source.clone()], "")?
+        commands.push("verify $source $reviewed\n")
+        refs.insert(source, reviewed)
+    }
+    commands.push("update $head $tip $base\ncommit\n")
+    let result = git_exec(repo, ["update-ref", "--stdin", "--no-deref"], commands)?
     if result.exit_code != 0 {
-        let actual = branch_sha(repo, target)?
-        if actual == base { fail forge.Error.Git { detail: std.text.from_utf8(result.stderr) ?? "cannot advance branch" } }
-        if actual != tip { return false }
+        if branch_sha(repo, target)? != base { return false }
+        for refname in refs.keys_view() {
+            let actual = git_exec(repo, ["rev-parse", "--verify", "--end-of-options", refname.clone()], "")?
+            if actual.exit_code != 0 || git_output(actual)?.trim() != (refs.lookup(refname) ?? "") { return false }
+        }
+        fail forge.Error.Git { detail: std.text.from_utf8(result.stderr) ?? "cannot advance branch" }
     }
     let now = now_seconds()
     for row in rows {
@@ -354,16 +398,24 @@ pub fn resolve_batch_with_failed_targets(mut store: forge.ForgeStore, repo: forg
     let target = target_branch(repo, repo_cr(mut store, repo, rows[0].cr_id)?)
     let same_target = batch_id.ends_with(target_suffix(target))
     let same_revision = true
+    let review_hold = ""
     for row in rows {
         let cr = repo_cr(mut store, repo, row.cr_id)?
         if target_branch(repo, cr) != target { same_target = false }
-        if cr.state != "open" || cr.current_rev != row.rev_num { same_revision = false }
+        if cr.state != "open" || cr.current_rev != row.rev_num {
+            same_revision = false
+        } else {
+            let gate = review_gate(mut store, repo, cr, row.rev_num)?
+            if !gate.can_land {
+                review_hold = "CR ${cr.id} blocked by review: ${std.json.encode(gate.blocking_ids)} ${std.text.join(gate.pending_reasons, ", ")}"
+            }
+        }
     }
-    if rows[0].state == "testing" && (!same_target || (result_kind == "failure" && !same_revision)) {
+    if rows[0].state == "testing" && (!same_target || !same_revision || !review_hold.is_empty()) {
         requeue(mut store, rows, "")?
         store.commit()?
         out.action = "retry_stale"
-        out.message = if same_target { "Revision changed during testing" } else { "Target branch changed during testing" }
+        out.message = if !review_hold.is_empty() { review_hold } else if same_target { "Revision changed during testing" } else { "Target branch changed during testing" }
     } else if result_kind == "failure" && rows.len() > 1 {
         let ids = rows.map { row => row.cr_id }
         let base = branch_sha(repo, target)?
@@ -407,7 +459,7 @@ pub fn assemble_parallel_batches(mut store: forge.ForgeStore, repo: forge.Repo, 
     }
     store.begin()?
     errdefer { let _ = try store.rollback() }
-    let queue = store.list_queue(repo.id)?
+    let queue = eligible_queue(mut store, repo)?
     let sigs: Map<i64, Vec<u64>> = Map.new()
     for (id, values) in cr_signatures { sigs.insert(id, values.clone()) }
     let candidates: Vec<ci_exec.BatchCandidate> = []

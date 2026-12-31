@@ -1,0 +1,312 @@
+namespace portal
+
+pub fn detect_lang(path: str) -> str {
+    let p = std.text.ascii_lower_str(path)
+    if p.ends_with(".blood") { return "blood" }
+    for suffix in [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"] {
+        if p.ends_with(suffix) { return "ts" }
+    }
+    if p.ends_with(".rs") { return "rust" }
+    if p.ends_with(".go") { return "go" }
+    if p.ends_with(".swift") { return "swift" }
+    if p.ends_with(".json") { return "json" }
+    if p.ends_with(".yml") || p.ends_with(".yaml") { return "yaml" }
+    if p.ends_with(".sh") || p.ends_with(".bash") || p.ends_with(".zsh") { return "sh" }
+    if p.ends_with(".md") { return "md" }
+    ""
+}
+
+priv struct LangSpec {
+    words: str = ""
+    types: str = ""
+    line_comment: str = "//"
+    block: bool = true
+    nested: bool = false
+    quotes: str = "\"'"
+    multi: str = ""
+    triple: bool = false
+    code: bool = true
+}
+
+priv struct LexState {
+    depth: u64 = 0
+    delimiter: str = ""
+    raw: bool = false
+}
+
+priv fn lang_spec(lang: str) -> LangSpec {
+    match lang {
+        "blood" => LangSpec {
+            words: " namespace pub priv struct enum trait impl type linear fn let mut move view from return if else match is for in while loop break continue fail fails try catch needs provide service layer defer errdefer requires ensures test assert true false as const fork race scope ",
+            types: " bool str buf u8 u16 u32 u64 u128 i8 i16 i32 i64 i128 f32 f64 ", block: false, triple: true,
+        }
+        "ts" => LangSpec {
+            words: " abstract as async await break case catch class const continue debugger declare default delete do else enum export extends false finally for from function get if implements import in instanceof interface keyof let new null of private protected public readonly return satisfies set static super switch this throw true try type typeof undefined var void while with yield ",
+            types: " any bigint boolean never number object string symbol unknown ", quotes: "\"'`", multi: "`",
+        }
+        "rust" => LangSpec {
+            words: " as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type union unsafe use where while yield ",
+            types: " bool char str u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize f32 f64 ", nested: true, multi: "\"",
+        }
+        "go" => LangSpec {
+            words: " break case chan const continue default defer else fallthrough false for func go goto if import interface map nil package range return select struct switch true type var ",
+            types: " any bool byte complex64 complex128 error float32 float64 int int8 int16 int32 int64 rune string uint uint8 uint16 uint32 uint64 uintptr ",
+            quotes: "\"'`", multi: "`",
+        }
+        "swift" => LangSpec {
+            words: " actor as associatedtype async await break case catch class continue default defer deinit do else enum extension fallthrough false fileprivate final for func guard if import in init inout internal is let mutating nil open operator override private protocol public repeat rethrows return self static struct subscript super switch throw throws true try typealias var weak where while ",
+            nested: true, quotes: "\"", triple: true,
+        }
+        "json" => LangSpec { words: " true false null ", line_comment: "", block: false, quotes: "\"", code: false }
+        "yaml" => LangSpec { words: " true false null yes no on off ", line_comment: "#", block: false, multi: "\"'", code: false }
+        "sh" => LangSpec {
+            words: " if then elif else fi case esac for select in do done while until function time return break continue local export readonly declare source true false exit ",
+            line_comment: "#", block: false, quotes: "\"'`", multi: "\"'`", code: false,
+        }
+        _ => LangSpec { line_comment: "", block: false, code: false }
+    }
+}
+
+priv fn source_span(mut b: std.bytes.Bytes, cls: str, source: str) {
+    if !cls.is_empty() { b.push_str("<span class=\"$cls\">") }
+    escape_into(mut b, source)
+    if !cls.is_empty() { b.push_str("</span>") }
+}
+
+priv fn markdown_source(mut b: std.bytes.Bytes, line: str, mut st: LexState) {
+    let s = line.trim()
+    let cls = ""
+    if st.delimiter.is_empty() {
+        if s.starts_with("```") || s.starts_with("~~~") {
+            let n: u64 = 3
+            while n < s.len() && s.byte(n) == s.byte(0) { n += 1 }
+            st.delimiter = s[0..n].clone()
+            cls = "xs"
+        } else if s.starts_with("#") {
+            let n: u64 = 1
+            while n < s.len() && s.byte(n) == '#' { n += 1 }
+            if n <= 6 && (n == s.len() || std.text.is_ascii_space(s.byte(n))) { cls = "xk" }
+        }
+    } else if s.starts_with(st.delimiter) {
+        let n = st.delimiter.len()
+        while n < s.len() && s.byte(n) == s.byte(0) { n += 1 }
+        if n == s.len() {
+            st.delimiter = ""
+            cls = "xs"
+        }
+    }
+    source_span(mut b, if line.len() > 2000 { "" } else { cls }, line)
+}
+
+priv fn lex_at(s: str, i: u64, token: str) -> bool {
+    !token.is_empty() && i < s.len() && s.byte(i) == token.byte(0) && s[i..s.len()].starts_with(token)
+}
+
+priv fn comment_end(line: str, start: u64, nested: bool, mut st: LexState) -> u64 {
+    let i = start
+    while i < line.len() {
+        if lex_at(line, i, "*/") {
+            st.depth -= 1
+            i += 2
+            if st.depth == 0 { break }
+        } else if nested && lex_at(line, i, "/*") {
+            st.depth += 1
+            i += 2
+        } else { i += 1 }
+    }
+    i
+}
+
+priv fn string_end(line: str, start: u64, multi: bool, mut st: LexState) -> u64 {
+    let i = start
+    while i < line.len() {
+        if lex_at(line, i, st.delimiter) {
+            i += st.delimiter.len()
+            st.delimiter = ""
+            break
+        }
+        if !st.raw && line.byte(i) == '\\' && i + 1 < line.len() { i += 1 }
+        i += 1
+    }
+    if !multi { st.delimiter = "" }
+    i
+}
+
+priv fn rust_char(line: str, i: u64) -> bool {
+    if i + 1 >= line.len() { return false }
+    let j = i + 1
+    if line.byte(j) == '\\' {
+        j += 2
+        while j < line.len() && j < i + 12 && line.byte(j) != '\'' { j += 1 }
+    } else { j += std.text.decode_char(line, j).len }
+    j < line.len() && line.byte(j) == '\''
+}
+
+priv fn number_end(line: str, start: u64) -> u64 {
+    let i = start
+    if line.byte(i) == '-' { i += 1 }
+    if lex_at(line, i, "0x") || lex_at(line, i, "0X") || lex_at(line, i, "0b") || lex_at(line, i, "0o") {
+        i += 2
+        while i < line.len() && (std.text.is_ascii_hexdigit(line.byte(i)) || line.byte(i) == '_') { i += 1 }
+        return i
+    }
+    while i < line.len() && (std.text.is_ascii_digit(line.byte(i)) || line.byte(i) == '_') { i += 1 }
+    if i + 1 < line.len() && line.byte(i) == '.' && std.text.is_ascii_digit(line.byte(i + 1)) {
+        i += 1
+        while i < line.len() && (std.text.is_ascii_digit(line.byte(i)) || line.byte(i) == '_') { i += 1 }
+    }
+    if i < line.len() && (line.byte(i) == 'e' || line.byte(i) == 'E') {
+        let j = i + 1
+        if j < line.len() && (line.byte(j) == '+' || line.byte(j) == '-') { j += 1 }
+        if j < line.len() && std.text.is_ascii_digit(line.byte(j)) {
+            i = j
+            while i < line.len() && std.text.is_ascii_digit(line.byte(i)) { i += 1 }
+        }
+    }
+    i
+}
+
+priv fn code_line(mut b: std.bytes.Bytes, line: str, lang: str, spec: LangSpec, mut st: LexState) {
+    if lang == "md" {
+        markdown_source(mut b, line, mut st)
+        return
+    }
+    if spec.words.is_empty() {
+        escape_into(mut b, line)
+        return
+    }
+    let plain = line.len() > 2000
+    let i: u64 = 0
+    let pending: u64 = 0
+    while i < line.len() {
+        let begin = i
+        let c = line.byte(i)
+        let cls = ""
+        if st.depth > 0 {
+            cls = "xc"
+            i = comment_end(line, i, spec.nested, mut st)
+        } else if !st.delimiter.is_empty() {
+            cls = "xs"
+            i = string_end(line, i, true, mut st)
+        } else if lex_at(line, i, spec.line_comment) &&
+            (c != '#' || i == 0 || std.text.is_ascii_space(line.byte(i - 1))) {
+            cls = "xc"
+            i = line.len()
+        } else if spec.block && lex_at(line, i, "/*") {
+            cls = "xc"
+            st.depth = 1
+            i = comment_end(line, i + 2, spec.nested, mut st)
+        } else if spec.triple && lex_at(line, i, "\"\"\"") {
+            cls = "xs"
+            st.delimiter = "\"\"\""
+            st.raw = lang == "blood"
+            i = string_end(line, i + 3, true, mut st)
+        } else if lang == "rust" && c == '\'' && !rust_char(line, i) {
+            i += 1
+        } else if (lang == "rust" || lang == "blood") && c == 'r' &&
+            (lex_at(line, i, "r\"") || lex_at(line, i, "r#\"")) {
+            cls = "xs"
+            st.raw = true
+            st.delimiter = if line.byte(i + 1) == '#' { "\"#" } else { "\"" }
+            i = string_end(line, i + st.delimiter.len() + 1, true, mut st)
+        } else if (c == '"' || c == '\'' || c == '`') && spec.quotes.contains(line[i..i + 1]) {
+            cls = "xs"
+            st.raw = (lang == "go" && c == '`') || ((lang == "sh" || lang == "yaml") && c == '\'')
+            st.delimiter = line[i..i + 1].clone()
+            let multi = spec.multi.contains(st.delimiter)
+            i = string_end(line, i + 1, multi, mut st)
+        } else if !plain && (std.text.is_ascii_digit(c) ||
+            (c == '-' && !spec.code && i + 1 < line.len() && std.text.is_ascii_digit(line.byte(i + 1)))) {
+            cls = "xn"
+            i = number_end(line, i)
+        } else if !plain && (std.text.is_ascii_alpha(c) || c == '_') {
+            i += 1
+            while i < line.len() && (std.text.is_ascii_alnum(line.byte(i)) || line.byte(i) == '_') { i += 1 }
+            let token = " ${line[begin..i]} "
+            let next = i
+            while next < line.len() && std.text.is_ascii_space(line.byte(next)) { next += 1 }
+            if spec.words.contains(token) { cls = "xk" }
+            else if next < line.len() && line.byte(next) == '(' && (spec.code || lang == "sh") { cls = "xf" }
+            else if spec.code && (std.text.is_ascii_upper(c) || spec.types.contains(token)) { cls = "xt" }
+        } else { i += 1 }
+        if !cls.is_empty() && !plain {
+            if begin > pending { escape_into(mut b, line[pending..begin]) }
+            source_span(mut b, cls, line[begin..i])
+            pending = i
+        }
+    }
+    if pending < line.len() { escape_into(mut b, line[pending..line.len()]) }
+}
+
+pub fn highlight_lines(code: str, lang: str) -> Vec<str> {
+    let spec = lang_spec(lang)
+    let st = LexState {}
+    let b = std.bytes.Bytes.new()
+    let out: Vec<str> = []
+    for line in code.split("\n") {
+        b.clear()
+        code_line(mut b, line, lang, spec, mut st)
+        out.push(b.to_str() ?? escape_html(line))
+    }
+    out
+}
+
+pub fn highlight_line_into(mut b: std.bytes.Bytes, line: str, lang: str) {
+    let st = LexState {}
+    code_line(mut b, line, lang, lang_spec(lang), mut st)
+}
+
+test "source highlighting preserves every escaped byte in all nine languages" {
+    let hostile = "<script>&\"'"
+    hostile.push(std.text.from_utf8([195, 169])?)
+    for (extension, lang, first) in [
+        ("blood", "blood", "pub fn run(x: i64) -> Thing { go(42) }"),
+        ("ts", "ts", "const x: number = run(3.14)"),
+        ("rs", "rust", "fn foo<'a>(x: &'a str) { let c = 'x'; }"),
+        ("go", "go", "func add(x int) int { return x+1 }"),
+        ("swift", "swift", "let value: Int = run(8)"),
+        ("json", "json", "{\"ok\": true, \"x\": -1.23e-4}"),
+        ("yaml", "yaml", "active: true # yes"),
+        ("sh", "sh", "if true; then echo 'text'; fi"),
+        ("md", "md", "# Title"),
+    ] {
+        assert detect_lang("dir/test.$extension") == lang
+        let code = "$first\r\n$hostile\n\n/* a\nb */\n\"\\\"$hostile\"\n"
+        let lines = highlight_lines(code, lang)
+        assert lines[0].contains("<span class=\"xk\">")
+        let html = std.text.join(lines, "\n")
+        assert !html.contains("<script>") && html.contains("&lt;script&gt;&amp;")
+        let plain = html.replace("</span>", "")
+        for cls in ["xk", "xs", "xc", "xn", "xt", "xf"] {
+            plain = plain.replace("<span class=\"$cls\">", "")
+        }
+        assert plain == escape_html(code)
+    }
+    for suffix in ["tsx", "js", "jsx", "mjs", "cjs", "TS"] { assert detect_lang("app.$suffix") == "ts" }
+    for suffix in ["bash", "zsh"] { assert detect_lang("start.$suffix") == "sh" }
+    assert detect_lang("x.yml") == "yaml" && detect_lang("x.ts.txt").is_empty()
+    assert highlight_lines(hostile, "unknown")[0] == escape_html(hostile)
+    let b = std.bytes.Bytes.new()
+    highlight_line_into(mut b, "fn run(x: i64) { f(10) }", "blood")
+    let sample = b.to_str()?
+    assert sample.contains("<span class=\"xf\">run</span>")
+    assert sample.contains("<span class=\"xt\">i64</span>") && sample.contains("<span class=\"xn\">10</span>")
+    let long = "let "
+    for i in 0..1996 { long.push("a") }
+    assert highlight_lines(long, "blood")[0].contains("class=")
+    long.push(hostile)
+    assert highlight_lines(long, "blood")[0] == escape_html(long)
+}
+
+test "comments, raw strings and markdown fences keep their lexical boundaries" {
+    let rust = highlight_lines("/* a\n /* b */\n */ fn f<'a>(x: &'a str) {}", "rust")
+    assert rust[1] == "<span class=\"xc\"> /* b */</span>"
+    assert rust[2].contains("class=\"xk\"") && !rust[2].contains("class=\"xs\"")
+    for (lang, quote) in [("ts", "`"), ("go", "`"), ("swift", "\"\"\""), ("blood", "\"\"\""), ("sh", "'")] {
+        let lines = highlight_lines("${quote}start\n<script>\n${quote} 123", lang)
+        assert lines[1] == "<span class=\"xs\">&lt;script&gt;</span>"
+        assert lines[2].contains("class=\"xn\"")
+    }
+    let md = highlight_lines("```js\n# code\n```\n# Heading", "md")
+    assert md[0].contains("class=\"xs\"") && md[1] == "# code" && md[3].contains("class=\"xk\"")
+}

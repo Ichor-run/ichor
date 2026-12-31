@@ -67,7 +67,7 @@ priv fn pair_agent(file: str, portal: str, code: str, name: str) -> bool needs {
     let base = portal.strip_suffix("/") ?? portal.clone()
     if (!base.starts_with("https://") && !base.starts_with("http://")) || code.is_empty() { return false }
     let body = "{\"code\":${std.json.encode(code)},\"name\":${std.json.encode(name)},\"os\":\"${default_os_name()}\",\"arch\":\"${default_arch_name()}\"}"
-    let reply = netffi.Transport.request("POST", "$base/api/agent/pair", "Content-Type: application/json", body, 15_000) ?? return false
+    let reply = netffi.Transport.request("POST", "$base/api/agent/pair", "Content-Type: application/json", with_review_capability(body), 15_000) ?? return false
     if reply.status < 200 || reply.status >= 300 { return false }
     let node = std.json.decode<PairedNode>(reply.body) ?? return false
     let token = if node.node_token.is_empty() { node.token.clone() } else { node.node_token.clone() }
@@ -367,6 +367,34 @@ priv fn job_env(dir: str, runner_id: str) -> Vec<str> {
     ["PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "HOME=$dir/home", "TMPDIR=$dir/tmp", "ICHOR_RUNNER_ID=$runner_id"]
 }
 
+priv fn seatbelt_ancestors(roots: [str]) -> str {
+    let rules = ""
+    let seen: Set<str> = Set.new()
+    for root in roots {
+        let dir = root.clone()
+        while dir.starts_with("/") && seen.insert(dir.clone()) {
+            rules.push("(allow file-read-metadata (literal ${std.json.encode(dir)}))\n")
+            dir = std.path.parent(dir) ?? break
+        }
+    }
+    rules
+}
+
+priv fn seatbelt_base(roots: [str]) -> str {
+    """
+(version 1)
+(deny default)
+(allow process-fork process-exec sysctl-read)
+${seatbelt_ancestors(roots)}
+(allow file-read-metadata (literal "/var") (literal "/Library") (literal "/Library/Developer")
+    (literal "/Applications") (literal "/Applications/Xcode.app") (literal "/Applications/Xcode.app/Contents"))
+(allow file-read* (literal "/") (subpath "/private/var/select")
+    (subpath "/System/Library") (subpath "/usr/bin") (subpath "/usr/lib") (subpath "/usr/share")
+    (subpath "/bin") (subpath "/sbin") (subpath "/usr/sbin") (subpath "/Library/Developer/CommandLineTools")
+    (subpath "/Applications/Xcode.app/Contents/Developer") (literal "/dev/random") (literal "/dev/urandom"))
+"""
+}
+
 priv fn sandbox_command(policy: SandboxPolicy, dir: str, cwd: str, env: Vec<str>, script: str, jit: str = "")
     -> Option<std.sys.Command> needs { std.sys.Fs } {
     let vars = env.clone()
@@ -378,19 +406,13 @@ priv fn sandbox_command(policy: SandboxPolicy, dir: str, cwd: str, env: Vec<str>
         match std.os.target() {
             .MacOs => {
                 vars.push("GIT_CONFIG_NOSYSTEM=1")
+                let real = review_dir(dir) ?? return .None
                 let profile = "$dir/job.sb"
                 let access = if jit.is_empty() { "" } else { "(allow network-outbound) (allow mach-lookup)" }
                 let rules = """
-(version 1)
-(deny default)
-(allow process-fork process-exec sysctl-read)
-(allow file-read-metadata (literal "/var") (literal "/Library") (literal "/Library/Developer")
-    (literal "/Applications") (literal "/Applications/Xcode.app") (literal "/Applications/Xcode.app/Contents"))
-(allow file-read* (literal "/") (subpath "/private/var/select")
-    (subpath "/System/Library") (subpath "/usr/bin") (subpath "/usr/lib") (subpath "/usr/share")
-    (subpath "/bin") (subpath "/sbin") (subpath "/usr/sbin") (subpath "/Library/Developer/CommandLineTools")
-    (subpath "/Applications/Xcode.app/Contents/Developer") (subpath "/private/etc/ssl") (literal "/dev/random") (literal "/dev/urandom"))
-(allow file-read* file-write* (subpath ${std.json.encode(dir)}) (literal "/dev/null"))
+${seatbelt_base([dir.clone(), real.clone()])}
+(allow file-read* (subpath "/private/etc/ssl"))
+(allow file-read* file-write* (subpath ${std.json.encode(real)}) (literal "/dev/null"))
 $access
 """
                 if (try std.sys.write_text(profile, rules)).is_err() { return .None }
@@ -447,6 +469,166 @@ exec chroot "$root" /usr/bin/setpriv --bounding-set=-all --no-new-privs /bin/sh 
     cmd.args.append_cloned(["-ec", script.clone()])
     if !jit.is_empty() { cmd.args.append_cloned(["runner", jit.clone()]) }
     .Some(cmd)
+}
+
+priv fn review_backend() -> Option<str> needs { std.sys.Fs } {
+    let paths: Vec<str> = match std.os.target() {
+        .MacOs => ["/usr/bin/sandbox-exec"]
+        .Linux => ["/usr/bin/bwrap", "/bin/bwrap", "/usr/bin/unshare"]
+        _ => return .None
+    }
+    for program in paths {
+        if std.sys.Fs.exists(program) ?? false { return .Some(program.clone()) }
+    }
+    .None
+}
+
+priv fn with_review_capability(payload: str) -> str needs { std.sys.Fs } {
+    if review_backend().is_none() { return payload.clone() }
+    let body = payload.strip_suffix("}") ?? return payload.clone()
+    body.push(",\"capabilities\":[\"review_ro_v1\"]}")
+    body
+}
+
+priv fn review_dir(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(dir) ?? return .None
+    let info = std.sys.Fs.stat(real) ?? return .None
+    if real == "/" || !(info.kind is .Dir) { return .None }
+    .Some(real)
+}
+
+priv fn nested_dirs(a: str, b: str) -> bool {
+    a == b || a.starts_with("$b/") || b.starts_with("$a/")
+}
+
+priv fn review_unshare(source: str, scratch: str) -> Vec<str> {
+    let setup = r#"source=$1
+scratch=$2
+shift 2
+root=$scratch/rootfs
+mkdir "$root"
+mount -t tmpfs -o nosuid,nodev tmpfs "$root"
+for src in /usr /bin /lib /lib64; do
+    [ -d "$src" ] || continue
+    mkdir "$root$src"
+    mount --bind "$src" "$root$src"
+    mount -o remount,bind,ro,nosuid,nodev "$root$src"
+done
+mkdir "$root/dev" "$root/source" "$root/scratch"
+for device in null zero random urandom; do
+    touch "$root/dev/$device"
+    mount --bind "/dev/$device" "$root/dev/$device"
+done
+mount --bind "$source" "$root/source"
+mount -o remount,bind,ro,nosuid,nodev "$root/source"
+mount --bind "$scratch" "$root/scratch"
+mount -o remount,bind,nosuid,nodev "$root/scratch"
+mount -o remount,bind,ro,nosuid,nodev "$root"
+exec chroot "$root" /usr/bin/setpriv --bounding-set=-all --no-new-privs /bin/sh -ec 'cd /source; exec "$@"' proof "$@""#
+    ["--user", "--map-root-user", "--mount", "--propagation", "private", "--net", "--ipc", "--uts", "--pid",
+        "--fork", "--kill-child", "/bin/sh", "-ec", setup, "isolate", source.clone(), scratch.clone()]
+}
+
+pub fn build_review_ro_sandbox_command(source_dir: str, scratch_dir: str, argv: Vec<str>)
+    -> Option<std.sys.Command> needs { std.sys.Fs } {
+    if argv.is_empty() || argv[0].is_empty() || argv[0].starts_with("-") { return .None }
+    let program = review_backend() ?? return .None
+    let source = review_dir(source_dir) ?? return .None
+    let scratch = review_dir(scratch_dir) ?? return .None
+    if nested_dirs(source, scratch) { return .None }
+    for dir in ["$scratch/home", "$scratch/tmp"] {
+        if !(std.sys.Fs.exists(dir) ?? return .None) { std.sys.Fs.create_dir_mode(dir, 448) ?? return .None }
+        if review_dir(dir) != .Some(dir.clone()) { return .None }
+    }
+    let home = if std.os.target() is .Linux { "/scratch" } else { scratch.clone() }
+    let vars: Vec<str> = ["PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=$home/home", "TMPDIR=$home/tmp", "GIT_CONFIG_NOSYSTEM=1", "LC_ALL=C"]
+    let args: Vec<str> = match std.os.target() {
+        .MacOs => {
+            let rules = """
+${seatbelt_base([source_dir.clone(), source.clone(), scratch_dir.clone(), scratch.clone()])}
+(allow file-read* (subpath (param "SOURCE")))
+(allow file-read* file-write* (subpath (param "SCRATCH")) (literal "/dev/null"))
+(deny file-write* (subpath (param "SOURCE")))
+(deny network*)
+"""
+            ["-D", "SOURCE=$source", "-D", "SCRATCH=$scratch", "-p", rules, "--"]
+        }
+        .Linux => {
+            if program.ends_with("/unshare") { review_unshare(source, scratch) }
+            else {
+                ["--die-with-parent", "--new-session", "--unshare-all", "--unshare-net", "--cap-drop", "ALL",
+                    "--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin", "--ro-bind-try", "/lib", "/lib",
+                    "--ro-bind-try", "/lib64", "/lib64", "--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache",
+                    "--dev-bind", "/dev/null", "/dev/null", "--dev-bind", "/dev/urandom", "/dev/urandom",
+                    "--ro-bind", source.clone(), "/source", "--bind", scratch.clone(), "/scratch",
+                    "--remount-ro", "/", "--chdir", "/source", "--"]
+            }
+        }
+        _ => return .None
+    }
+    args.append_cloned(argv)
+    .Some(std.sys.Command {
+        program, args, cwd: source, env: .Some(vars), stdout: .Capture, stderr: .MergeStdout, timeout_ns: 300_000_000_000,
+    })
+}
+
+@derive(std.Json)
+pub struct ReviewProofResult {
+    pub outcome: str = "inconclusive"
+    pub exit_a: i64 = -1
+    pub exit_b: i64 = -1
+    pub assertion_fingerprint: str = ""
+}
+
+@derive(Copy)
+priv struct ProofSide {
+    code: i64 = -1
+    matched: bool = false
+    elapsed_ms: u64 = 0
+}
+
+priv fn run_review_side(source: str, root: str, command: str, marker: str, budget_ms: u64)
+    -> ProofSide needs { std.sys.Fs, std.sys.Process, netffi.RawNet } {
+    let scratch = job_directory(root) ?? return ProofSide {}
+    defer { let _ = try std.sys.Fs.remove_tree(scratch) }
+    let cmd = build_review_ro_sandbox_command(source, scratch, ["/bin/sh", "-ec", command.clone()]) ?? return ProofSide {}
+    cmd.timeout_ns = budget_ms * 1_000_000
+    let output = std.sys.run_bytes(cmd, 64 * 1024) ?? return ProofSide {}
+    if output.timed_out { return ProofSide { code: 124, elapsed_ms: budget_ms } }
+    if output.truncated || output.spawn.is_some() { return ProofSide {} }
+    let .Code(code) = output.status else { return ProofSide {} }
+    let result = ProofSide { code: code.to_i64(), elapsed_ms: output.elapsed_ms }
+    if code > 0 && code < 124 {
+        let log = std.text.from_utf8(output.stdout) ?? return result
+        for line in log.lines() {
+            if line.trim() == marker { result.matched = true }
+        }
+    }
+    result
+}
+
+pub fn run_review_proof_pair(source_a: str, source_b: str, scratch_root: str, command: str, expected_marker: str, timeout_secs: u64)
+    -> ReviewProofResult needs { std.sys.Fs, std.sys.Process, netffi.RawNet } {
+    let result = ReviewProofResult {}
+    let marker = expected_marker.trim()
+    if timeout_secs == 0 || command.trim().is_empty() || marker.is_empty() || marker.contains("\n") { return result }
+    let a = review_dir(source_a) ?? return result
+    let b = review_dir(source_b) ?? return result
+    let root = review_dir(scratch_root) ?? return result
+    if nested_dirs(a, b) || root == a || root == b || root.starts_with("$a/") || root.starts_with("$b/") { return result }
+    let budget_ms = std.num.min(timeout_secs, 300) * 1000
+    let fixed = run_review_side(a, root, command, marker, budget_ms)
+    result.exit_a = fixed.code
+    if fixed.code < 0 || fixed.elapsed_ms >= budget_ms { return result }
+    let reverted = run_review_side(b, root, command, marker, budget_ms - fixed.elapsed_ms)
+    result.exit_b = reverted.code
+    if fixed.matched || (fixed.code == 0 && reverted.matched) {
+        result.assertion_fingerprint = netffi.sha256_hex(std.bytes.of_str(marker)) ?? return result
+        result.outcome = if fixed.matched { "reopen" } else { "supporting_proof" }
+    } else if fixed.code == 0 && reverted.code == 0 {
+        result.outcome = "vacuous_test"
+    }
+    result
 }
 
 priv fn job_directory(root: str) -> Option<str> needs { std.sys.Fs, netffi.RawNet } {
@@ -668,7 +850,7 @@ priv fn send_heartbeat(cfg: AgentConfig) needs { std.sys.Fs, std.sys.Clock, std.
         last_heartbeat_s: now_s,
         online: true,
     }
-    let payload = std.json.encode(hb)
+    let payload = with_review_capability(std.json.encode(hb))
     let url = "${cfg.portal_url}/api/agent/heartbeat"
     let _ = try netffi.Transport.request("POST", url, node_headers(cfg), payload, 5_000)
 }

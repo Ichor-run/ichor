@@ -119,6 +119,88 @@ pub struct CrComment {
 }
 
 @derive(std.Json)
+pub struct CrReviewRun {
+    pub id: i64 = 0
+    pub cr_id: i64 = 0
+    pub rev_num: i64 = 0
+    pub head_sha: str = ""
+    pub base_sha: str = ""
+    pub head_ref: str = ""
+    pub target_ref: str = "main"
+    pub stack_parent_id: i64 = 0
+    pub policy_digest: str = ""
+    pub trigger: str = ""
+    pub requested_by: str = ""
+    pub request_key: str = ""
+    pub round_no: i64 = 0
+    pub state: str = "queued"
+    pub verdict: str = ""
+    pub reason: str = ""
+    pub worker_nonce: str = ""
+    pub lease_until: i64 = 0
+    pub context_digest: str = ""
+    pub coverage_json: str = "{}"
+    pub passes_json: str = "[]"
+    pub created_at: i64 = 0
+    pub started_at: i64 = 0
+    pub finished_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct CrReviewFinding {
+    pub id: i64 = 0
+    pub cr_id: i64 = 0
+    pub origin_rev: i64 = 0
+    pub origin_sha: str = ""
+    pub origin_run_id: i64 = 0
+    pub source: str = ""
+    pub creator_id: str = ""
+    pub rule_id: str = ""
+    pub severity: str = "P2"
+    pub title: str = ""
+    pub impact: str = ""
+    pub reproduction: str = ""
+    pub expected: str = ""
+    pub state: str = "open"
+    pub version: i64 = 1
+    pub fix_sha: str = ""
+    pub comment_id: i64 = 0
+    pub waiver_reason: str = ""
+    pub waiver_by: str = ""
+    pub waiver_head_sha: str = ""
+    pub created_at: i64 = 0
+    pub updated_at: i64 = 0
+}
+
+@derive(std.Json)
+pub struct CrReviewAnchor {
+    pub finding_id: i64 = 0
+    pub cr_id: i64 = 0
+    pub rev_num: i64 = 0
+    pub head_sha: str = ""
+    pub base_sha: str = ""
+    pub side: str = "unplaced"
+    pub path: str = ""
+    pub start_line: i64 = 0
+    pub end_line: i64 = 0
+    pub blob_oid: str = ""
+    pub hunk_id: str = ""
+    pub fingerprint: str = ""
+    pub match_kind: str = "exact"
+}
+
+@derive(std.Json)
+pub struct CrReviewTask {
+    pub id: i64 = 0
+    pub finding_id: i64 = 0
+    pub assignee: str = ""
+    pub state: str = "open"
+    pub created_by: str = ""
+    pub created_at: i64 = 0
+    pub closed_at: i64 = 0
+}
+
+@derive(std.Json)
 pub struct CheckRun {
     pub id: i64 = 0
     pub repo_id: str = ""

@@ -81,7 +81,7 @@ test "hub security headers cover HTML, redirects, errors and health" {
                 if route == "/healthz" || route == "/og-image.jpg" {
                     assert !res.has_header("Content-Security-Policy")
                 } else {
-                    assert res.headers_all("Content-Security-Policy") == ["default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'self'"]
+                    assert res.headers_all("Content-Security-Policy") == ["default-src 'none'; style-src 'unsafe-inline'; font-src data:; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'self'"]
                 }
             }
             let redirect = http.call_req(http.TestReq.get("/account"))
@@ -398,15 +398,32 @@ test "published private snapshots require owner access and reject every Git tran
         provide { HubApp(cfg.clone()) } {
             let node = paired(cfg, "team")?
             let other = paired(cfg, "another")?
-            let object_url = publish_fixture(d.path(), node, other, "private")?
-            for route in ["/team/project", "/team/project?ref=main&path=README.md", object_url, "/v1/sync/repos/team/project/manifest"] {
+            let object_url = publish_fixture(d.path(), node, other, "private", "secret")?
+            let hidden = http.call_req(http.TestReq.get("/team/secret"))
+            let missing = http.call_req(http.TestReq.get("/team/does-not-exist"))
+            assert hidden.status == 404 && hidden.status == missing.status && hidden.body == missing.body
+            assert hidden.headers_all("Cache-Control") == ["public, max-age=60"]
+            assert hidden.headers_all("Cache-Control") == missing.headers_all("Cache-Control")
+            for query in ["view=commits", "view=commit&sha=abcdef0", "view=branches", "ref=main", "ref=agent%2Ffix", "path=README.md&lines=1-2", "path=README.md&raw=1"] {
+                let req = http.TestReq.get("/team/secret?$query")
+                for denied in [http.call_req(req), http.call_req(req.clone().bearer(other.node_token))] {
+                    assert denied.status == 404 && denied.header("Cache-Control") == .Some(PUBLIC_MISSING)
+                    assert !denied.body_text()?.contains("Offline")
+                    if query.contains("raw=1") {
+                        assert denied.header("Content-Security-Policy") == .Some("default-src 'none'; style-src 'unsafe-inline'; sandbox")
+                        assert denied.header("X-Content-Type-Options") == .Some("nosniff")
+                    }
+                }
+            }
+            assert std.sys.Fs.list("${cfg.root}/git-cache")?.is_empty()
+            for route in ["/team/secret", "/team/secret?ref=main&path=README.md", object_url, "/v1/sync/repos/team/secret/manifest"] {
                 assert http.call(.Get, route).status == 404
                 assert http.call_req(http.TestReq.get(route).bearer(other.node_token)).status == 404
                 let ok = http.call_req(http.TestReq.get(route).bearer(node.node_token))
                 assert ok.status == 200 && ok.header("cache-control") == .Some("private, no-store")
             }
             assert http.call_req(http.TestReq.get("/")).body_text()?.contains("No public repos")
-            for repo in ["project", "missing"] {
+            for repo in ["secret", "missing"] {
                 let base = "/team/$repo.git"
                 let refs = http.TestReq.get("$base/info/refs?service=git-upload-pack")
                 let upload = http.TestReq.post("$base/git-upload-pack")
@@ -420,6 +437,192 @@ test "published private snapshots require owner access and reject every Git tran
                     assert denied.status == 403 && denied.body_text()? == PUSH_DENIED
                 }
             }
+        }
+    }
+}
+
+priv fn browse_fixture(dir: str, node: Credentials, large: bool = false) -> str
+    needs { http.App, std.sys.Fs, netffi.RawNet } fails { netffi.Error, std.Malformed, std.json.Bad, std.sys.IoError, forge.Error } {
+    let lease = lease_for(node, "browse", "public")?
+    let bare = "$dir/source.git"
+    assert netffi.exec_pipe(["git", "init", "--bare", "-b", "main", bare.clone()], git_env(), "", b"")?.exit_code == 0
+    let stream = std.bytes.Bytes.new()
+    let who = "committer Sample <sample@example.invalid> 1700000000 +0000"
+    stream.push_str("commit refs/heads/main\nmark :1\n$who\ndata 5\nstart\n")
+    for (name, content) in [
+        ("a/b/c/file.blood", "let one = 1\nlet two = 2\nlet three = 3\n"), ("a/b/c/ReAdMe.MD", "# Deep folder\n"),
+        ("index.html", "<h1>Title</h1>"), ("script.JS", "let x = 1"), ("icon.svg", "<svg/>"), ("data.bin", "a\x00b"),
+        ("pointer.txt", "version https://git-lfs.github.com/spec/v1\noid sha256:${std.text.repeat("a", 64)}\nsize 10\n"),
+    ] {
+        stream.push_str("M 100644 inline $name\ndata ${content.len()}\n$content\n")
+    }
+    stream.push_str("M 120000 inline a/b/c/link\ndata 10\nfile.blood\nM 100644 inline dot.png\ndata 8\n")
+    stream.push_bytes(b"\x89PNG\r\n\x1a\n")
+    if large {
+        stream.push_str("\nM 100644 inline big.bin\ndata 524289\n")
+        stream.push_bytes(Vec.filled(524_289, 0u8))
+        stream.push_str("\nM 100644 inline huge.txt\ndata 10485761\n")
+        stream.push_bytes(Vec.filled(10_485_761, 97u8))
+    }
+    stream.push_str("\n\nreset refs/tags/v1\nfrom :1\n\ncommit refs/heads/agent/fix\n$who\ndata 9\nagent tip\nfrom :1\nM 100644 inline agent.txt\ndata 5\nfixed\n\n")
+    for i in 2..=51 {
+        let msg = "change $i"
+        stream.push_str("commit refs/heads/main\n$who\ndata ${msg.len()}\n$msg\nM 100644 inline count.txt\ndata ${msg.len()}\n$msg\n\n")
+    }
+    stream.push_str("done\n")
+    assert netffi.exec_pipe(["git", "fast-import", "--quiet"], git_env(), bare, stream)?.exit_code == 0
+    let names: Vec<str> = []
+    let refs: Vec<sync_protocol.RefEntry> = []
+    for r in forge.list_refs(bare, "main")? {
+        let name = if r.kind == "tag" { "refs/tags/${r.name}" } else { "refs/heads/${r.name}" }
+        names.push(name.clone())
+        refs.push(sync_protocol.RefEntry { name, oid: r.sha.clone() })
+    }
+    let bundle = ichor_sync.export_snapshot_bundle(bare, names, [], "$dir/chunks")?
+    let projection = ichor_sync.generate_browser_projection(bare, "main", 0)?
+    let head = projection.head_oid.clone()
+    for chunk in bundle.chunks {
+        let url = "/v1/sync/objects/${chunk.sha256}?repo_id=${lease.repo_id}"
+        assert http.call_req(http.TestReq.put(url).bearer(node.node_token).body_bytes(std.sys.Fs.read("$dir/chunks/${chunk.sha256}")?)).status == 201
+    }
+    let proposal = sync_protocol.PublishProposal { lease: lease.clone(), manifest: sync_protocol.SnapshotManifest {
+        repo_id: lease.repo_id.clone(), home_node_id: node.node_id.clone(), epoch: lease.epoch, seq: 1,
+        owner: "team", name: "browse", visibility: "public", refs, bundles: [bundle], projection, published_at: 1700000000,
+    }}
+    assert http.call_req(http.TestReq.post("/v1/sync/commit").bearer(node.node_token).json(proposal)).status == 200
+    std.sys.Fs.remove_tree(bare)?
+    head
+}
+
+test "mirror browses nested folders, highlighted ranges and slashed branches without projection blobs" {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = configure(d.path())?
+        provide { HubApp(cfg.clone()) } {
+            let _ = browse_fixture(d.path(), paired(cfg, "team")?)?
+            let root = "/team/browse"
+            let folder = http.call_req(http.TestReq.get("$root?path=a/b/c"))
+            assert folder.status == 200 && folder.header("Cache-Control") == .Some(PUBLIC_PAGE)
+            let html = folder.body_text()?
+            assert html.contains("Deep folder") && html.contains("path=a/b/c/file.blood") && html.contains("-&gt; file.blood")
+            assert html.contains("agent%2Ffix") && html.contains(">Agent</span>") && html.contains(">start</a>")
+            let file = "$root?path=a/b/c/file.blood"
+            let marked = http.call_req(http.TestReq.get("$file&lines=1-2"))
+            assert marked.status == 200
+            let source = marked.body_text()?
+            assert source.contains("id=\"L1\" class=\"on\"") && source.contains("id=\"L2\" class=\"on\"") && !source.contains("id=\"L3\" class=\"on\"")
+            assert source.contains("class=\"xk\">let</span>") && source.contains("ReAdMe.MD")
+            assert http.call_req(http.TestReq.get("$file&lines=100-2")).body_text()?.contains("name=\"lines\" value=\"2-3\"")
+            assert http.call_req(http.TestReq.get("$file&lines=2")).body_text()?.contains("name=\"lines\" value=\"2\"")
+            let branch = http.call_req(http.TestReq.get("$root?ref=agent%2Ffix"))
+            assert branch.status == 200 && branch.body_text()?.contains("agent.txt") && branch.body_text()?.contains(">Agent</span>")
+            assert http.call(.Get, "$root?ref=v1&path=a/b/c/file.blood").status == 200
+            for query in ["ref=nope", "ref=main~1", "path=a/b/nope", "path=../missing"] {
+                let missing = http.call_req(http.TestReq.get("$root?$query"))
+                assert missing.status == 404 && missing.header("Cache-Control") == .Some("public, max-age=60")
+                assert missing.body_text()?.contains("<h2>Not found</h2>")
+            }
+            assert http.call_req(http.TestReq.get("/team/missing")).header("Cache-Control") == .Some("public, max-age=60")
+            assert http.call_req(http.TestReq.get("$root?path=pointer.txt")).body_text()?.contains("stored in Git LFS")
+            assert http.call_req(http.TestReq.get("$root?path=dot.png")).body_text()?.contains("panel shot")
+            assert http.call_req(http.TestReq.get("$root?path=data.bin")).body_text()?.contains("Binary file.")
+        }
+    }
+}
+
+test "mirror serves branch and tag rows, paged path history and commit diffs" {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = configure(d.path())?
+        provide { HubApp(cfg.clone()) } {
+            let head = browse_fixture(d.path(), paired(cfg, "team")?)?
+            let root = "/team/browse"
+            let branches = http.call_req(http.TestReq.get("$root?view=branches"))
+            assert branches.status == 200 && branches.body_text()?.contains(">agent/fix</a>") && branches.body_text()?.contains(">v1</a>")
+            let log = http.call_req(http.TestReq.get("$root?view=commits"))
+            assert log.status == 200 && log.body_text()?.contains("change 51") && log.body_text()?.contains(">Older</a>")
+            assert !log.body_text()?.contains(">start</strong>")
+            let tail = http.call_req(http.TestReq.get("$root?view=commits&page=2"))
+            assert tail.status == 200 && tail.body_text()?.contains(">start</strong>") && tail.body_text()?.contains(">Newer</a>")
+            let filtered = http.call_req(http.TestReq.get("$root?view=commits&path=a/b/c/file.blood"))
+            assert filtered.status == 200 && filtered.body_text()?.contains(">start</strong>") && !filtered.body_text()?.contains("change 51")
+            for sha in [head.clone(), head[0..7].clone()] {
+                let commit = http.call_req(http.TestReq.get("$root?view=commit&sha=$sha"))
+                assert commit.status == 200 && commit.body_text()?.contains(head) && commit.body_text()?.contains("count.txt")
+                assert commit.body_text()?.contains("change 50") && commit.body_text()?.contains("Parent")
+            }
+            for sha in ["", "main", head[0..6].clone(), "abcdefg", "00000000", std.text.repeat("a", 65)] {
+                let missing = http.call_req(http.TestReq.get("$root?view=commit&sha=$sha"))
+                assert missing.status == 404 && missing.header("Cache-Control") == .Some("public, max-age=60")
+            }
+        }
+    }
+}
+
+test "mirror raw responses preserve bytes, force downloads for active content and sandbox every status" {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = configure(d.path())?
+        provide { HubApp(cfg.clone()) } {
+            let _ = browse_fixture(d.path(), paired(cfg, "team")?, true)?
+            let root = "/team/browse"
+            for (path, mime) in [("a/b/c/file.blood", PLAIN), ("dot.png", "image/png"), ("icon.svg", "image/svg+xml"),
+                ("index.html", "application/octet-stream"), ("script.JS", "application/octet-stream"), ("data.bin", "application/octet-stream"),
+                ("huge.txt", PLAIN), ("missing", PLAIN), ("a/b/c", PLAIN), ("index.html&ref=nope", PLAIN)] {
+                let res = http.call_req(http.TestReq.get("$root?path=$path&raw=1"))
+                assert res.headers_all("Content-Security-Policy") == ["default-src 'none'; style-src 'unsafe-inline'; sandbox"]
+                assert res.headers_all("X-Content-Type-Options") == ["nosniff"]
+                if path == "missing" || path == "a/b/c" || path.contains("&ref=") {
+                    assert res.status == 404 && res.header("Cache-Control") == .Some("public, max-age=60")
+                    continue
+                }
+                if path == "huge.txt" {
+                    assert res.status == 413 && res.body_text()?.contains("git clone https://ichor.run/team/browse.git")
+                    continue
+                }
+                assert res.status == 200 && res.content_type() == .Some(mime)
+                if mime == "application/octet-stream" { assert res.header("Content-Disposition") == .Some("attachment") }
+                if path == "dot.png" { assert res.body == b"\x89PNG\r\n\x1a\n" }
+                if path == "a/b/c/file.blood" { assert res.body_text()? == "let one = 1\nlet two = 2\nlet three = 3\n" }
+            }
+            assert http.call_req(http.TestReq.get("$root?path=huge.txt")).body_text()?.contains("too large to show")
+            assert http.call_req(http.TestReq.get("$root?path=big.bin")).body_text()?.contains("Binary file.")
+            let binary = http.call_req(http.TestReq.get("$root?path=big.bin&raw=1"))
+            assert binary.status == 200 && binary.body.len() == 524_289
+            assert binary.content_type() == .Some("application/octet-stream") && binary.header("Content-Disposition") == .Some("attachment")
+        }
+    }
+}
+
+test "mirror prewarms each publication, retains one prior snapshot and recovers after a failed warm" {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = configure(d.path())?
+        provide { HubApp(cfg.clone()) } {
+            let node = paired(cfg, "team")?
+            let cache = "${cfg.root}/git-cache/id-project"
+            std.sys.write_text(cache, "unavailable")?
+            let _ = publish_fixture(d.path(), node, paired(cfg, "other")?, "public")?
+            assert http.call_req(http.TestReq.get("/team/project")).body_text()?.contains("Offline")
+            std.sys.Fs.remove(cache)?
+            assert http.call(.Get, "/team/project").status == 200
+            assert std.sys.Fs.exists("$cache/1.git/HEAD")?
+            let lease = lease_for(node, "project", "public")?
+            for seq in 2..=3 {
+                let m = http.call_req(http.TestReq.get("/v1/sync/repos/team/project/manifest")).json<ManifestResponse>()?.manifest
+                m.base_root = m.journal_root.clone()
+                m.journal_root = ""
+                m.seq = seq.to_i64()
+                m.epoch = lease.epoch
+                let proposal = sync_protocol.PublishProposal { lease: lease.clone(), expected_refs: m.refs.clone(), manifest: m }
+                assert http.call_req(http.TestReq.post("/v1/sync/commit").bearer(node.node_token).json(proposal)).status == 200
+                assert std.sys.Fs.exists("$cache/$seq.git/HEAD")? && std.sys.Fs.exists("$cache/${seq - 1}.git/HEAD")?
+            }
+            assert !std.sys.Fs.exists("$cache/1.git")?
         }
     }
 }

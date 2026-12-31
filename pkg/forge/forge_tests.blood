@@ -1,0 +1,289 @@
+namespace forge
+
+priv fn fixture_git(disk: str, args: [str], data: str = "") -> str needs { netffi.RawNet } fails { Error } {
+    let cmd: Vec<str> = ["--literal-pathspecs"]
+    for arg in args { cmd.push(arg.clone()) }
+    git_text(disk, cmd, data)?.trim()
+}
+
+test "browse resolves slashed names, peeled tags, short ids and literal binary paths" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let disk = d.path()
+        let _ = fixture_git(disk, ["init", "--bare", "--initial-branch=main"])?
+        assert list_refs(disk)?.is_empty()
+        let text = fixture_git(disk, ["hash-object", "-w", "--stdin"], "one\ntwo\n")?
+        let raw = fixture_git(disk, ["hash-object", "-w", "--stdin"], "a\x00b\n")?
+        let dir = fixture_git(disk, ["mktree"], "100755 blob $text\told name\n")?
+        let tree = fixture_git(disk, ["mktree"], "100644 blob $text\t:(glob)*\n100644 blob $raw\tbinary\n040000 tree $dir\tsrc\n")?
+        let who = "Test <test@example.org> 1700000000 +0000"
+        let hash = ["hash-object", "-t", "commit", "-w", "--stdin"]
+        let root = fixture_git(disk, hash, "tree $tree\nauthor $who\ncommitter $who\nchange-id abc\n\ninitial\n")?
+        let renamed = fixture_git(disk, ["mktree"], "100755 blob $text\tnew name\n")?
+        let branch_tree = fixture_git(disk, ["mktree"], "100644 blob $text\t:(glob)*\n100644 blob $raw\tbinary\n040000 tree $renamed\tsrc\n")?
+        let branch = fixture_git(disk, hash, "tree $branch_tree\nparent $root\nauthor $who\ncommitter $who\n\nrename\n\nChange-Id: I123\n")?
+        let other = fixture_git(disk, hash, "tree $tree\nparent $root\nauthor $who\ncommitter $who\n\nempty\n")?
+        let merge = fixture_git(disk, hash, "tree $branch_tree\nparent $other\nparent $branch\nauthor $who\ncommitter $who\n\nmerge\n")?
+        let tag = fixture_git(disk, ["hash-object", "-t", "tag", "-w", "--stdin"], "object $root\ntype commit\ntag agent\ntagger $who\n\nannotated\n")?
+        let _ = fixture_git(disk, ["update-ref", "refs/heads/main", merge.clone()])?
+        let _ = fixture_git(disk, ["update-ref", "refs/heads/agent/fix/a", branch.clone()])?
+        let _ = fixture_git(disk, ["update-ref", "refs/tags/agent", tag.clone()])?
+        let _ = fixture_git(disk, ["update-ref", "refs/tags/main", root.clone()])?
+        let refs = list_refs(disk)?
+        assert refs.len() == 4 && refs[0].name == "main" && refs[0].is_default
+        assert refs[1].kind == "branch" && refs[2].kind == "tag" && refs[2].sha == root
+        assert refs[2].timestamp == 1700000000
+        assert list_refs(disk, "agent/fix/a")?[0].is_default
+        assert resolve_ref_sha(disk, "main")? == .Some(merge.clone())
+        assert resolve_ref_sha(disk, "agent")? == .Some(root.clone())
+        assert resolve_ref_sha(disk, "agent/fix/a")? == .Some(branch.clone())
+        assert resolve_ref_sha(disk, "missing")?.is_none()
+        let (name, path) = split_ref("agent/fix/a/src/new name", refs) ?? ("", "")
+        assert name == "agent/fix/a" && path == "src/new name"
+        let (hex, tail) = split_ref("Def1234/a", refs) ?? ("", "")
+        assert hex == "Def1234" && tail == "a"
+        assert resolve_ref_sha(disk, root[0..7])? == .Some(root.clone())
+        for bad in ["agents/a", "abc123", "bad123Z", "agent/../a", "main/./x", "abc1234/../foo"] {
+            assert split_ref(bad, refs).is_none()
+        }
+        assert (try read_file(disk, root, "../x", 2)).is_err()
+        assert (try log_page(disk, root, "a/../x", 0, 1)).is_err()
+        assert (try path_commits(disk, root, "..")).is_err()
+        assert read_file(disk, root, "missing", 20)?.is_none()
+        assert read_file(disk, root, "src", 20)?.is_none()
+        let .Some(bin) = read_file(disk, branch, "binary", 4)? else {
+            assert false
+            return
+        }
+        assert bin.size == 4 && bin.bytes.len() == 4 && bin.bytes[1] == 0
+        let .Some(short) = read_file(disk, root, "src/old name", 7)? else {
+            assert false
+            return
+        }
+        assert short.mode == "100755" && short.size == 8 && short.bytes.is_empty()
+        let .Some(glob) = read_file(disk, branch, ":(glob)*", 8)? else {
+            assert false
+            return
+        }
+        assert glob.mode == "100644" && std.text.from_utf8(glob.bytes)? == "one\ntwo\n"
+        let recent = path_commits(disk, branch, "")?
+        assert recent.get("src")?.subject == "rename" && recent.get("binary")?.sha == root
+        assert path_commits(disk, branch, "src")?.get("new name")?.sha == branch
+        assert !path_commits(disk, branch, "", 1)?.contains("binary")
+        assert log_page(disk, branch, "", 1, 1)?[0].change_id == "abc"
+        assert log_page(disk, branch, "src", 0, 1)?[0].change_id == "I123"
+        let literal = log_page(disk, branch, ":(glob)*", 0, 10)?
+        assert literal.len() == 1 && literal[0].sha == root
+        assert commit_parents(disk, root)?.is_empty()
+        let parents = commit_parents(disk, merge)?
+        assert parents.len() == 2 && parents[0] == other && parents[1] == branch
+        let first = commit_changes(disk, root)?
+        assert first.files.len() == 3 && first.files[1].binary && first.files[0].added == 2
+        assert first.patch.contains("+one") && first.patch.contains("src/old name")
+        let limited = commit_changes(disk, root, 2, 1)?
+        assert limited.files[0].shown && !limited.files[1].shown && !limited.files[2].shown
+        assert limited.patch.contains(":(glob)*") && !limited.patch.contains("binary") && !limited.patch.contains("old name")
+        let small = commit_changes(disk, root, 1)?
+        assert !small.files[0].shown && small.patch.is_empty()
+        let delta = commit_changes(disk, merge)?
+        assert delta.files.len() == 1 && delta.files[0].old_path == "src/old name"
+        assert delta.files[0].path == "src/new name" && delta.patch.contains("rename from")
+        let switch_tree = fixture_git(disk, ["mktree"], "100644 blob $text\t:(glob)*\n040000 tree $dir\tbinary\n040000 tree $dir\tsrc\n")?
+        let changed = fixture_git(disk, hash, "tree $switch_tree\nparent $root\nauthor $who\ncommitter $who\n\nfile to directory\n")?
+        let capped = commit_changes(disk, changed, 1, 1)?
+        assert capped.files.len() == 2 && !capped.files[1].shown
+        assert !capped.patch.contains("binary/old name")
+        assert path_commits(disk, other, "")?.get("src")?.sha == root
+    }
+}
+
+test "browse handles Latin-1 commit metadata without losing batch boundaries" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let disk = d.path()
+        let setup = r#"git init -q -b main
+git config user.name Test
+git config user.email test@example.invalid
+git config i18n.logOutputEncoding ISO-8859-1
+git commit -q --allow-empty -m first
+echo content > file
+git add file
+git -c i18n.commitEncoding=ISO-8859-1 commit -q -m "$(printf 'caf\351')""#
+        assert netffi.exec_pipe(["/bin/sh", "-ec", setup], ["HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1"], disk, b"")?.exit_code == 0
+        let raw = git_exec(disk, ["cat-file", "commit", "HEAD"], "")?
+        assert raw.exit_code == 0 && !std.bytes.is_valid_utf8(raw.stdout)
+        assert decode_utf8_lossy(b"\xc3\xa9\xe9\n\xff\xe2\x82") == "\u{e9}?\n???"
+        let refs = list_refs(disk)?
+        assert refs.len() == 1 && refs[0].name == "main"
+        assert path_commits(disk, "main", "")?.get("file")?.subject == "caf?"
+        let history = log_page(disk, "main", "", 0, 2)?
+        assert history.len() == 2 && history[0].subject == "caf?" && history[1].subject == "first"
+        assert commit_changes(disk, refs[0].sha)?.patch.contains("+content")
+    }
+}
+
+test "commit changes omit a 700 KB line but keep complete smaller patches" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let disk = d.path()
+        let _ = fixture_git(disk, ["init", "--bare", "--initial-branch=main"])?
+        let small = fixture_git(disk, ["hash-object", "-w", "--stdin"], "small\n")?
+        let large = fixture_git(disk, ["hash-object", "-w", "--stdin"], std.text.repeat("x", 700_000))?
+        let tree = fixture_git(disk, ["mktree"], "100644 blob $small\ta.txt\n100644 blob $large\tb.txt\n")?
+        let who = "Test <test@example.invalid> 1700000000 +0000"
+        let sha = fixture_git(disk, ["hash-object", "-t", "commit", "-w", "--stdin"], "tree $tree\nauthor $who\ncommitter $who\n\nlarge\n")?
+        let change = commit_changes(disk, sha)?
+        assert change.files.len() == 2 && change.files[0].shown && change.files[1].added == 1
+        assert !change.files[1].shown && change.patch.len() <= 524_288
+        assert change.patch.contains("+small") && !change.patch.contains("b.txt")
+    }
+}
+
+test "review records survive migration, reject stale changes and share forge transactions" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let db = d.join("reviews.db")?
+        let s = ForgeStore.open_and_migrate(db)?
+        defer s.close()
+        s.create_repo(Repo { id: "repo", owner: "team", name: "project" })?
+        s.create_repo(Repo { id: "other", owner: "team", name: "other" })?
+        let _ = s.create_check_run(CheckRun { repo_id: "repo", context: "new", created_at: 3 })?
+        let _ = s.create_check_run(CheckRun { repo_id: "repo", context: "old", created_at: 2 })?
+        let _ = s.create_check_run(CheckRun { repo_id: "other", context: "other", created_at: 4 })?
+        assert s.list_recent_check_runs("repo")?.len() == 2
+        assert s.list_recent_check_runs("repo", 1)?[0].context == "new"
+        assert s.list_recent_check_runs("repo", 0)?.is_empty()
+        let cr = s.create_cr(ChangeRequest { repo_id: "repo", number: 1, change_id: "A", head_branch: "topic" })?
+        let other = s.create_cr(ChangeRequest { repo_id: "repo", number: 2, change_id: "B", head_branch: "topic" })?
+        for id in [cr, other] {
+            let _ = s.create_revision(CrRevision { cr_id: id, rev_num: 1, commit_sha: "head", base_sha: "base" })?
+        }
+        let run = CrReviewRun {
+            cr_id: cr, rev_num: 1, head_sha: "head", base_sha: "base", head_ref: "topic", target_ref: "main",
+            request_key: "auto'1", trigger: "push", requested_by: "user", policy_digest: "policy", created_at: 5,
+        }
+        run.id = s.create_review_run(run)?
+        let id = run.id
+        assert s.get_review_run_by_key(cr, "auto'1")?.is_some()
+        assert s.list_pending_review_runs()?[0].id == id
+        run.request_key = "other"
+        assert (try s.create_review_run(run)).is_err()
+        assert s.claim_review_run(id, "worker", 8, 20, 1)?
+        assert !s.claim_review_run(id, "second", 9, 21, 2)?
+        let .Some(active) = s.get_active_review_run(cr)? else {
+            assert false
+            return
+        }
+        assert active.round_no == 1 && active.verdict == "" && active.worker_nonce == "worker"
+        active.state = "complete"
+        active.verdict = "FAIL"
+        active.coverage_json = "{\"ok\":true}"
+        active.worker_nonce = "wrong"
+        assert !s.finish_review_run(active, 10)?
+        active.worker_nonce = "worker"
+        assert !s.finish_review_run(active, 20)?
+        assert s.finish_review_run(active, 11)?
+        assert !s.finish_review_run(active, 12)?
+        assert s.get_active_review_run(cr)?.is_none()
+        run.request_key = "auto'1"
+        assert (try s.create_review_run(run)).is_err()
+        run.request_key = "manual"
+        run.head_sha = "stale"
+        assert (try s.create_review_run(run)).is_err()
+        run.head_sha = "head"
+        let next = s.create_review_run(run)?
+        assert (try s.claim_review_run(next, "second", 12, 30, 1)).is_err()
+        assert s.retire_review_runs(cr, "superseded", "updated", 13)? == 1
+        assert s.list_review_runs(cr)?[0].state == "superseded"
+        assert !s.delete_review_run(active)?
+        run.request_key = "unused"
+        run.id = s.create_review_run(run)?
+        assert s.delete_review_run(run)?
+        assert s.get_review_run(run.id)?.is_none()
+        let finding = CrReviewFinding {
+            cr_id: cr, origin_rev: 1, origin_sha: "head", origin_run_id: id, source: "rule",
+            creator_id: "user", severity: "P1", title: "quote ' here", created_at: 12, updated_at: 12,
+        }
+        finding.cr_id = other
+        assert (try s.create_review_finding(finding)).is_err()
+        finding.cr_id = cr
+        finding.id = s.create_review_finding(finding)?
+        let unlinked = CrReviewFinding { cr_id: cr, origin_rev: 1, origin_sha: "head", title: "unlinked", source: "human" }
+        unlinked.id = s.create_review_finding(unlinked)?
+        assert !s.delete_review_finding(unlinked, 1, "stale")?
+        assert s.delete_review_finding(unlinked, 1, "head")?
+        let anchor = CrReviewAnchor {
+            finding_id: finding.id, cr_id: cr, rev_num: 1, head_sha: "head", base_sha: "base",
+            side: "new", path: "src/file", start_line: 2, end_line: 3, fingerprint: "abc",
+        }
+        anchor.cr_id = other
+        assert (try s.create_review_anchor(anchor, 1)).is_err()
+        anchor.cr_id = cr
+        s.create_review_anchor(anchor, 1)?
+        assert (try s.create_review_anchor(anchor, 1)).is_err()
+        assert s.get_review_anchor(finding.id, 1)?.is_some()
+        assert !s.delete_review_anchor(anchor, 1)?
+        assert !s.delete_review_finding(finding, 1, "head")?
+        let task = CrReviewTask { finding_id: finding.id, created_by: "user", created_at: 13 }
+        task.id = s.create_review_task(task, 1, "head", 1)?
+        assert (try s.create_review_task(task, 1, "head", 1)).is_err()
+        assert s.get_review_task(finding.id)?.is_some()
+        s.begin()?
+        assert s.delete_review_task(task, 1, "head", 1)?
+        assert s.get_review_task(finding.id)?.is_none()
+        s.rollback()?
+        task.state = "done"
+        task.closed_at = 14
+        assert s.update_review_task(task, 1, "head", 1)?
+        finding.state = "fixed"
+        finding.fix_sha = "head"
+        finding.updated_at = 15
+        s.begin()?
+        assert s.update_review_finding(finding, 1, "head")?
+        s.rollback()?
+        assert !s.update_review_finding(finding, 1, "wrong")?
+        assert s.update_review_finding(finding, 1, "head")?
+        assert !s.update_review_finding(finding, 1, "head")?
+        assert !s.update_review_task(task, 1, "head", 1)?
+        let reopened = ForgeStore.open_and_migrate(db)?
+        defer reopened.close()
+        let .Some(done) = reopened.get_review_run(id)? else {
+            assert false
+            return
+        }
+        assert done.verdict == "FAIL" && done.coverage_json == active.coverage_json && done.finished_at == 11
+        assert reopened.list_review_findings(cr)?[0].version == 2
+        assert reopened.get_review_finding(finding.id)?.is_some()
+        assert reopened.list_review_anchors(cr, 1)?[0].end_line == 3
+        assert reopened.list_review_tasks(cr)?[0].state == "done"
+        let .Some(change) = reopened.get_cr(cr)? else {
+            assert false
+            return
+        }
+        change.current_rev = 2
+        reopened.update_cr(change)?
+        let _ = reopened.create_revision(CrRevision { cr_id: cr, rev_num: 2, commit_sha: "new", base_sha: "base" })?
+        finding.version = 2
+        assert !reopened.update_review_finding(finding, 1, "head")?
+        anchor.rev_num = 2
+        anchor.head_sha = "new"
+        anchor.side = "unplaced"
+        anchor.match_kind = "missing"
+        assert (try reopened.create_review_anchor(anchor, 2)).is_err()
+        anchor.start_line = 0
+        anchor.end_line = 0
+        assert (try reopened.create_review_anchor(anchor, 1)).is_err()
+        reopened.create_review_anchor(anchor, 2)?
+        assert reopened.list_review_anchors(cr, 2)?[0].start_line == 0
+        assert reopened.list_review_anchors(cr, 1)?[0].start_line == 2
+        assert !reopened.delete_review_anchor(anchor, 1)?
+        assert reopened.delete_review_anchor(anchor, 2)?
+        assert reopened.get_review_anchor(finding.id, 1)?.is_some()
+        reopened.delete_repo("repo")?
+        assert reopened.list_review_findings(cr)?.is_empty() && reopened.get_review_task(finding.id)?.is_none()
+    }
+}

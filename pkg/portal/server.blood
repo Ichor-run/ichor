@@ -121,7 +121,11 @@ pub layer PortalApp(defaults: PortalConfig): http.App needs { std.sys.Fs, std.sy
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        with_security_headers(defaults.public_url, portal_response(defaults, req), true)
+        let response = portal_response(defaults, req)
+        if req.route_id() == ROUTE_REPO_RAW {
+            response = response.with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+        }
+        with_security_headers(defaults.public_url, move response, true)
     }
 }
 
@@ -136,7 +140,7 @@ pub fn with_security_headers(public_url: str, move resp: http.Response, same_ori
         if resp.header(name).is_none() { resp = resp.with_added_header(name, value) }
     }
     if resp.content_type.starts_with("text/html") && resp.header("Content-Security-Policy").is_none() {
-        resp = resp.with_added_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors '$ancestors'; base-uri 'self'")
+        resp = resp.with_added_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; font-src data:; img-src 'self' data:; form-action 'self'; frame-ancestors '$ancestors'; base-uri 'self'")
     }
     if public_url.starts_with("https://") && resp.header("Strict-Transport-Security").is_none() {
         resp = resp.with_added_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
@@ -184,11 +188,12 @@ priv fn portal_response(defaults: PortalConfig, req: http.Request) -> http.Respo
         let missing = rid == http.NO_ROUTE
         if missing && http.unmatched_response(req) is .Some(response) && response.status == 405 { return response }
         let protected = !missing && rid != ROUTE_LIVE_STRIP && (rid < ROUTE_WEBHOOK_GH || rid > ROUTE_CACHE_BLOB_GET) && rid != ROUTE_API_ROUTE
-        if protected && !user.authenticated && rid != ROUTE_REPO { return login_required(cfg, req) }
+        if protected && !user.authenticated && !guest_repo_route(rid) { return login_required(cfg, req) }
         if rid == ROUTE_CI_CHECKS_REDIRECT { return redirect_see_other("/ci") }
         if rid == ROUTE_CI_MAP_REDIRECT { return redirect_see_other("/ci/graph") }
         let denied = protected && !user.is_admin && !(req.method() is .Get) && !(req.method() is .Head) &&
             rid != ROUTE_REPO_CREATE && rid != ROUTE_REVIEW && rid != ROUTE_COMMENT && rid != ROUTE_RESOLVE &&
+            rid != ROUTE_CR_FINDINGS && rid != ROUTE_CR_FINDING_RESOLVE && rid != ROUTE_CR_REVIEW_TRIGGER && rid != ROUTE_CR_FINDING_TASK &&
             rid != ROUTE_RUNNERS_SIM && rid != ROUTE_GITHUB_TEST_ROUTE && rid != ROUTE_THEME_POST
         if rid == ROUTE_THEME_POST {
             let form = parse_form(std.text.from_utf8_slice(req.body_bytes()) ?? "")
@@ -260,12 +265,14 @@ priv fn portal_response(defaults: PortalConfig, req: http.Request) -> http.Respo
                     settings_route(cfg, defaults, user, badges, req, kind, flash)
                 route if route >= ROUTE_CI && route <= ROUTE_CI_FLAG =>
                     ci_page(mut fs, mut ci, cfg, req, user, badges, repos, parse_form(body_str), now_s, kind, flash)
-                _ => forge_page(mut fs, cfg, req, user, badges, repos, query, parse_form(body_str), now_s, kind, flash) catch {
+                _ => forge_page(mut fs, mut ci, cfg, req, user, badges, repos, query, parse_form(body_str), now_s, kind, flash) catch {
                     forge.Error.Invalid { detail } => http.Response.text(400, detail)
                     forge.Error.Db { .. } | forge.Error.Git { .. } | forge.Error.Io { .. } => http.Response.text(500, "Forge operation failed.")
                 }
             }
-            if page.status == 403 || page.status == 404 { return page_error(badges, page.status) }
+            if page.status == 403 || (page.status == 404 && rid != ROUTE_REPO_RAW && !page.content_type.starts_with("text/html")) {
+                return page_error(badges, page.status)
+            }
             if notice.is_some() && page.status == 200 {
                 return page.with_added_header("Set-Cookie", cookie_header(cfg, "ichor_flash", "", 0))
             }

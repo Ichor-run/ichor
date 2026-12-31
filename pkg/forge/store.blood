@@ -174,6 +174,98 @@ CREATE TABLE IF NOT EXISTS forge_cr_comments (
     created_at INTEGER NOT NULL,
     FOREIGN KEY(cr_id, rev_num) REFERENCES forge_cr_revisions(cr_id, rev_num) ON DELETE CASCADE
 );
+CREATE UNIQUE INDEX IF NOT EXISTS forge_comment_cr_id ON forge_cr_comments(cr_id, id);
+CREATE TABLE IF NOT EXISTS cr_review_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cr_id INTEGER NOT NULL,
+    rev_num INTEGER NOT NULL CHECK (rev_num > 0),
+    head_sha TEXT NOT NULL,
+    base_sha TEXT NOT NULL,
+    head_ref TEXT NOT NULL,
+    target_ref TEXT NOT NULL,
+    stack_parent_id INTEGER,
+    policy_digest TEXT NOT NULL DEFAULT '',
+    trigger TEXT NOT NULL,
+    requested_by TEXT NOT NULL,
+    request_key TEXT NOT NULL,
+    round_no INTEGER CHECK (round_no > 0),
+    state TEXT NOT NULL CHECK (state IN ('queued','running','complete','superseded','cancelled','error')),
+    verdict TEXT CHECK (verdict IS NULL OR verdict IN ('PASS','FAIL','NEEDS_HUMAN')),
+    reason TEXT NOT NULL DEFAULT '',
+    worker_nonce TEXT NOT NULL DEFAULT '',
+    lease_until INTEGER NOT NULL DEFAULT 0,
+    context_digest TEXT NOT NULL DEFAULT '',
+    coverage_json TEXT NOT NULL DEFAULT '{}',
+    passes_json TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL,
+    started_at INTEGER NOT NULL DEFAULT 0,
+    finished_at INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(cr_id, request_key),
+    UNIQUE(cr_id, rev_num, id),
+    CHECK (state NOT IN ('queued','running') OR verdict IS NULL),
+    FOREIGN KEY(cr_id, rev_num) REFERENCES forge_cr_revisions(cr_id, rev_num) ON DELETE CASCADE
+);
+CREATE UNIQUE INDEX IF NOT EXISTS cr_review_active ON cr_review_runs(cr_id) WHERE state IN ('queued','running');
+CREATE UNIQUE INDEX IF NOT EXISTS cr_review_round ON cr_review_runs(cr_id, round_no) WHERE round_no IS NOT NULL;
+CREATE INDEX IF NOT EXISTS cr_review_pending ON cr_review_runs(state, created_at);
+CREATE TABLE IF NOT EXISTS cr_review_findings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cr_id INTEGER NOT NULL,
+    origin_rev INTEGER NOT NULL CHECK (origin_rev > 0),
+    origin_sha TEXT NOT NULL,
+    origin_run_id INTEGER,
+    source TEXT NOT NULL,
+    creator_id TEXT NOT NULL,
+    rule_id TEXT NOT NULL DEFAULT '',
+    severity TEXT NOT NULL CHECK (severity IN ('P0','P1','P2','P3')),
+    title TEXT NOT NULL,
+    impact TEXT NOT NULL DEFAULT '',
+    reproduction TEXT NOT NULL DEFAULT '',
+    expected TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL CHECK (state IN ('open','fixed','verified_fixed','deferred','wont_fix')),
+    version INTEGER NOT NULL DEFAULT 1 CHECK (version > 0),
+    fix_sha TEXT NOT NULL DEFAULT '',
+    comment_id INTEGER,
+    waiver_reason TEXT NOT NULL DEFAULT '',
+    waiver_by TEXT NOT NULL DEFAULT '',
+    waiver_head_sha TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(cr_id, id),
+    FOREIGN KEY(cr_id, origin_rev) REFERENCES forge_cr_revisions(cr_id, rev_num) ON DELETE CASCADE,
+    FOREIGN KEY(cr_id, origin_rev, origin_run_id) REFERENCES cr_review_runs(cr_id, rev_num, id),
+    FOREIGN KEY(cr_id, comment_id) REFERENCES forge_cr_comments(cr_id, id)
+);
+CREATE INDEX IF NOT EXISTS cr_review_by_severity ON cr_review_findings(cr_id, severity, state);
+CREATE TABLE IF NOT EXISTS cr_review_anchors (
+    finding_id INTEGER NOT NULL,
+    cr_id INTEGER NOT NULL,
+    rev_num INTEGER NOT NULL CHECK (rev_num > 0),
+    head_sha TEXT NOT NULL,
+    base_sha TEXT NOT NULL,
+    side TEXT NOT NULL CHECK (side IN ('old','new','unplaced')),
+    path TEXT NOT NULL DEFAULT '',
+    start_line INTEGER,
+    end_line INTEGER,
+    blob_oid TEXT NOT NULL DEFAULT '',
+    hunk_id TEXT NOT NULL DEFAULT '',
+    fingerprint TEXT NOT NULL DEFAULT '',
+    match_kind TEXT NOT NULL DEFAULT 'exact',
+    PRIMARY KEY(finding_id, rev_num),
+    CHECK ((side='unplaced' AND start_line IS NULL AND end_line IS NULL) OR
+           (side<>'unplaced' AND start_line IS NOT NULL AND end_line IS NOT NULL AND start_line>0 AND end_line>=start_line)),
+    FOREIGN KEY(cr_id, finding_id) REFERENCES cr_review_findings(cr_id, id) ON DELETE CASCADE,
+    FOREIGN KEY(cr_id, rev_num) REFERENCES forge_cr_revisions(cr_id, rev_num) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS cr_review_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    finding_id INTEGER NOT NULL UNIQUE REFERENCES cr_review_findings(id) ON DELETE CASCADE,
+    assignee TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL CHECK (state IN ('open','done')),
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    closed_at INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS forge_check_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     repo_id TEXT NOT NULL REFERENCES forge_repos(id) ON DELETE CASCADE,
@@ -233,6 +325,7 @@ CREATE TABLE IF NOT EXISTS forge_repo_lfs_objects (
     PRIMARY KEY(repo_id, oid)
 );
 CREATE INDEX IF NOT EXISTS forge_token_children ON forge_tokens(parent_token_id);
+CREATE INDEX IF NOT EXISTS forge_recent_checks ON forge_check_runs(repo_id, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS forge_queue_order ON forge_merge_queue(repo_id, position);
 CREATE INDEX IF NOT EXISTS forge_audit_repo ON forge_audit_events(repo_id, id);
 CREATE INDEX IF NOT EXISTS forge_verdict_rev ON forge_cr_verdicts(cr_id, rev_num);
@@ -802,6 +895,374 @@ pub fn ForgeStore.list_check_runs(mut s: ForgeStore, repo_id: str, commit_sha: s
     let rows = query_rows(mut s, "SELECT id, repo_id, cr_id, commit_sha, context, state, exit_code, duration_ms, summary, log_path, log_tail, target_url, created_at, updated_at FROM forge_check_runs WHERE repo_id=? AND commit_sha=? ORDER BY context", [text_val(repo_id), text_val(commit_sha)])?
     let out: Vec<CheckRun> = Vec.with_capacity(rows.len())
     for i in 0..rows.len() { out.push(read_check_run(rows, i)) }
+    out
+}
+
+pub fn ForgeStore.list_recent_check_runs(mut s: ForgeStore, repo_id: str, limit: u64 = 50) -> Vec<CheckRun> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, """
+SELECT id, repo_id, cr_id, commit_sha, context, state, exit_code, duration_ms, summary, log_path,
+       log_tail, target_url, created_at, updated_at
+FROM forge_check_runs WHERE repo_id=? ORDER BY created_at DESC, id DESC LIMIT ?
+""", [text_val(repo_id), int_val(std.num.min(limit, std.i64.MAX.to_u64()).to_i64())])?
+    let out: Vec<CheckRun> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() { out.push(read_check_run(rows, i)) }
+    out
+}
+
+priv fn review_verdict(value: str) -> bsqlite.OwnedVal {
+    if value.is_empty() { .Null } else { text_val(value) }
+}
+
+priv fn review_insert(mut s: ForgeStore, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s, sql, params)?
+    if s.db.changes() != 1 { fail Error.Invalid { detail: "stale review subject" } }
+    s.db.last_insert_rowid()
+}
+
+priv fn read_review_run(rows: bsqlite.RowSet, i: u64) -> CrReviewRun {
+    CrReviewRun {
+        id: int_cell(rows, i, 0),
+        cr_id: int_cell(rows, i, 1),
+        rev_num: int_cell(rows, i, 2),
+        head_sha: text_cell(rows, i, 3),
+        base_sha: text_cell(rows, i, 4),
+        head_ref: text_cell(rows, i, 5),
+        target_ref: text_cell(rows, i, 6),
+        stack_parent_id: int_cell(rows, i, 7),
+        policy_digest: text_cell(rows, i, 8),
+        trigger: text_cell(rows, i, 9),
+        requested_by: text_cell(rows, i, 10),
+        request_key: text_cell(rows, i, 11),
+        round_no: int_cell(rows, i, 12),
+        state: text_cell(rows, i, 13),
+        verdict: text_cell(rows, i, 14),
+        reason: text_cell(rows, i, 15),
+        worker_nonce: text_cell(rows, i, 16),
+        lease_until: int_cell(rows, i, 17),
+        context_digest: text_cell(rows, i, 18),
+        coverage_json: text_cell(rows, i, 19),
+        passes_json: text_cell(rows, i, 20),
+        created_at: int_cell(rows, i, 21),
+        started_at: int_cell(rows, i, 22),
+        finished_at: int_cell(rows, i, 23),
+    }
+}
+
+pub fn ForgeStore.create_review_run(mut s: ForgeStore, v: CrReviewRun) -> i64 needs { std.sys.Fs } fails { Error } {
+    review_insert(mut s, """
+INSERT INTO cr_review_runs (cr_id, rev_num, head_sha, base_sha, head_ref, target_ref, stack_parent_id, policy_digest, trigger, requested_by, request_key, round_no, state, verdict, reason, worker_nonce, lease_until, context_digest, coverage_json, passes_json, created_at, started_at, finished_at)
+SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+FROM forge_crs c JOIN forge_cr_revisions r ON r.cr_id=c.id AND r.rev_num=c.current_rev
+WHERE c.state='open' AND c.id=? AND c.current_rev=? AND r.commit_sha=? AND r.base_sha=?
+  AND c.head_branch=? AND c.base_branch=? AND c.stack_parent_id IS ?
+""", [
+        int_val(v.cr_id), int_val(v.rev_num), text_val(v.head_sha), text_val(v.base_sha),
+        text_val(v.head_ref), text_val(v.target_ref), nullable_id(v.stack_parent_id), text_val(v.policy_digest),
+        text_val(v.trigger), text_val(v.requested_by), text_val(v.request_key), nullable_id(v.round_no),
+        text_val(v.state), review_verdict(v.verdict), text_val(v.reason), text_val(v.worker_nonce),
+        int_val(v.lease_until), text_val(v.context_digest), text_val(v.coverage_json), text_val(v.passes_json),
+        int_val(v.created_at), int_val(v.started_at), int_val(v.finished_at), int_val(v.cr_id),
+        int_val(v.rev_num), text_val(v.head_sha), text_val(v.base_sha), text_val(v.head_ref),
+        text_val(v.target_ref), nullable_id(v.stack_parent_id),
+    ])?
+}
+
+pub fn ForgeStore.claim_review_run(mut s: ForgeStore, id: i64, worker_nonce: str, now: i64, lease_until: i64, round_no: i64 = 0) -> bool needs { std.sys.Fs } fails { Error } {
+    if worker_nonce.is_empty() || lease_until <= now { return false }
+    execute_sql(mut s, """
+UPDATE cr_review_runs SET state='running', worker_nonce=?, started_at=?, lease_until=?, round_no=?
+WHERE id=? AND state='queued' AND EXISTS (
+    SELECT 1 FROM forge_crs c JOIN forge_cr_revisions r ON r.cr_id=c.id AND r.rev_num=c.current_rev
+    WHERE c.id=cr_review_runs.cr_id AND c.state='open' AND c.current_rev=cr_review_runs.rev_num
+      AND r.commit_sha=cr_review_runs.head_sha AND r.base_sha=cr_review_runs.base_sha
+      AND c.head_branch=cr_review_runs.head_ref AND c.base_branch=cr_review_runs.target_ref
+      AND c.stack_parent_id IS cr_review_runs.stack_parent_id
+)
+""", [text_val(worker_nonce), int_val(now), int_val(lease_until), nullable_id(round_no), int_val(id)])?
+    s.db.changes() == 1
+}
+
+pub fn ForgeStore.finish_review_run(mut s: ForgeStore, v: CrReviewRun, now: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    if v.state != "complete" && v.state != "error" { return false }
+    execute_sql(mut s, """
+UPDATE cr_review_runs SET state=?, verdict=?, reason=?, context_digest=?, coverage_json=?, passes_json=?, finished_at=?
+WHERE id=? AND cr_id=? AND rev_num=? AND head_sha=? AND base_sha=? AND policy_digest=?
+  AND state='running' AND worker_nonce=? AND lease_until>? AND EXISTS (
+    SELECT 1 FROM forge_crs c JOIN forge_cr_revisions r ON r.cr_id=c.id AND r.rev_num=c.current_rev
+    WHERE c.id=cr_review_runs.cr_id AND c.state='open' AND c.current_rev=cr_review_runs.rev_num
+      AND r.commit_sha=cr_review_runs.head_sha AND r.base_sha=cr_review_runs.base_sha
+      AND c.head_branch=cr_review_runs.head_ref AND c.base_branch=cr_review_runs.target_ref
+      AND c.stack_parent_id IS cr_review_runs.stack_parent_id
+)
+""", [
+        text_val(v.state), review_verdict(v.verdict), text_val(v.reason), text_val(v.context_digest),
+        text_val(v.coverage_json), text_val(v.passes_json), int_val(now), int_val(v.id), int_val(v.cr_id),
+        int_val(v.rev_num), text_val(v.head_sha), text_val(v.base_sha), text_val(v.policy_digest),
+        text_val(v.worker_nonce), int_val(now),
+    ])?
+    s.db.changes() == 1
+}
+
+pub fn ForgeStore.retire_review_runs(mut s: ForgeStore, cr_id: i64, state: str, reason: str, now: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    if state != "cancelled" && state != "superseded" { fail Error.Invalid { detail: "invalid retirement state" } }
+    execute_sql(mut s, "UPDATE cr_review_runs SET state=?, reason=?, finished_at=? WHERE cr_id=? AND state IN ('queued','running')",
+        [text_val(state), text_val(reason), int_val(now), int_val(cr_id)])?
+    s.db.changes()
+}
+
+pub fn ForgeStore.delete_review_run(mut s: ForgeStore, v: CrReviewRun) -> bool needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s, """
+DELETE FROM cr_review_runs
+WHERE id=? AND cr_id=? AND rev_num=? AND head_sha=? AND state='queued' AND round_no IS NULL AND EXISTS (
+    SELECT 1 FROM forge_crs c JOIN forge_cr_revisions r ON r.cr_id=c.id AND r.rev_num=c.current_rev
+    WHERE c.id=cr_review_runs.cr_id AND c.state='open' AND c.current_rev=cr_review_runs.rev_num
+      AND r.commit_sha=cr_review_runs.head_sha AND r.base_sha=cr_review_runs.base_sha
+)
+""", [int_val(v.id), int_val(v.cr_id), int_val(v.rev_num), text_val(v.head_sha)])?
+    s.db.changes() == 1
+}
+
+priv const REVIEW_RUN_COLUMNS: str = "id, cr_id, rev_num, head_sha, base_sha, head_ref, target_ref, stack_parent_id, policy_digest, trigger, requested_by, request_key, round_no, state, verdict, reason, worker_nonce, lease_until, context_digest, coverage_json, passes_json, created_at, started_at, finished_at"
+
+pub fn ForgeStore.get_review_run(mut s: ForgeStore, id: i64) -> Option<CrReviewRun> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT $REVIEW_RUN_COLUMNS FROM cr_review_runs WHERE id=?", [int_val(id)])?
+    if rows.len() == 0 { .None } else { .Some(read_review_run(rows, 0)) }
+}
+
+pub fn ForgeStore.get_review_run_by_key(mut s: ForgeStore, cr_id: i64, request_key: str) -> Option<CrReviewRun> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT $REVIEW_RUN_COLUMNS FROM cr_review_runs WHERE cr_id=? AND request_key=?", [int_val(cr_id), text_val(request_key)])?
+    if rows.len() == 0 { .None } else { .Some(read_review_run(rows, 0)) }
+}
+
+pub fn ForgeStore.get_active_review_run(mut s: ForgeStore, cr_id: i64) -> Option<CrReviewRun> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT $REVIEW_RUN_COLUMNS FROM cr_review_runs WHERE cr_id=? AND state IN ('queued','running')", [int_val(cr_id)])?
+    if rows.len() == 0 { .None } else { .Some(read_review_run(rows, 0)) }
+}
+
+pub fn ForgeStore.list_pending_review_runs(mut s: ForgeStore, limit: u64 = 50) -> Vec<CrReviewRun> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT $REVIEW_RUN_COLUMNS FROM cr_review_runs WHERE state IN ('queued','running') ORDER BY created_at, id LIMIT ?", [int_val(std.num.min(limit, std.i64.MAX.to_u64()).to_i64())])?
+    let out: Vec<CrReviewRun> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() { out.push(read_review_run(rows, i)) }
+    out
+}
+
+pub fn ForgeStore.list_review_runs(mut s: ForgeStore, cr_id: i64) -> Vec<CrReviewRun> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT $REVIEW_RUN_COLUMNS FROM cr_review_runs WHERE cr_id=? ORDER BY id DESC", [int_val(cr_id)])?
+    let out: Vec<CrReviewRun> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() { out.push(read_review_run(rows, i)) }
+    out
+}
+
+priv fn read_review_finding(rows: bsqlite.RowSet, i: u64) -> CrReviewFinding {
+    CrReviewFinding {
+        id: int_cell(rows, i, 0),
+        cr_id: int_cell(rows, i, 1),
+        origin_rev: int_cell(rows, i, 2),
+        origin_sha: text_cell(rows, i, 3),
+        origin_run_id: int_cell(rows, i, 4),
+        source: text_cell(rows, i, 5),
+        creator_id: text_cell(rows, i, 6),
+        rule_id: text_cell(rows, i, 7),
+        severity: text_cell(rows, i, 8),
+        title: text_cell(rows, i, 9),
+        impact: text_cell(rows, i, 10),
+        reproduction: text_cell(rows, i, 11),
+        expected: text_cell(rows, i, 12),
+        state: text_cell(rows, i, 13),
+        version: int_cell(rows, i, 14),
+        fix_sha: text_cell(rows, i, 15),
+        comment_id: int_cell(rows, i, 16),
+        waiver_reason: text_cell(rows, i, 17),
+        waiver_by: text_cell(rows, i, 18),
+        waiver_head_sha: text_cell(rows, i, 19),
+        created_at: int_cell(rows, i, 20),
+        updated_at: int_cell(rows, i, 21),
+    }
+}
+
+pub fn ForgeStore.create_review_finding(mut s: ForgeStore, v: CrReviewFinding) -> i64 needs { std.sys.Fs } fails { Error } {
+    review_insert(mut s, """
+INSERT INTO cr_review_findings (cr_id, origin_rev, origin_sha, origin_run_id, source, creator_id, rule_id, severity, title, impact, reproduction, expected, state, version, fix_sha, comment_id, waiver_reason, waiver_by, waiver_head_sha, created_at, updated_at)
+SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+FROM forge_crs c JOIN forge_cr_revisions r ON r.cr_id=c.id AND r.rev_num=c.current_rev
+WHERE c.state='open' AND c.id=? AND c.current_rev=? AND r.commit_sha=?
+""", [
+        int_val(v.cr_id), int_val(v.origin_rev), text_val(v.origin_sha), nullable_id(v.origin_run_id),
+        text_val(v.source), text_val(v.creator_id), text_val(v.rule_id), text_val(v.severity),
+        text_val(v.title), text_val(v.impact), text_val(v.reproduction), text_val(v.expected),
+        text_val(v.state), int_val(v.version), text_val(v.fix_sha), nullable_id(v.comment_id),
+        text_val(v.waiver_reason), text_val(v.waiver_by), text_val(v.waiver_head_sha), int_val(v.created_at),
+        int_val(v.updated_at), int_val(v.cr_id), int_val(v.origin_rev), text_val(v.origin_sha),
+    ])?
+}
+
+pub fn ForgeStore.update_review_finding(mut s: ForgeStore, v: CrReviewFinding, rev_num: i64, head_sha: str) -> bool needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s, """
+UPDATE cr_review_findings SET state=?, version=version+1, fix_sha=?, waiver_reason=?, waiver_by=?, waiver_head_sha=?, updated_at=?
+WHERE id=? AND cr_id=? AND version=? AND EXISTS (
+    SELECT 1 FROM forge_crs c JOIN forge_cr_revisions r ON r.cr_id=c.id AND r.rev_num=c.current_rev
+    WHERE c.id=cr_review_findings.cr_id AND c.state='open' AND c.current_rev=? AND r.commit_sha=?
+)
+""", [
+        text_val(v.state), text_val(v.fix_sha), text_val(v.waiver_reason), text_val(v.waiver_by),
+        text_val(v.waiver_head_sha), int_val(v.updated_at), int_val(v.id), int_val(v.cr_id),
+        int_val(v.version), int_val(rev_num), text_val(head_sha),
+    ])?
+    s.db.changes() == 1
+}
+
+pub fn ForgeStore.delete_review_finding(mut s: ForgeStore, v: CrReviewFinding, rev_num: i64, head_sha: str) -> bool needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s, """
+DELETE FROM cr_review_findings
+WHERE id=? AND cr_id=? AND version=? AND version=1 AND state='open' AND origin_run_id IS NULL AND comment_id IS NULL
+  AND NOT EXISTS (SELECT 1 FROM cr_review_anchors WHERE finding_id=cr_review_findings.id)
+  AND NOT EXISTS (SELECT 1 FROM cr_review_tasks WHERE finding_id=cr_review_findings.id)
+  AND EXISTS (
+    SELECT 1 FROM forge_crs c JOIN forge_cr_revisions r ON r.cr_id=c.id AND r.rev_num=c.current_rev
+    WHERE c.id=cr_review_findings.cr_id AND c.state='open' AND c.current_rev=? AND r.commit_sha=?
+      AND c.current_rev=cr_review_findings.origin_rev AND r.commit_sha=cr_review_findings.origin_sha
+)
+""", [int_val(v.id), int_val(v.cr_id), int_val(v.version), int_val(rev_num), text_val(head_sha)])?
+    s.db.changes() == 1
+}
+
+priv const REVIEW_FINDING_COLUMNS: str = "id, cr_id, origin_rev, origin_sha, origin_run_id, source, creator_id, rule_id, severity, title, impact, reproduction, expected, state, version, fix_sha, comment_id, waiver_reason, waiver_by, waiver_head_sha, created_at, updated_at"
+
+pub fn ForgeStore.get_review_finding(mut s: ForgeStore, id: i64) -> Option<CrReviewFinding> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT $REVIEW_FINDING_COLUMNS FROM cr_review_findings WHERE id=?", [int_val(id)])?
+    if rows.len() == 0 { .None } else { .Some(read_review_finding(rows, 0)) }
+}
+
+pub fn ForgeStore.list_review_findings(mut s: ForgeStore, cr_id: i64) -> Vec<CrReviewFinding> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT $REVIEW_FINDING_COLUMNS FROM cr_review_findings WHERE cr_id=? ORDER BY severity, id", [int_val(cr_id)])?
+    let out: Vec<CrReviewFinding> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() { out.push(read_review_finding(rows, i)) }
+    out
+}
+
+priv fn read_review_anchor(rows: bsqlite.RowSet, i: u64) -> CrReviewAnchor {
+    CrReviewAnchor {
+        finding_id: int_cell(rows, i, 0),
+        cr_id: int_cell(rows, i, 1),
+        rev_num: int_cell(rows, i, 2),
+        head_sha: text_cell(rows, i, 3),
+        base_sha: text_cell(rows, i, 4),
+        side: text_cell(rows, i, 5),
+        path: text_cell(rows, i, 6),
+        start_line: int_cell(rows, i, 7),
+        end_line: int_cell(rows, i, 8),
+        blob_oid: text_cell(rows, i, 9),
+        hunk_id: text_cell(rows, i, 10),
+        fingerprint: text_cell(rows, i, 11),
+        match_kind: text_cell(rows, i, 12),
+    }
+}
+
+pub fn ForgeStore.create_review_anchor(mut s: ForgeStore, v: CrReviewAnchor, version: i64) needs { std.sys.Fs } fails { Error } {
+    let _ = review_insert(mut s, """
+INSERT INTO cr_review_anchors (finding_id, cr_id, rev_num, head_sha, base_sha, side, path, start_line, end_line, blob_oid, hunk_id, fingerprint, match_kind)
+SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+FROM forge_crs c JOIN forge_cr_revisions r ON r.cr_id=c.id AND r.rev_num=c.current_rev
+JOIN cr_review_findings f ON f.cr_id=c.id
+WHERE c.state='open' AND c.current_rev=? AND r.commit_sha=? AND f.id=? AND f.version=? AND c.id=? AND r.base_sha=?
+""", [
+        int_val(v.finding_id), int_val(v.cr_id), int_val(v.rev_num), text_val(v.head_sha),
+        text_val(v.base_sha), text_val(v.side), text_val(v.path), nullable_id(v.start_line),
+        nullable_id(v.end_line), text_val(v.blob_oid), text_val(v.hunk_id), text_val(v.fingerprint),
+        text_val(v.match_kind), int_val(v.rev_num), text_val(v.head_sha), int_val(v.finding_id),
+        int_val(version), int_val(v.cr_id), text_val(v.base_sha),
+    ])?
+}
+
+pub fn ForgeStore.delete_review_anchor(mut s: ForgeStore, v: CrReviewAnchor, version: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s, """
+DELETE FROM cr_review_anchors WHERE finding_id=? AND cr_id=? AND rev_num=? AND head_sha=? AND base_sha=? AND EXISTS (
+    SELECT 1 FROM forge_crs c JOIN forge_cr_revisions r ON r.cr_id=c.id AND r.rev_num=c.current_rev
+    JOIN cr_review_findings f ON f.cr_id=c.id
+    WHERE c.state='open' AND c.current_rev=cr_review_anchors.rev_num AND f.id=cr_review_anchors.finding_id
+      AND r.commit_sha=cr_review_anchors.head_sha AND r.base_sha=cr_review_anchors.base_sha
+      AND f.origin_rev<>c.current_rev AND f.version=?
+)
+""", [int_val(v.finding_id), int_val(v.cr_id), int_val(v.rev_num), text_val(v.head_sha), text_val(v.base_sha), int_val(version)])?
+    s.db.changes() == 1
+}
+
+priv const REVIEW_ANCHOR_COLUMNS: str = "finding_id, cr_id, rev_num, head_sha, base_sha, side, path, start_line, end_line, blob_oid, hunk_id, fingerprint, match_kind"
+
+pub fn ForgeStore.get_review_anchor(mut s: ForgeStore, finding_id: i64, rev_num: i64) -> Option<CrReviewAnchor> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT $REVIEW_ANCHOR_COLUMNS FROM cr_review_anchors WHERE finding_id=? AND rev_num=?", [int_val(finding_id), int_val(rev_num)])?
+    if rows.len() == 0 { .None } else { .Some(read_review_anchor(rows, 0)) }
+}
+
+pub fn ForgeStore.list_review_anchors(mut s: ForgeStore, cr_id: i64, rev_num: i64) -> Vec<CrReviewAnchor> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT $REVIEW_ANCHOR_COLUMNS FROM cr_review_anchors WHERE cr_id=? AND rev_num=? ORDER BY finding_id", [int_val(cr_id), int_val(rev_num)])?
+    let out: Vec<CrReviewAnchor> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() { out.push(read_review_anchor(rows, i)) }
+    out
+}
+
+priv fn read_review_task(rows: bsqlite.RowSet, i: u64) -> CrReviewTask {
+    CrReviewTask {
+        id: int_cell(rows, i, 0),
+        finding_id: int_cell(rows, i, 1),
+        assignee: text_cell(rows, i, 2),
+        state: text_cell(rows, i, 3),
+        created_by: text_cell(rows, i, 4),
+        created_at: int_cell(rows, i, 5),
+        closed_at: int_cell(rows, i, 6),
+    }
+}
+
+pub fn ForgeStore.create_review_task(mut s: ForgeStore, v: CrReviewTask, rev_num: i64, head_sha: str, version: i64) -> i64 needs { std.sys.Fs } fails { Error } {
+    review_insert(mut s, """
+INSERT INTO cr_review_tasks (finding_id, assignee, state, created_by, created_at, closed_at)
+SELECT ?, ?, ?, ?, ?, ?
+FROM forge_crs c JOIN forge_cr_revisions r ON r.cr_id=c.id AND r.rev_num=c.current_rev
+JOIN cr_review_findings f ON f.cr_id=c.id
+WHERE c.state='open' AND c.current_rev=? AND r.commit_sha=? AND f.id=? AND f.version=?
+""", [
+        int_val(v.finding_id), text_val(v.assignee), text_val(v.state), text_val(v.created_by),
+        int_val(v.created_at), int_val(v.closed_at), int_val(rev_num), text_val(head_sha),
+        int_val(v.finding_id), int_val(version),
+    ])?
+}
+
+pub fn ForgeStore.update_review_task(mut s: ForgeStore, v: CrReviewTask, rev_num: i64, head_sha: str, version: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s, """
+UPDATE cr_review_tasks SET assignee=?, state=?, closed_at=? WHERE id=? AND finding_id=? AND EXISTS (
+SELECT 1 FROM forge_crs c JOIN forge_cr_revisions r ON r.cr_id=c.id AND r.rev_num=c.current_rev
+JOIN cr_review_findings f ON f.cr_id=c.id
+WHERE c.state='open' AND c.current_rev=? AND r.commit_sha=? AND f.id=? AND f.version=?
+)
+""", [
+        text_val(v.assignee), text_val(v.state), int_val(v.closed_at), int_val(v.id), int_val(v.finding_id),
+        int_val(rev_num), text_val(head_sha), int_val(v.finding_id), int_val(version),
+    ])?
+    s.db.changes() == 1
+}
+
+pub fn ForgeStore.delete_review_task(mut s: ForgeStore, v: CrReviewTask, rev_num: i64, head_sha: str, version: i64) -> bool needs { std.sys.Fs } fails { Error } {
+    execute_sql(mut s, """
+DELETE FROM cr_review_tasks WHERE id=? AND finding_id=? AND state='open' AND EXISTS (
+    SELECT 1 FROM forge_crs c JOIN forge_cr_revisions r ON r.cr_id=c.id AND r.rev_num=c.current_rev
+    JOIN cr_review_findings f ON f.cr_id=c.id
+    WHERE c.state='open' AND c.current_rev=? AND r.commit_sha=? AND f.id=cr_review_tasks.finding_id AND f.version=?
+)
+""", [int_val(v.id), int_val(v.finding_id), int_val(rev_num), text_val(head_sha), int_val(version)])?
+    s.db.changes() == 1
+}
+
+priv const REVIEW_TASK_COLUMNS: str = "id, finding_id, assignee, state, created_by, created_at, closed_at"
+
+pub fn ForgeStore.get_review_task(mut s: ForgeStore, finding_id: i64) -> Option<CrReviewTask> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT $REVIEW_TASK_COLUMNS FROM cr_review_tasks WHERE finding_id=?", [int_val(finding_id)])?
+    if rows.len() == 0 { .None } else { .Some(read_review_task(rows, 0)) }
+}
+
+pub fn ForgeStore.list_review_tasks(mut s: ForgeStore, cr_id: i64) -> Vec<CrReviewTask> needs { std.sys.Fs } fails { Error } {
+    let rows = query_rows(mut s, "SELECT $REVIEW_TASK_COLUMNS FROM cr_review_tasks WHERE finding_id IN (SELECT id FROM cr_review_findings WHERE cr_id=?) ORDER BY id", [int_val(cr_id)])?
+    let out: Vec<CrReviewTask> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() { out.push(read_review_task(rows, i)) }
     out
 }
 

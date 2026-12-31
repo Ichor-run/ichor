@@ -52,6 +52,22 @@ const ROUTE_AUTH_LOGOUT_POST: u32 = 82
 const ROUTE_THEME_POST: u32 = 83
 const ROUTE_REPO_DELETE: u32 = 84
 const ROUTE_API_REPO_DELETE: u32 = 85
+const ROUTE_REPO_TREE: u32 = 142
+const ROUTE_REPO_BLOB: u32 = 143
+const ROUTE_REPO_RAW: u32 = 144
+const ROUTE_REPO_COMMITS: u32 = 145
+const ROUTE_REPO_COMMIT: u32 = 146
+const ROUTE_REPO_BRANCHES: u32 = 147
+const ROUTE_REPO_CHECKS: u32 = 148
+const ROUTE_CR_REVIEW_TRIGGER: u32 = 149
+const ROUTE_CR_FINDINGS: u32 = 150
+const ROUTE_CR_FINDING_RESOLVE: u32 = 151
+const ROUTE_CR_FINDING_TASK: u32 = 152
+const ROUTE_CR_REVIEW_OVERRIDE: u32 = 153
+
+priv fn guest_repo_route(rid: u32) -> bool {
+    rid == ROUTE_REPO || (rid >= ROUTE_REPO_TREE && rid <= ROUTE_REPO_BRANCHES)
+}
 
 priv fn register_forge_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/theme", ROUTE_THEME_POST)?
@@ -59,6 +75,13 @@ priv fn register_forge_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
     b.add(.Post, "/repos/create", ROUTE_REPO_CREATE)?
     b.add(.Post, "/repos/import", ROUTE_REPO_IMPORT)?
     b.add(.Get, "/repos/{owner}/{repo}", ROUTE_REPO)?
+    b.add(.Get, "/repos/{owner}/{repo}/tree/*rest", ROUTE_REPO_TREE)?
+    b.add(.Get, "/repos/{owner}/{repo}/blob/*rest", ROUTE_REPO_BLOB)?
+    b.add(.Get, "/repos/{owner}/{repo}/raw/*rest", ROUTE_REPO_RAW)?
+    b.add(.Get, "/repos/{owner}/{repo}/commits/*rest", ROUTE_REPO_COMMITS)?
+    b.add(.Get, "/repos/{owner}/{repo}/commit/{sha}", ROUTE_REPO_COMMIT)?
+    b.add(.Get, "/repos/{owner}/{repo}/branches", ROUTE_REPO_BRANCHES)?
+    b.add(.Get, "/repos/{owner}/{repo}/checks", ROUTE_REPO_CHECKS)?
     b.add(.Post, "/repos/{owner}/{repo}/visibility", ROUTE_VISIBILITY)?
     b.add(.Post, "/repos/{owner}/{repo}/mirror-sync", ROUTE_MIRROR)?
     b.add(.Post, "/repos/{owner}/{repo}/settings", ROUTE_SETTINGS)?
@@ -66,6 +89,11 @@ priv fn register_forge_routes(mut b: http.RouterBuilder) fails { http.RouteConfl
     b.add(.Get, "/crs", ROUTE_TRIAGE)?
     b.add(.Post, "/crs/approve-enqueue", ROUTE_APPROVE)?
     b.add(.Get, "/repos/{owner}/{repo}/crs/{num}", ROUTE_CHANGE)?
+    b.add(.Post, "/repos/{owner}/{repo}/crs/{num}/review-trigger", ROUTE_CR_REVIEW_TRIGGER)?
+    b.add(.Post, "/repos/{owner}/{repo}/crs/{num}/findings", ROUTE_CR_FINDINGS)?
+    b.add(.Post, "/repos/{owner}/{repo}/crs/{num}/findings/{id}/resolve", ROUTE_CR_FINDING_RESOLVE)?
+    b.add(.Post, "/repos/{owner}/{repo}/crs/{num}/findings/{id}/task", ROUTE_CR_FINDING_TASK)?
+    b.add(.Post, "/repos/{owner}/{repo}/crs/{num}/review-override", ROUTE_CR_REVIEW_OVERRIDE)?
     b.add(.Post, "/repos/{owner}/{repo}/crs/{num}/review", ROUTE_REVIEW)?
     b.add(.Post, "/repos/{owner}/{repo}/crs/{num}/comments", ROUTE_COMMENT)?
     b.add(.Post, "/repos/{owner}/{repo}/crs/{num}/comments/resolve", ROUTE_RESOLVE)?

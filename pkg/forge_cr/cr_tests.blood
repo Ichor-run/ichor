@@ -528,3 +528,359 @@ test "needs_spec_fix records one auditable comment and takes queued changes out 
         assert notes.len() == 1 && notes[0].body.contains("expects true and false") && notes[0].rev_num == cr.current_rev
     }
 }
+
+test "agent approval is rejected without writing a verdict or comment" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let r = fixture(mut s, d.path(), "authority")?
+        let cr = open_topic(mut s, r, "topic", "a", 0, 0)?
+        let review = AtomicReviewInput { rev_num: 1, verdict_state: "approve", actor_kind: "agent", body: "ok" }
+        assert (try submit_atomic_review(mut s, cr.id, review)) is .Err(forge.Error.Invalid { detail: "forbidden" })
+        assert s.list_verdicts(cr.id)?.is_empty() && s.list_comments(cr.id)?.is_empty()
+        review.verdict_state = "changes_requested"
+        let _ = submit_atomic_review(mut s, cr.id, review)?
+        let _ = enqueue_cr(mut s, r, cr.id, "build")?
+        review.actor_kind = "human"
+        let _ = submit_atomic_review(mut s, cr.id, review)?
+        assert (try enqueue_cr(mut s, r, cr.id, "build")).is_err()
+        assert assemble_next_batch(mut s, r, QueueConfig {})?.is_none()
+        review.verdict_state = "approve"
+        let _ = submit_atomic_review(mut s, cr.id, review)?
+        assert next_plan(mut s, r, 1)?.cr_ids == [cr.id]
+    }
+}
+
+test "a source push before hook delivery rejects the entire tested group at publication" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let r = fixture(mut s, d.path(), "source-race")?
+        let ids = queue_four(mut s, r)?
+        let plan = next_plan(mut s, r, 4)?
+        let _ = branch(r, "c", plan.base_sha, "c", "pushed\n", "", "pushed")?
+        let stale = resolve_batch_result(mut s, r, plan.batch_id, "success", "")?
+        assert stale.action == "retry_stale" && branch_sha(r, "main")? == plan.base_sha
+        assert !ref_exists(r, plan.batch_ref)?
+        for id in ids {
+            assert repo_cr(mut s, r, id)?.state == "open"
+            assert (s.get_queue_entry(id)? ?? forge.QueueEntry {}).state == "queued"
+        }
+    }
+}
+
+priv fn test_finding(mut s: forge.ForgeStore, repo: forge.Repo, cr: forge.ChangeRequest, severity: str, run_id: i64 = 0) -> forge.CrReviewFinding
+    needs { std.sys.Fs, netffi.RawNet } fails { forge.Error } {
+    let rev = revision(mut s, cr.id, cr.current_rev)?
+    let diff = compute_cr_diff(mut s, repo, cr.id, cr.current_rev, 0, "")?
+    match open_review_finding(mut s, cr, rev, diff, "human", "reviewer", "rule", severity, "title",
+        "impact", "reproduce", "expected", diff.files[0].new_path, "new", 1, 1, run_id, 100) {
+        .Ok(f) => f
+        .Err(e) => fail e
+    }
+}
+
+test "fingerprints preserve side and selected bytes across shifts, renames and lost placement" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let r = fixture(mut s, d.path(), "anchors")?
+        let base = branch_sha(r, "main")?
+        let input = CrUpsertInput { repo_id: r.id.clone(), head_branch: "topic" }
+        let _ = branch(r, "topic", base, "body", "bad\nother\n", "", "first")?
+        let (cr, rev) = upsert_cr(mut s, r, input)?
+        let diff = compute_cr_diff(mut s, r, cr.id, 1, 0, "")?
+        let f = test_finding(mut s, r, cr, "P1")?
+        let origin = s.get_review_anchor(f.id, 1)? ?? forge.CrReviewAnchor {}
+        assert origin.fingerprint.len() == 64 && origin.start_line == 1
+        assert compute_anchor_fingerprint(diff, "body", "old", 1, 1).is_none()
+        assert compute_anchor_fingerprint(diff, "body", "new", 1, 3).is_none()
+        assert compute_anchor_fingerprint(diff, "body", "new", 2, 1).is_none()
+        assert compute_anchor_fingerprint(diff, "body", "new", 0, 1).is_none()
+        assert compute_anchor_fingerprint(diff, "body", "new", 1, 2).is_some()
+        assert transition_review_finding(mut s, cr, rev, f.id, 1, "fixed", "author", true, false, false, "claim", 110).is_ok()
+        let _ = branch(r, "topic", base, "body", "prefix\nbad\nother\n", "", "shift")?
+        let (shift, _) = upsert_cr(mut s, r, input)?
+        let moved = s.get_review_anchor(f.id, 2)? ?? forge.CrReviewAnchor {}
+        assert moved.fingerprint == origin.fingerprint && moved.start_line == 2 && moved.match_kind == "shifted"
+        let opened = s.get_review_finding(f.id)? ?? forge.CrReviewFinding {}
+        assert opened.state == "open" && opened.version == 3 && opened.fix_sha.is_empty()
+        let _ = branch(r, "topic", base, "renamed", "prefix\nbad\nother\n", "", "rename")?
+        let _ = upsert_cr(mut s, r, input)?
+        let moved_again = s.get_review_anchor(f.id, 3)? ?? forge.CrReviewAnchor {}
+        assert moved_again.path == "renamed" && moved_again.start_line == 2
+        for contents in ["bad\nother\nbad\nother\n", "gone\n"] {
+            let _ = branch(r, "topic", base, "renamed", contents, "", "edit")?
+            let (newer, _) = upsert_cr(mut s, r, input)?
+            let lost = s.get_review_anchor(f.id, newer.current_rev)? ?? forge.CrReviewAnchor {}
+            assert lost.side == "unplaced" && lost.match_kind == "unplaced"
+            assert lost.start_line == 0 && lost.end_line == 0
+            assert review_gate(mut s, r, newer, newer.current_rev)?.blocking_ids == [f.id]
+        }
+        assert (s.get_review_anchor(f.id, 1)? ?? forge.CrReviewAnchor {}).path == "body"
+        assert shift.current_rev == 2
+        let _ = branch(r, "topic", base, "base.txt", "replacement\n", "", "replace")?
+        let (latest, _) = upsert_cr(mut s, r, input)?
+        let delta = compute_cr_diff(mut s, r, cr.id, latest.current_rev, 0, "")?
+        assert compute_anchor_fingerprint(delta, "base.txt", "old", 1, 1).is_some()
+    }
+}
+
+test "review authority, audited versions and waiver expiry guard stack and batch admission" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let r = fixture(mut s, d.path(), "blocker")?
+        let cr = open_topic(mut s, r, "a", "a", 0, 0)?
+        let child = open_topic(mut s, r, "child", "child", cr.number, 0)?
+        let rev = revision(mut s, cr.id, 1)?
+        let _ = enqueue_cr(mut s, r, child.id, "queue")?
+        let plan = next_plan(mut s, r, 2)?
+        let f = test_finding(mut s, r, cr, "P0")?
+        for action in ["verified_fixed", "deferred", "wont_fix", "reopen"] {
+            assert transition_review_finding(mut s, cr, rev, f.id, 1, action, "bot", true, true, true, "why", 101)
+                is .Err(forge.Error.Invalid { detail: "forbidden" })
+        }
+        assert transition_review_finding(mut s, cr, rev, f.id, 1, "deferred", "admin", false, true, true, "why", 101).is_err()
+        assert transition_review_finding(mut s, cr, rev, f.id, 1, "wont_fix", "admin", false, true, true, "  ", 101).is_err()
+        assert transition_review_finding(mut s, cr, rev, f.id, 1, "wont_fix", "reviewer", false, false, true, "why", 101).is_err()
+        let claim = transition_review_finding(mut s, cr, rev, f.id, 1, "fixed", "bot", true, false, false, "claim", 102)
+        let .Ok((fixed, audit)) = claim else { fail forge.Error.Invalid { detail: "claim rejected" } }
+        assert fixed.fix_sha == rev.commit_sha && fixed.version == 2
+        assert record_human_review_pass(mut s, cr, rev, "admin", "checked", 103)
+            is .Err(forge.Error.Invalid { detail: "blocking_findings" })
+        assert s.list_review_runs(cr.id)?.is_empty()
+        assert (s.get_audit_event(audit)? ?? forge.AuditEvent {}).action == "review.finding_transition"
+        assert transition_review_finding(mut s, cr, rev, f.id, 1, "verified_fixed", "reviewer", false, false, true, "ok", 103)
+            is .Err(forge.Error.Invalid { detail: "stale_finding" })
+        assert transition_review_finding(mut s, cr, rev, f.id, 2, "verified_fixed", "author", false, false, false, "ok", 103).is_err()
+        assert resolve_batch_result(mut s, r, plan.batch_id, "success", "")?.action == "retry_stale"
+        assert branch_sha(r, "main")? == plan.base_sha
+        assert (try enqueue_cr(mut s, r, child.id, "retry")) is .Err(forge.Error.Invalid { detail }) && detail.contains("[${f.id}]")
+        let peer = open_topic(mut s, r, "peer", "peer", 0, 0)?
+        let _ = enqueue_cr(mut s, r, peer.id, "queue")?
+        let eligible = next_plan(mut s, r, 3)?
+        assert eligible.cr_ids == [peer.id]
+        let _ = resolve_batch_result(mut s, r, eligible.batch_id, "spot_preempted", "")?
+        let lanes = assemble_parallel_batches(mut s, r, QueueConfig {}, [])?
+        assert lanes.len() == 1 && lanes[0].cr_ids == [peer.id]
+        assert record_review_waiver(mut s, cr, rev, f.id, 2, "admin", "", 104).is_err()
+        assert record_review_waiver(mut s, cr, rev, f.id, 2, "admin", "accepted", 105).is_ok()
+        let gate = review_gate(mut s, r, cr, 1)?
+        assert gate.can_land && gate.waived_ids == [f.id]
+        let _ = enqueue_cr(mut s, r, child.id, "retry")?
+        let _ = branch(r, "a", rev.commit_sha, "a", "updated\n", "", "updated")?
+        let (updated, _) = upsert_cr(mut s, r, CrUpsertInput { repo_id: r.id.clone(), head_branch: "a" })?
+        let current = s.get_review_finding(f.id)? ?? forge.CrReviewFinding {}
+        assert current.waiver_head_sha.is_empty() && current.waiver_by.is_empty() && current.state == "open"
+        assert review_gate(mut s, r, updated, 2)?.blocking_ids == [f.id]
+        assert record_review_waiver(mut s, cr, rev, f.id, current.version, "admin", "obsolete", 106)
+            is .Err(forge.Error.Invalid { detail: "stale_head" })
+    }
+}
+
+test "review scheduling coalesces requests and charges started rounds across retargets" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let r = fixture(mut s, d.path(), "rounds")?
+        let cr = open_topic(mut s, r, "topic", "a", 0, 0)?
+        let rev = revision(mut s, cr.id, 1)?
+        let .Ok((first, joined)) = schedule_review_run(mut s, cr, rev, "policy", "manual", "actor", "one", 1) else {
+            fail forge.Error.Invalid { detail: "no first run" }
+        }
+        assert !joined && first.state == "queued" && !review_gate(mut s, r, cr, 1)?.can_land
+        assert record_human_review_pass(mut s, cr, rev, "admin", "checked", 2) is .Err(forge.Error.Invalid { detail: "review_active" })
+        for key in ["one", "other"] {
+            assert schedule_review_run(mut s, cr, rev, "policy", "manual", "actor", key, 2) is .Ok((same, true)) && same.id == first.id
+        }
+        assert s.claim_review_run(first.id, "worker", 3, 999, 1)?
+        let _ = git_text(r, ["update-ref", "refs/heads/release", rev.base_sha.clone()], "")?
+        let input = CrUpsertInput { repo_id: r.id.clone(), head_branch: "topic", base_branch: "release" }
+        let (next, next_rev) = upsert_cr(mut s, r, input)?
+        assert next.current_rev == 2 && next_rev.commit_sha == rev.commit_sha
+        assert (s.get_review_run(first.id)? ?? forge.CrReviewRun {}).state == "superseded"
+        for round in [2i64, 3i64] {
+            let .Ok((run, false)) = schedule_review_run(mut s, next, next_rev, "policy", "manual", "actor", "key-$round", 4) else {
+                fail forge.Error.Invalid { detail: "missing automated run" }
+            }
+            assert s.claim_review_run(run.id, "worker", 5, 999, round)?
+            assert !review_gate(mut s, r, next, 2)?.can_land
+            let result = s.get_review_run(run.id)? ?? forge.CrReviewRun {}
+            result.state = "complete"
+            if round == 2 {
+                result.verdict = "NEEDS_HUMAN"
+                assert s.finish_review_run(result, 6)?
+                assert review_gate(mut s, r, next, 2)?.verdict == "NEEDS_HUMAN"
+            } else {
+                let f = test_finding(mut s, r, next, "P1", run.id)?
+                result.verdict = "FAIL"
+                assert s.finish_review_run(result, 6)?
+                assert !review_gate(mut s, r, next, 2)?.can_land
+                assert transition_review_finding(mut s, next, next_rev, f.id, 1, "fixed", "bot", true, false, false, "fixed", 7).is_ok()
+                assert transition_review_finding(mut s, next, next_rev, f.id, 2, "verified_fixed", "human", false, false, true, "confirmed", 8).is_ok()
+                let gate = review_gate(mut s, r, next, 2)?
+                assert !gate.can_land && gate.verdict == "NEEDS_HUMAN"
+            }
+        }
+        assert schedule_review_run(mut s, next, next_rev, "policy", "manual", "actor", "four", 9)
+            is .Err(forge.Error.Invalid { detail: "round_limit" })
+        assert schedule_review_run(mut s, next, next_rev, "policy", "manual", "actor", "key-3", 9) is .Ok((_, true))
+        assert schedule_review_run(mut s, next, next_rev, "policy", "deterministic_only", "actor", "local", 10).is_ok()
+        let _ = git_text(r, ["update-ref", "refs/heads/alias", rev.commit_sha.clone()], "")?
+        input.head_branch = "alias"
+        input.change_id = cr.change_id.clone()
+        let (aliased, _) = upsert_cr(mut s, r, input)?
+        assert aliased.current_rev == 3 && s.get_active_review_run(cr.id)?.is_none()
+    }
+}
+
+test "review holds survive empty pushes after all automated rounds" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let r = fixture(mut s, d.path(), "review-push")?
+        let cr = open_topic(mut s, r, "topic", "file", 0, 0)?
+        let rev = revision(mut s, cr.id, 1)?
+        assert review_gate(mut s, r, cr, 1)?.can_land
+        for round in [1i64, 2i64, 3i64] {
+            let .Ok((run, false)) = schedule_review_run(mut s, cr, rev, "v1", "manual", "actor", "run-$round", 10) else {
+                fail forge.Error.Invalid { detail: "missing review run" }
+            }
+            assert s.claim_review_run(run.id, "worker", 11, 100, round)?
+            let result = s.get_review_run(run.id)? ?? forge.CrReviewRun {}
+            result.state = "complete"
+            result.verdict = "NEEDS_HUMAN"
+            assert s.finish_review_run(result, 12)?
+        }
+        let input = CrUpsertInput { repo_id: r.id.clone(), head_branch: "topic" }
+        let _ = branch(r, "topic", rev.commit_sha, "file", "topic\n", "", "empty push")?
+        let (next, head) = upsert_cr(mut s, r, input)?
+        assert next.id == cr.id && head.rev_num == 2 && head.commit_sha != rev.commit_sha
+        let hold = review_gate(mut s, r, next, 2)?
+        assert hold.verdict == "NEEDS_HUMAN" && !hold.can_land
+        assert hold.pending_reasons.contains("review round limit reached; human review required")
+        assert (try enqueue_cr(mut s, r, next.id, "build")).is_err()
+        assert record_human_review_pass(mut s, cr, rev, "admin", "checked", 13) is .Err(forge.Error.Invalid { detail: "stale_head" })
+        assert record_human_review_pass(mut s, next, head, " ", "checked", 13).is_err()
+        assert record_human_review_pass(mut s, next, head, "admin", " ", 13).is_err()
+        assert s.list_review_runs(cr.id)?.len() == 3
+        let .Ok((run, audit_id)) = record_human_review_pass(mut s, next, head, "admin", "checked", 14) else {
+            fail forge.Error.Invalid { detail: "human pass rejected" }
+        }
+        let .Ok((dup, dup_audit)) = record_human_review_pass(mut s, next, head, "admin", "checked", 14) else {
+            fail forge.Error.Invalid { detail: "duplicate human pass rejected" }
+        }
+        assert dup.id == run.id && dup_audit == 0 && s.list_review_runs(cr.id)?.len() == 4
+        let saved = s.get_review_run(run.id)? ?? forge.CrReviewRun {}
+        assert saved.trigger == "human_complete" && saved.round_no == 0 && saved.requested_by == "admin"
+        assert saved.state == "complete" && saved.verdict == "PASS" && saved.reason == "checked"
+        assert saved.cr_id == cr.id && saved.rev_num == 2 && saved.head_sha == head.commit_sha
+        let event = s.get_audit_event(audit_id)? ?? forge.AuditEvent {}
+        assert event.action == "review.human_complete" && event.actor_label == "admin" && event.target == "${run.id}"
+        assert event.meta_json.contains(head.commit_sha) && event.meta_json.contains("checked")
+        let passed = review_gate(mut s, r, next, 2)?
+        assert passed.can_land && passed.verdict == "PASS" && passed.latest_run_id == run.id && passed.round_no == 3
+        let later_id = s.create_review_run(forge.CrReviewRun {
+            cr_id: cr.id, rev_num: 2, head_sha: head.commit_sha.clone(), base_sha: head.base_sha.clone(),
+            head_ref: next.head_branch.clone(), target_ref: next.base_branch.clone(), request_key: "post-pass-hold",
+            trigger: "manual", requested_by: "agent", state: "complete", verdict: "NEEDS_HUMAN", round_no: 0, created_at: 14, finished_at: 14,
+        })?
+        assert later_id > run.id && !review_gate(mut s, r, next, 2)?.can_land
+        let .Ok((repass, repass_audit)) = record_human_review_pass(mut s, next, head, "admin", "rechecked", 14) else {
+            fail forge.Error.Invalid { detail: "second human pass after later hold rejected" }
+        }
+        assert repass.id > later_id && repass_audit > 0 && review_gate(mut s, r, next, 2)?.latest_run_id == repass.id
+        let _ = branch(r, "topic", head.commit_sha, "file", "topic\n", "", "another push")?
+        let (last, _) = upsert_cr(mut s, r, input)?
+        assert last.current_rev == 3 && !review_gate(mut s, r, last, 3)?.can_land
+    }
+}
+
+test "clearing blockers still requires a passing run and errors still hold" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let r = fixture(mut s, d.path(), "holds")?
+        let cr = open_topic(mut s, r, "topic", "file", 0, 0)?
+        let rev = revision(mut s, cr.id, 1)?
+        for kind in ["FAIL", "NEEDS_HUMAN", "error"] {
+            let .Ok((run, false)) = schedule_review_run(mut s, cr, rev, "v1", "deterministic_only", "reviewer", kind, 10) else {
+                fail forge.Error.Invalid { detail: "missing run" }
+            }
+            assert s.claim_review_run(run.id, "node", 11, 100)?
+            let report = s.get_review_run(run.id)? ?? forge.CrReviewRun {}
+            if kind == "error" {
+                report.state = "error"
+            } else {
+                report.state = "complete"
+                report.verdict = kind.clone()
+            }
+            if kind == "NEEDS_HUMAN" {
+                let f = test_finding(mut s, r, cr, "P1", run.id)?
+                assert s.finish_review_run(report, 12)?
+                assert (try enqueue_cr(mut s, r, cr.id, "build")).is_err()
+                assert record_human_review_pass(mut s, cr, rev, "admin", "checked", 13) is .Err(forge.Error.Invalid { detail: "blocking_findings" })
+                assert record_review_waiver(mut s, cr, rev, f.id, 1, "reviewer", "accept", 13).is_ok()
+                let held = review_gate(mut s, r, cr, 1)?
+                assert !held.can_land && held.pending_reasons.contains("current revision has no passing review")
+                assert record_human_review_pass(mut s, cr, rev, "admin", "checked", 14).is_ok()
+                assert review_gate(mut s, r, cr, 1)?.can_land
+                let _ = enqueue_cr(mut s, r, cr.id, "build")?
+            } else {
+                assert s.finish_review_run(report, 12)?
+                let gate = review_gate(mut s, r, cr, 1)?
+                assert !gate.can_land && gate.blocking_ids.is_empty() && !gate.pending_reasons.is_empty()
+                assert assemble_next_batch(mut s, r, QueueConfig {})?.is_none()
+            }
+        }
+    }
+}
+
+test "rebase preserves three context lines and rejects a context edit or context-only selection" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let r = fixture(mut s, d.path(), "context")?
+        let input = CrUpsertInput { repo_id: r.id.clone(), head_branch: "topic" }
+        let base = branch(r, "main", branch_sha(r, "main")?, "base.txt", "a\nb\nc\nd\nold\ne\nf\ng\n", "", "base")?
+        let _ = branch(r, "topic", base, "base.txt", "a\nb\nc\nd\nnew\ne\nf\ng\n", "", "original")?
+        let (cr, rev) = upsert_cr(mut s, r, input)?
+        let diff = compute_cr_diff(mut s, r, cr.id, 1, 0, "")?
+        assert compute_anchor_fingerprint(diff, "base.txt", "new", 2, 4).is_none()
+        let .Ok(f) = open_review_finding(mut s, cr, rev, diff, "human", "reviewer", "rule", "P1", "title",
+            "impact", "repro", "expected", "base.txt", "old", 5, 5, 0, 100) else { fail forge.Error.Invalid { detail: "old anchor" } }
+        let origin = s.get_review_anchor(f.id, 1)? ?? forge.CrReviewAnchor {}
+        assert origin.blob_oid == git_text(r, ["rev-parse", "main:base.txt"], "")?.trim()
+        for context in ["b", "changed"] {
+            let prior = branch_sha(r, "main")?
+            let target = branch(r, "main", prior, "base.txt", "prefix\na\n$context\nc\nd\nold\ne\nf\ng\n", "", "rebase")?
+            let _ = branch(r, "topic", target, "base.txt", "prefix\na\n$context\nc\nd\nnew\ne\nf\ng\n", "", "shift")?
+            let (update, revision) = upsert_cr(mut s, r, input)?
+            let anchor = s.get_review_anchor(f.id, update.current_rev)? ?? forge.CrReviewAnchor {}
+            if context == "b" {
+                assert anchor.side == "old" && anchor.start_line == 6 && anchor.fingerprint == origin.fingerprint
+            } else {
+                assert anchor.match_kind == "unplaced" && anchor.start_line == 0
+            }
+            let canonical = compute_cr_diff(mut s, r, cr.id, update.current_rev, 0, "")?
+            assert reanchor_findings_for_revision(mut s, r, cr.id, update.current_rev, revision.commit_sha, target, canonical, 101)? == 0
+        }
+    }
+}
