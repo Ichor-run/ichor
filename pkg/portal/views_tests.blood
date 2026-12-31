@@ -1550,7 +1550,7 @@ test "the hero page tells the whole story and offers every way to install" {
     assert html.contains("href=\"/download/Ichor.dmg\"")
     assert html.contains("curl -fsSL https://ichor.run/install | sh")
     assert html.contains("href=\"https://github.com/Ichor-run/ichor\"")
-    for part in ["Pull the cable.", "30 seconds", "100% Blood", "500 lines", "Linux and Docker", "Fork to my Ichor", "git clone https://ichor.run/", "read-only", "$$8/mo", "Zero free CI tax", "Ichor Cloud Burst", "Prepaid credit", "Tier-1 language checks", "Anti-tampering", "Code Map verdict reuse", "AI CI Reviewer"] {
+    for part in ["Early Alpha", "Pull the cable.", "30 seconds", "100% Blood", "500 lines", "Linux and Docker", "Windows", "Fork to my Ichor", "git clone https://ichor.run/", "read-only", "$$8/mo", "Zero free CI tax", "Ichor Cloud Burst", "Prepaid credit", "Tier-1 language checks", "Anti-tampering", "Code Map verdict reuse", "AI CI Reviewer"] {
         assert html.contains(part)
     }
     for count in ["<b>1,284</b>public repos", "<b>1</b>live right now", "<b>5,902</b>forks"] {

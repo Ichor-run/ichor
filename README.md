@@ -1,8 +1,10 @@
 # Ichor
 
-**Self-hosted Git & LFS forge, hybrid local-first + cloud Spot CI orchestrator, and server-owned agentic CI control plane.**
+> **Early Alpha:** Ichor is under active development. Expect rough edges, evolving schemas, and breaking changes while we stabilize the forge, sync protocol, and hub.
 
-Written as a single native binary in [Blood](https://github.com/anomalyco/blood) (`v0.0.19`), with embedded SQLite and a fast, zero-JavaScript web console.
+**Self-hosted Git & LFS forge, hybrid local-first + cloud Spot CI orchestrator (macOS, Linux, and Windows), and server-owned agentic CI control plane.**
+
+Written in [Blood](https://github.com/anomalyco/blood) (`v0.0.19`) with embedded SQLite, a zero-JavaScript web console, a signed macOS app (`Ichor.dmg`), and the `ichor.run` public snapshot accelerator.
 
 [Website: ichor.run](https://ichor.run) | [Quickstart](#5-minute-quickstart) | [Screenshots](#visual-tour) | [CI Control Plane](#ci-control-plane) | [REST & MCP](#rest-and-mcp) | [Deploy on Coolify](#deploy-on-coolify)
 

@@ -61,6 +61,7 @@ h1{font-size:clamp(46px,6.1vw,82px);line-height:.98;letter-spacing:-.035em}h1 em
 .none{margin-top:36px;padding:28px;border:1px dashed #ffffff40;border-radius:12px;color:var(--sub)}
 .rise{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:3px;margin-top:20px;align-items:stretch}.rise li{display:flex;flex-direction:column;padding:24px 26px 28px;border-top:3px solid #7a5a22;background:linear-gradient(#1b1710,#100f0d 70%)}.rise li:nth-child(1){margin-top:120px}.rise li:nth-child(2){margin-top:60px;border-color:#b98a3c}.rise li:nth-child(3){border-color:var(--gold)}.rise b{font:400 40px/1.05 var(--serif);color:var(--hi);margin:14px 0 12px}.rise p{color:var(--sub);font-size:15px}.rise .st,.rise .soon{align-self:flex-start;min-height:26px;margin-bottom:14px}.rise .next{border-top-style:dashed}.rise .next b{color:var(--sub)}
 .soon{display:inline-flex;align-items:center;min-height:26px;padding:0 11px;border:1px solid #d9ab5c80;border-radius:99px;background:#241b0b;color:var(--gold);font:550 13px/1 var(--sans);letter-spacing:0;white-space:nowrap}.led .soon{align-self:center}
+.alpha{display:inline-flex;align-items:center;gap:8px;min-height:28px;margin-bottom:18px;padding:0 12px;border:1px solid #d9ab5c99;border-radius:99px;background:#241b0b;color:var(--gold);font:600 12.5px/1 var(--sans);letter-spacing:.03em;text-transform:uppercase}.alpha::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--gold)}
 .rules{margin-top:36px;border:1px solid var(--edge);border-radius:14px;background:#11100e;overflow:hidden}.rules li{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.6fr);gap:6px 40px;align-items:baseline;padding:22px 28px;border-top:1px solid #ffffff17}.rules li:first-child{border:0}.rules p{color:var(--sub)}
 .last{text-align:center}.last .get{justify-content:center;margin-top:30px}.last .cmd{text-align:left}
 @media (max-width:900px){main>.hero{grid-template-columns:minmax(0,1fr)}.plate{max-width:440px;order:2}.duo{grid-template-columns:minmax(0,1fr)}.go2{grid-template-columns:minmax(0,1fr)}.phone{width:250px;margin:10px auto 0}.rules li{grid-template-columns:minmax(0,1fr)}}
@@ -107,13 +108,14 @@ const HERO_NAV: str = r##"
 "##
 
 const HERO_INTRO: str = r##"
+<p class="alpha" role="note">Early Alpha - active development, expect rough edges</p>
 <h1>Your Mac is the forge. <em>ichor.run is how the world sees it.</em></h1>
 <p class="lede">Git, CI and agents run on the Mac mini, Mac Studio or MacBook you already own. ichor.run keeps your public repos online, even while it sleeps.</p>
 "##
 
 const HERO_GET: str = r##"
 <div class="get"><a class="btn main" href="/download/Ichor.dmg">Download Ichor.dmg</a><code class="cmd" tabindex="0" aria-label="Install command for Linux">curl -fsSL https://ichor.run/install | sh</code></div>
-<p>The app is for Macs, the command for Linux and Docker. Open source: <a href="https://github.com/Ichor-run/ichor">read the code</a>.</p>
+<p>Signed macOS app for Macs, one command for Linux and Docker, plus Windows CI runners. Early alpha; <a href="https://github.com/Ichor-run/ichor">read the open-source code</a>.</p>
 "##
 
 const HERO_DIAL: str = r##"
@@ -144,13 +146,13 @@ const HERO_PACKAGE: str = r##"
 <section id="package" class="wrap duo" aria-labelledby="package-h"><div><h2 id="package-h">One download. <em>One small server.</em></h2>
 <p class="lede">Open Ichor.dmg on a spare Mac mini and it is a Git host with CI. No Docker, no database to run, no YAML to write first.</p>
 <div class="made" aria-hidden="true"><i></i><i></i></div><p class="key"><span>100% Blood: Git, CI, sync and portal</span><span>Swift: the window, 500 lines at most</span></p></div>
-<ul class="led"><li><h3>Mac mini, Mac Studio</h3><b>Always on</b><p>Starts at login, stays awake and serves the whole team.</p></li><li><h3>MacBook</h3><b>While you work</b><p>Runs checks when the lid is open. ichor.run covers the rest.</p></li><li><h3>Linux and Docker</h3><b>Same Ichor</b><p>One command installs it. Pair it with your Mac to add Linux slots.</p></li></ul></section>
+<ul class="led"><li><h3>Mac mini, Mac Studio</h3><b>Always on</b><p>Starts at login, stays awake and serves the whole team.</p></li><li><h3>MacBook</h3><b>While you work</b><p>Runs checks when the lid is open. ichor.run covers the rest.</p></li><li><h3>Linux, Windows and Docker</h3><b>Same Ichor</b><p>Linux and Docker install with one command; Windows joins via a local PowerShell agent or Spot VMs.</p></li></ul></section>
 "##
 
 const HERO_HUB: str = r##"
 <section id="hub" class="wrap" aria-labelledby="hub-h"><div class="duo"><div><h2 id="hub-h">Public code, <em>hosted free.</em></h2>
 <p class="lede">You push to your own machine. Ichor syncs a copy to ichor.run in the background, and a CDN serves it. Nobody pushes to the hub, so a busy repo never reaches your Mac.</p></div>
-<ul class="led"><li><h3>Public repos</h3><b>$0</b><p>Live today: browsing, 1-click forks with checks off, and read-only git clone for people, package managers and agents.</p></li><li><h3>Private sync</h3><span class="soon">Coming soon</span><p>The same copy and backup, visible only to you. Planned at $8/mo and not on sale yet. Private repos on your own Mac are free today.</p></li><li><h3>Builds on ichor.run</h3><b>None</b><p>Zero free CI tax. Hosted builds are what makes other forges expensive, so checks run on your hardware.</p></li></ul></div>
+<ul class="led"><li><h3>Public repos</h3><b>$0</b><p>Live today: email or GitHub sign-in, browser-approved machine pairing, browsing, 1-click forks with checks off, and read-only git clone for people, package managers and agents.</p></li><li><h3>Private sync</h3><span class="soon">Coming soon</span><p>The same copy and backup, visible only to you. Planned at $8/mo and not on sale yet. Private repos on your own Mac are free today.</p></li><li><h3>Builds on ichor.run</h3><b>None</b><p>Zero free CI tax. Hosted builds are what makes other forges expensive, so checks run on your hardware.</p></li></ul></div>
 <div class="go2"><div><h3>See it on your phone. Keep it on your Mac.</h3><p class="lede">One tap on any public repo puts a fork on your own machine. If your Mac is asleep, the fork waits for it. Checks on a new fork stay off until you allow them.</p>
 <code class="cmd" tabindex="0" aria-label="Read-only clone command">git clone https://ichor.run/acme/flame.git</code><p>Plain Git works too, read-only.</p></div>
 <div class="phone" role="img" aria-label="A phone showing a public repo with a Fork to my Ichor button"><strong>acme/flame</strong><small>A tiny HTTP server with no dependencies</small><span class="btn main">Fork to my Ichor</span><small>Waiting for your Mac to wake up</small></div></div></section>
@@ -159,7 +161,7 @@ const HERO_HUB: str = r##"
 const HERO_COMPUTE: str = r##"
 <section id="compute" class="wrap" aria-labelledby="compute-h"><h2 id="compute-h">Start free. <em>Burst when you are full.</em></h2>
 <p class="lede">Jobs always try your own machines first. More room is there when the queue backs up, and a hard spending cap holds at every step.</p>
-<ol class="rise"><li><span class="st">Live today</span><h3>Your machines</h3><b>$0/min</b><p>Every slot on your Macs and Linux hosts. Each job runs in a sandbox.</p></li><li><span class="st">Live today</span><h3>Your own cloud</h3><b>Spot price</b><p>Add Azure or AWS in 2 clicks. The machines run in your account and Ichor adds no fee.</p></li><li class="next"><span class="soon">Coming soon</span><h3>Ichor Cloud Burst</h3><b>Prepaid credit</b><p>Not live yet. One prepaid balance across Spot providers, for when your slots fill up and you have no cloud account.</p></li></ol></section>
+<ol class="rise"><li><span class="st">Live today</span><h3>Your machines</h3><b>$0/min</b><p>Every slot on your Macs, Linux hosts and Windows PCs. Each job runs in a sandbox.</p></li><li><span class="st">Live today</span><h3>Your own cloud</h3><b>Spot price</b><p>Add Azure or AWS (Linux and Windows) in 2 clicks. The machines run in your account and Ichor adds no fee.</p></li><li class="next"><span class="soon">Coming soon</span><h3>Ichor Cloud Burst</h3><b>Prepaid credit</b><p>Not live yet. One prepaid balance across Spot providers, for when your slots fill up and you have no cloud account.</p></li></ol></section>
 "##
 
 const HERO_CHECKS: str = r##"
@@ -169,7 +171,7 @@ const HERO_CHECKS: str = r##"
 "##
 
 const HERO_END: str = r##"
-</main><footer class="wrap"><p>ichor.run, written in Blood. MIT license.</p><ul><li><a href="https://github.com/Ichor-run/ichor">GitHub</a></li><li><a href="/install">Install script</a></li><li><a href="#top">Back to top</a></li></ul></footer>
+</main><footer class="wrap"><p>ichor.run (Early Alpha), written in Blood. MIT license.</p><ul><li><a href="https://github.com/Ichor-run/ichor">GitHub</a></li><li><a href="/install">Install script</a></li><li><a href="#top">Back to top</a></li></ul></footer>
 "##
 
 /// Counts for the public hero page. A count of 0 is left off the page.
