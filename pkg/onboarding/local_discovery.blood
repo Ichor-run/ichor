@@ -239,7 +239,21 @@ function Invoke-Step($text, $data) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
     $psi.WorkingDirectory = "$work/tree"
-    $psi.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -Command "try { & ../step.ps1 *> ../step.log; $ok = $?; if ($LASTEXITCODE) { exit $LASTEXITCODE }; if (!$ok) { exit 1 } } catch { $_.Exception.Message >> ../step.log; exit 1 }"'
+    $step = {
+        $saved = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $PSDefaultParameterValues['*:ErrorAction'] = 'Stop'
+            & ../step.ps1 *> ../step.log
+            $ok = $?
+            if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }
+            if (!$ok) { exit 1 }
+        } catch {
+            $_.Exception.Message >> ../step.log
+            exit 1
+        } finally { $ErrorActionPreference = $saved }
+    }
+    $psi.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -Command "' + $step.ToString().Trim() + '"'
     $psi.UseShellExecute = $false
     $psi.RedirectStandardInput = $true
     $psi.EnvironmentVariables.Clear()
@@ -286,7 +300,6 @@ function Invoke-Build {
             $fetch = @{ url = $job.clone_url; sha = $job.commit_sha }
             if ($job.clone_url.StartsWith("$PortalUrl/")) { $fetch.token = $job.auth_token }
             $code = Invoke-Step {
-                $ErrorActionPreference = 'Stop'
                 $git = [Console]::ReadLine() | ConvertFrom-Json
                 git init -q
                 if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -301,11 +314,10 @@ function Invoke-Build {
         }
         $text = if ($job.commands.Count) { $job.commands -join [Environment]::NewLine } else { $job.script }
         if (!$text) { throw 'Missing Forge commands.' }
-        return Invoke-Step ('$ErrorActionPreference = "Stop"' + [Environment]::NewLine + $text) $null
+        return Invoke-Step $text $null
     }
     if ($job.jit_config -notmatch '\A[A-Za-z0-9_+/=-]+\z') { throw 'Missing or invalid GitHub JIT configuration.' }
     return Invoke-Step {
-        $ErrorActionPreference = 'Stop'
         $ProgressPreference = 'SilentlyContinue'
         $jit = [Console]::ReadLine() | ConvertFrom-Json
         $release = Invoke-RestMethod 'https://api.github.com/repos/actions/runner/releases/latest'
@@ -345,7 +357,7 @@ function Invoke-Dispatch($row) {
         if ($work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Continue }
     }
     try {
-        if ($job.kind -eq 'forge' -and $job.report_url.StartsWith("$PortalUrl/")) {
+        if ($job.kind -eq 'forge' -and $job.report_url -and $job.report_url.StartsWith("$PortalUrl/")) {
             $result.context = $job.context
             $body = [Text.Encoding]::UTF8.GetBytes(($result | ConvertTo-Json -Compress))
             $auth = @{ Authorization = "Bearer $($job.auth_token)" }
@@ -382,7 +394,8 @@ try {
     $null = Register-ScheduledTask -TaskName $task -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force
     Start-ScheduledTask -TaskName $task
 } catch {
-    schtasks /Create /SC ONLOGON /TN $task /TR ("$exe " + $arguments) /RU $user /IT /RL LIMITED /F
+    $taskRun = ('"' + $exe + '" ' + $arguments).Replace('"', '\"')
+    schtasks /Create /SC ONLOGON /TN $task /TR $taskRun /RU $user /IT /RL LIMITED /F
     if ($LASTEXITCODE) { throw 'Could not register the Ichor agent.' }
     schtasks /Run /TN $task
     if ($LASTEXITCODE) { throw 'Could not start the Ichor agent.' }

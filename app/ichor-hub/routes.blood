@@ -87,15 +87,15 @@ priv layer HubApp(cfg: Config): http.App needs { std.sys.Fs, std.sys.Clock, netf
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        match req.route_id() {
+        let resp = match req.route_id() {
             HEALTH => http.Response.text(200, r#"{"ok":true,"service":"ichor-hub"}"#).with_content_type("application/json")
             ICON => {
                 let svg = std.sys.Fs.read_text("${cfg.brand}/favicon.svg") ?? FLAME
                 http.Response.text(200, move svg).with_content_type("image/svg+xml").with_header("Cache-Control", "public, max-age=86400")
             }
-            IMAGE => {
-                let jpg = std.sys.Fs.read("${cfg.brand}/og-image.jpg") ?? return http.Response.status(404)
-                http.Response.bytes(200, move jpg).with_content_type("image/jpeg")
+            IMAGE => match (try std.sys.Fs.read("${cfg.brand}/og-image.jpg")) {
+                .Ok(jpg) => http.Response.bytes(200, move jpg).with_content_type("image/jpeg")
+                .Err(_) => http.Response.status(404)
             }
             ROBOTS => http.Response.text(200, "User-agent: *\nAllow: /\nDisallow: /v1/\nDisallow: /hub/\nDisallow: /diff\nDisallow: /archive\n").with_content_type(PLAIN)
             INSTALL => http.Response.text(200, installer(cfg.public_url)).with_content_type(PLAIN)
@@ -105,7 +105,12 @@ priv layer HubApp(cfg: Config): http.App needs { std.sys.Fs, std.sys.Clock, netf
             id if id == http.NO_ROUTE => http.unmatched_response(req) ?? http.Response.status(404)
             _ => catalog(cfg, req, std.sys.Clock.wall().ns / 1_000_000_000) ?? http.Response.error_json(500, "hub_error", "Hub catalog unavailable.").with_header("Cache-Control", PRIVATE)
         }
+        with_security_headers(cfg, move resp)
     }
+}
+
+priv fn with_security_headers(cfg: Config, move resp: http.Response) -> http.Response {
+    portal.with_security_headers(cfg.public_url, move resp, false)
 }
 
 priv fn installer(url: str) -> str {
@@ -114,22 +119,44 @@ priv fn installer(url: str) -> str {
 #!/bin/sh
 set -eu
 base='$base'
+unsupported() {
+    echo 'No Ichor CLI binary for this platform. Published builds: darwin-arm64, linux-amd64.' >&2
+    echo 'Build from source with Blood v0.0.19: git clone https://github.com/Ichor-run/ichor.git && cd ichor && blood build ichor_cli.main --release -o ./ichor' >&2
+    exit 1
+}
 case $$(uname -s) in
     Darwin) os=darwin ;;
     Linux) os=linux ;;
-    *) echo 'Ichor supports macOS and Linux.' >&2; exit 1 ;;
+    *) unsupported ;;
 esac
 case $$(uname -m) in
     arm64|aarch64) arch=arm64 ;;
     x86_64|amd64) arch=amd64 ;;
-    *) echo 'Ichor needs arm64 or x86_64.' >&2; exit 1 ;;
+    *) unsupported ;;
 esac
 bin=$${ICHOR_INSTALL_DIR:-"$$HOME/.local/bin"}
 mkdir -p "$$bin"
 tmp=$$(mktemp "$$bin/.ichor-cli.XXXXXXXX")
 trap 'rm -f "$$tmp"' 0
-curl -fsSL "$$base/download/ichor-cli-$$os-$$arch" -o "$$tmp"
+file=ichor-cli-$$os-$$arch
+code=$$(curl -sSL -o "$$tmp" -w '%{http_code}' "$$base/download/$$file")
+case $$code in
+    200) ;;
+    404) unsupported ;;
+    *) echo "Could not download $$file (HTTP $$code)." >&2; exit 1 ;;
+esac
 test -s "$$tmp"
+sums=$$(curl -fsSL "$$base/download/SHA256SUMS")
+expected=$$(printf '%s\\n' "$$sums" | awk -v file="$$file" '$$2 == file && NF == 2 { print $$1 }')
+if [ "$$os" = darwin ]; then
+    actual=$$(shasum -a 256 < "$$tmp")
+else
+    actual=$$(sha256sum < "$$tmp")
+fi
+if [ -z "$$expected" ] || [ "$${actual%% *}" != "$$expected" ]; then
+    echo "SHA-256 checksum missing or incorrect for $$file. Installation stopped." >&2
+    exit 1
+fi
 chmod 755 "$$tmp"
 mv -f "$$tmp" "$$bin/ichor-cli"
 ln -sf ichor-cli "$$bin/ichor"
@@ -137,16 +164,30 @@ printf 'Installed %s/ichor. Add %s to PATH if needed.\\n' "$$bin" "$$bin"
 """
 }
 
-priv fn allowed_download(file: str) -> bool {
-    file == "Ichor.dmg" || file == "ichor-cli-darwin-arm64" || file == "ichor-cli-darwin-amd64" ||
-        file == "ichor-cli-linux-arm64" || file == "ichor-cli-linux-amd64"
+priv const DOWNLOAD_FILES: Vec<str> = [
+    "Ichor.dmg", "ichor-cli-darwin-arm64", "ichor-cli-darwin-amd64", "ichor-cli-linux-arm64", "ichor-cli-linux-amd64",
+]
+
+priv fn download_paths(cfg: Config, file: str) -> Vec<str> {
+    ["${cfg.downloads}/$file", "${cfg.brand}/downloads/$file"]
 }
 
-priv fn download(cfg: Config, file: str) -> http.Response needs { std.sys.Fs } {
-    if !allowed_download(file) { return http.Response.status(404) }
+priv fn download(cfg: Config, file: str) -> http.Response needs { std.sys.Fs, netffi.RawNet } {
+    if file == "SHA256SUMS" {
+        let sums: str = ""
+        for name in DOWNLOAD_FILES {
+            for path in download_paths(cfg, name) {
+                let digest = netffi.sha256_file(path) ?? continue
+                sums.push("$digest  $name\n")
+                break
+            }
+        }
+        return http.Response.text(200, move sums).with_content_type(PLAIN).with_header("Cache-Control", "no-cache")
+    }
+    if !DOWNLOAD_FILES.contains(file) { return http.Response.status(404).with_header("Cache-Control", "no-store") }
     let dmg = file == "Ichor.dmg"
     let ctype = if dmg { "application/x-apple-diskimage" } else { "application/octet-stream" }
-    for path in ["${cfg.downloads}/$file", "${cfg.brand}/downloads/$file"] {
+    for path in download_paths(cfg, file) {
         if (try std.sys.Fs.read(path)) is .Ok(bytes) {
             return http.Response.bytes(200, move bytes).with_content_type(ctype)
                 .with_header("Content-Disposition", "attachment; filename=\"$file\"")
@@ -154,6 +195,7 @@ priv fn download(cfg: Config, file: str) -> http.Response needs { std.sys.Fs } {
     }
     if dmg && !cfg.dmg_url.is_empty() { return http.Response.empty(302).with_header("Location", cfg.dmg_url) }
     http.Response.text(404, r##"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Download unavailable - Ichor</title><style>body{margin:12vh auto;padding:24px;max-width:38rem;background:#0a0a0a;color:#f7f1e5;font:18px/1.6 system-ui}a{color:#ffce78}</style><a href="/">ichor.run</a><h1>This download is not available yet.</h1><p>Install the CLI with the <a href="/install">install script</a> or check <a href="https://github.com/Ichor-run/ichor/releases">GitHub Releases</a>.</p></html>"##).with_content_type(HTML)
+        .with_header("Cache-Control", "no-store")
 }
 
 priv fn put_download(cfg: Config, req: http.Request, file: str) -> http.Response needs { std.sys.Fs, netffi.RawNet } {
@@ -163,7 +205,7 @@ priv fn put_download(cfg: Config, req: http.Request, file: str) -> http.Response
     if tok.is_empty() || !std.crypto.ct_eq(std.bytes.of_str(tok), std.bytes.of_str(cfg.admin_token)) {
         return http.Response.error_json(403, "forbidden", "Invalid hub admin token.")
     }
-    if !allowed_download(file) { return http.Response.error_json(400, "invalid_file", "Unsupported download artifact name.") }
+    if !DOWNLOAD_FILES.contains(file) { return http.Response.error_json(400, "invalid_file", "Unsupported download artifact name.") }
     let body = req.body_bytes()
     if body.is_empty() { return http.Response.error_json(400, "empty_body", "Artifact body cannot be empty.") }
     let sha = netffi.sha256_hex(body) ?? return http.Response.error_json(500, "hash_error", "Failed to hash artifact.")
@@ -406,6 +448,20 @@ priv fn open_catalog(file: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.
     }
 }
 
+priv fn pair_start_response(cfg: Config, mut db: bsqlite.Database, req: http.Request, now: i64) -> http.Response
+    needs { std.sys.Fs, netffi.RawNet } fails { bsqlite.Error, netffi.Error } {
+    let response = pair_start(cfg, mut db, req, now)?
+    if response.status == 400 {
+        return http.Response.error_json(400, "invalid_pair", "Expected a valid token_hash and optional node_id.")
+    }
+    if response.status == 409 && (try req.json<PairInput>()) is .Ok(input) {
+        let used = db.query_params("SELECT 1 FROM hub_pairs WHERE token_hash=? UNION ALL SELECT 1 FROM hub_nodes WHERE token_hash=?",
+            [txt(input.token_hash), txt(input.token_hash)])?
+        if used.is_empty() { return pair_start(cfg, mut db, req, now)? }
+    }
+    response
+}
+
 priv fn catalog(cfg: Config, req: http.Request, now: i64) -> http.Response
     needs { std.sys.Fs, std.sys.Clock, netffi.RawNet, netffi.Transport } fails { bsqlite.Error, netffi.Error, forge.Error, std.sys.IoError } {
     let rid = req.route_id()
@@ -416,7 +472,7 @@ priv fn catalog(cfg: Config, req: http.Request, now: i64) -> http.Response
     if (rid >= LOGIN && rid <= FORK_CONFIRM) || form_fork {
         return browser(cfg, mut db, req, now)?.with_header("Cache-Control", PRIVATE)
     }
-    if rid == PAIR_START { return pair_start(cfg, mut db, req, now)?.with_header("Cache-Control", PRIVATE) }
+    if rid == PAIR_START { return pair_start_response(cfg, mut db, req, now)?.with_header("Cache-Control", PRIVATE) }
     let node = identify(mut db, req)?
     if rid == PAIR_STATUS { return pair_status(mut db, node, req, now)?.with_header("Cache-Control", PRIVATE) }
     let owner = req.param(0) ?? ""

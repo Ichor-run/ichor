@@ -240,6 +240,49 @@ priv fn call(mut s: forge.ForgeStore, cfg: McpConfig, auth: str, tool: str, args
     body(handle_mcp_request(mut s, cfg, auth, req))
 }
 
+test "MCP rejects invalid and revoked credentials with HTTP 401 and JSON-RPC errors" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let cfg = McpConfig { storage: storage(d.path()), admin_token: "root" }
+        let (token, key) = forge.mint_token(mut s, forge.TokenSpec { name: "revoked" })?
+        forge.revoke_token(mut s, token.id, true)?
+        let list = r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#
+        let write = r#"{"jsonrpc":"2.0","id":"w","method":"tools/call","params":{"name":"repo_create"}}"#
+        for auth in ["Bearer invalid", "Bearer $key"] {
+            let reply = handle_mcp_request(mut s, cfg, auth, list)
+            assert reply.status == 401
+            assert body(reply) == r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32001,"message":"Invalid credentials"}}"#
+            let batch = handle_mcp_request(mut s, cfg, auth, "[$list,$write]")
+            assert batch.status == 401
+            let errors = std.json.Value.parse(body(batch))?
+            assert errors.len() == 2 && field_text(errors.at(1)?, "id") == "w"
+            assert field_text(errors.at(1)?.get("error")?, "message") == "Invalid credentials"
+            for request in ["{", "[]", r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#] {
+                let rejected = handle_mcp_request(mut s, cfg, auth, request)
+                assert rejected.status == 401 && body(rejected).contains("\"code\":-32001")
+            }
+        }
+    }
+}
+
+test "MCP anonymous writes require authentication while anonymous reads stay available" {
+    provide { std.sys.Host, netffi.RawNet } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let s = forge.ForgeStore.open_and_migrate(d.join("db")?)?
+        defer s.close()
+        let cfg = McpConfig { storage: storage(d.path()), admin_token: "root" }
+        let denied = call(mut s, cfg, "", "repo_create", "{}")
+        assert denied.contains("authentication required") && denied.contains("\"isError\":true")
+        assert !denied.contains("read-only token")
+        let list = body(handle_mcp_request(mut s, cfg, "", r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#))
+        assert list.contains("repo_read") && !list.contains("repo_create")
+    }
+}
+
 test "MCP initializes, lists eighteen tools, filters writes, reads repository contents and tails checks" {
     provide { std.sys.Host, netffi.RawNet } {
         let d = std.r#test.TempDir.new()?
@@ -283,7 +326,7 @@ test "MCP initializes, lists eighteen tools, filters writes, reads repository co
         assert log.contains("worked") && !log.contains("001b")
         cfg.read_only_server = true
         assert !body(handle_mcp_request(mut s, cfg, admin, list)).contains("repo_create")
-        assert call(mut s, cfg, admin, "repo_create", args).contains("read-only token cannot invoke write tool")
+        assert call(mut s, cfg, admin, "repo_create", args).contains("read-only server cannot invoke write tool")
     }
 }
 

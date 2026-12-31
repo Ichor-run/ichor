@@ -60,6 +60,40 @@ priv fn lease_for(node: Credentials, name: str, visibility: str) -> sync_protoco
     res.json<sync_protocol.SyncLease>()?
 }
 
+test "hub security headers cover HTML, redirects, errors and health" {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = configure(d.path())?
+        cfg.brand = d.path()
+        provide { HubApp(cfg.clone()) } {
+            let session = claim(cfg, "example")
+            for route in ["/", "/login", "/account", "/healthz", "/og-image.jpg"] {
+                let req = http.TestReq.get(route)
+                if route == "/account" { req = req.header("Cookie", session) }
+                let res = http.call_req(req)
+                assert res.status == (if route == "/og-image.jpg" { 404 } else { 200 })
+                assert res.headers_all("X-Content-Type-Options") == ["nosniff"]
+                assert res.headers_all("X-Frame-Options") == ["DENY"]
+                assert res.headers_all("Referrer-Policy") == ["strict-origin-when-cross-origin"]
+                assert res.headers_all("Permissions-Policy") == ["camera=(), microphone=(), geolocation=()"]
+                assert res.headers_all("Strict-Transport-Security") == ["max-age=31536000; includeSubDomains"]
+                if route == "/healthz" || route == "/og-image.jpg" {
+                    assert !res.has_header("Content-Security-Policy")
+                } else {
+                    assert res.headers_all("Content-Security-Policy") == ["default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'self'"]
+                }
+            }
+            let redirect = http.call_req(http.TestReq.get("/account"))
+            assert redirect.status == 303 && redirect.header("X-Frame-Options") == .Some("DENY")
+        }
+        cfg.public_url = "http://localhost"
+        provide { HubApp(cfg) } {
+            assert !http.call_req(http.TestReq.get("/")).has_header("Strict-Transport-Security")
+        }
+    }
+}
+
 test "empty catalog, brand fallback, binary downloads and install" {
     provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
         let d = std.r#test.TempDir.new()?
@@ -81,8 +115,75 @@ test "empty catalog, brand fallback, binary downloads and install" {
             assert http.call(.Get, "/download/Ichor.dmg").status == 404
             std.sys.Fs.write(d.join("Ichor.dmg")?, raw)?
             assert http.call_req(http.TestReq.get("/download/Ichor.dmg")).body == raw
-            assert http.call_req(http.TestReq.get("/install")).body_text()?.contains("https://example.org")
+            let script = http.call_req(http.TestReq.get("/install")).body_text()?
+            assert netffi.exec_pipe(["sh", "-n"], [], d.path(), std.bytes.of_str(script))?.exit_code == 0
+            assert script.contains("https://example.org") && script.contains("/download/SHA256SUMS")
+            assert script.contains("shasum -a 256") && script.contains("sha256sum")
             assert http.call_req(http.TestReq.get("/robots.txt")).body_text()?.contains("Disallow: /v1/")
+        }
+    }
+}
+
+test "download checksums reflect the served files and never cache missing artifacts" {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = configure(d.path())?
+        cfg.brand = d.join("brand")?
+        std.sys.Fs.make_dir_all("${cfg.brand}/downloads")?
+        std.sys.Fs.make_dir_all(cfg.downloads)?
+        provide { HubApp(cfg.clone()) } {
+            for file in ["ichor-cli-darwin-arm64", "unknown"] {
+                let missing = http.call_req(http.TestReq.get("/download/$file"))
+                assert missing.status == 404 && missing.header("Cache-Control") == .Some("no-store")
+            }
+            let sums = http.TestReq.get("/download/SHA256SUMS")
+            let empty = http.call_req(sums)
+            assert empty.status == 200 && empty.body.is_empty()
+            assert empty.content_type() == .Some(PLAIN) && empty.header("Cache-Control") == .Some("no-cache")
+            std.sys.Fs.write("${cfg.brand}/downloads/ichor-cli-linux-amd64", b"linux")?
+            std.sys.Fs.write("${cfg.brand}/downloads/ichor-cli-darwin-arm64", b"old")?
+            std.sys.Fs.write("${cfg.downloads}/ichor-cli-darwin-arm64", b"mac")?
+            std.sys.Fs.write("${cfg.downloads}/Ichor.dmg", b"dmg")?
+            std.sys.Fs.write("${cfg.downloads}/unknown", b"skip")?
+            let manifest = http.call_req(sums).body_text()?
+            assert manifest.lines().len() == 3
+            for file in ["Ichor.dmg", "ichor-cli-darwin-arm64", "ichor-cli-linux-amd64"] {
+                let artifact = http.call_req(http.TestReq.get("/download/$file"))
+                assert artifact.status == 200
+                assert manifest.contains("${netffi.sha256_hex(artifact.body)?}  $file\n")
+            }
+            std.sys.Fs.write("${cfg.downloads}/ichor-cli-darwin-arm64", b"new")?
+            assert http.call_req(sums).body_text()?.contains("${netffi.sha256_hex(b"new")?}  ichor-cli-darwin-arm64\n")
+        }
+    }
+}
+
+test "pair start rejects malformed input as JSON and retries a code collision once" {
+    provide { std.sys.Host, netffi.RawNet, netffi.TransportLive } {
+        let d = std.r#test.TempDir.new()?
+        defer d.close_quiet()
+        let cfg = configure(d.path())?
+        let db = bsqlite.Database.open_rw(cfg.db)?
+        defer db.close()
+        provide { HubApp(cfg) } {
+            let request = http.TestReq.post("/v1/hub/pair/start")
+            for bad in ["{", "{}", r#"{"token_hash":"invalid"}"#] {
+                let res = http.call_req(request.clone().body_json(bad))
+                assert res.status == 400 && res.content_type() == .Some("application/json")
+                assert res.json<Map<str, str>>()?.contains("code") && res.header("Cache-Control") == .Some(PRIVATE)
+            }
+            let _ = db.exec("""
+CREATE TRIGGER take_first_code BEFORE INSERT ON hub_pairs
+WHEN NOT EXISTS(SELECT 1 FROM hub_pairs WHERE token_hash='taken') AND NEW.token_hash!='taken'
+BEGIN
+    INSERT INTO hub_pairs(code,token_hash,label,machine_class,expires_at) VALUES(NEW.code,'taken','','',NEW.expires_at);
+END
+""")?
+            let valid = request.json(PairInput { token_hash: netffi.sha256_hex(b"node")? })
+            assert http.call_req(valid).status == 201
+            assert http.call_req(valid).status == 409
+            assert number(db.query_params("SELECT count(*) FROM hub_pairs", [])?, 0) == 2
         }
     }
 }

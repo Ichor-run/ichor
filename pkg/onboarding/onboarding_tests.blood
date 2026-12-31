@@ -169,6 +169,30 @@ test "Windows pairing quotes literals and confines the outbound job environment"
     for i in 0..script.len() { assert script.byte(i) < 128 }
 }
 
+test "Windows pairing escapes scheduled task paths for legacy PowerShell" {
+    let script = render_windows_pair_script("https://portal.test", "code")
+    assert script.contains(r#"-File "' + $agentPath + '"'"#)
+    assert script.contains(r#"$taskRun = ('"' + $exe + '" ' + $arguments).Replace('"', '\"')"#)
+    assert script.contains(r#"/TR $taskRun /RU $user"#)
+}
+
+test "Windows job steps tolerate native stderr and check exit codes" {
+    let script = render_windows_pair_script("https://portal.test", "code")
+    let steps = script.split_once("function Invoke-Step")?.after.split_once("function Invoke-Dispatch")?.before
+    assert steps.contains(r#"$saved = $ErrorActionPreference"#)
+    assert steps.contains(r#"$ErrorActionPreference = 'Continue'"#)
+    assert steps.contains(r#"& ../step.ps1 *> ../step.log"#)
+    assert steps.contains(r#"if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }"#)
+    assert steps.contains(r#"finally { $ErrorActionPreference = $saved }"#)
+    assert !steps.contains(r#"$ErrorActionPreference = 'Stop'"#) && !steps.contains(r#"$ErrorActionPreference = "Stop""#)
+}
+
+test "Windows dispatch skips absent report URLs and still completes jobs" {
+    let script = render_windows_pair_script("https://portal.test", "code")
+    assert script.contains(r#"$job.kind -eq 'forge' -and $job.report_url -and $job.report_url.StartsWith("$PortalUrl/")"#)
+    assert script.contains(r#"-Uri "$PortalUrl/api/agent/complete""#)
+}
+
 test "azure device code start and poll cover pending, slow_down, AADSTS53003, and success" {
     provide { FakeAzureTransport } {
         let started = start_azure_device_code("client-abc")

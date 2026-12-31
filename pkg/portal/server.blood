@@ -121,12 +121,35 @@ pub layer PortalApp(defaults: PortalConfig): http.App needs { std.sys.Fs, std.sy
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        let rid = req.route_id()
-        if rid == ROUTE_HEALTH {
-            return http.Response.text(200, "{\"status\":\"ok\",\"service\":\"ichor\"}")
-                .with_content_type("application/json")
-        }
+        with_security_headers(defaults.public_url, portal_response(defaults, req), true)
+    }
+}
 
+pub fn with_security_headers(public_url: str, move resp: http.Response, same_origin_frames: bool) -> http.Response {
+    let (frame, ancestors) = if same_origin_frames { ("SAMEORIGIN", "self") } else { ("DENY", "none") }
+    for (name, value) in [
+        ("X-Content-Type-Options", "nosniff"),
+        ("X-Frame-Options", frame),
+        ("Referrer-Policy", "strict-origin-when-cross-origin"),
+        ("Permissions-Policy", "camera=(), microphone=(), geolocation=()"),
+    ] {
+        if resp.header(name).is_none() { resp = resp.with_added_header(name, value) }
+    }
+    if resp.content_type.starts_with("text/html") && resp.header("Content-Security-Policy").is_none() {
+        resp = resp.with_added_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors '$ancestors'; base-uri 'self'")
+    }
+    if public_url.starts_with("https://") && resp.header("Strict-Transport-Security").is_none() {
+        resp = resp.with_added_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    }
+    resp
+}
+
+priv fn portal_response(defaults: PortalConfig, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, netffi.RawNet, netffi.Transport } {
+    let rid = req.route_id()
+    if rid == ROUTE_HEALTH {
+        http.Response.text(200, "{\"status\":\"ok\",\"service\":\"ichor\"}").with_content_type("application/json")
+    } else {
         let cfg = effective_portal_config(defaults)
         if cfg.settings_unavailable { return http.Response.text(503, "Cannot read portal settings.") }
         if (rid >= ROUTE_GIT_REFS && rid <= ROUTE_MCP) || rid == ROUTE_API_REPO_DELETE { return forge_protocol(cfg, req) }
@@ -162,6 +185,8 @@ pub layer PortalApp(defaults: PortalConfig): http.App needs { std.sys.Fs, std.sy
         if missing && http.unmatched_response(req) is .Some(response) && response.status == 405 { return response }
         let protected = !missing && rid != ROUTE_LIVE_STRIP && (rid < ROUTE_WEBHOOK_GH || rid > ROUTE_CACHE_BLOB_GET) && rid != ROUTE_API_ROUTE
         if protected && !user.authenticated && rid != ROUTE_REPO { return login_required(cfg, req) }
+        if rid == ROUTE_CI_CHECKS_REDIRECT { return redirect_see_other("/ci") }
+        if rid == ROUTE_CI_MAP_REDIRECT { return redirect_see_other("/ci/graph") }
         let denied = protected && !user.is_admin && !(req.method() is .Get) && !(req.method() is .Head) &&
             rid != ROUTE_REPO_CREATE && rid != ROUTE_REVIEW && rid != ROUTE_COMMENT && rid != ROUTE_RESOLVE &&
             rid != ROUTE_RUNNERS_SIM && rid != ROUTE_GITHUB_TEST_ROUTE && rid != ROUTE_THEME_POST

@@ -207,8 +207,12 @@ priv fn tool_result(id: str, text: str, failed: bool) -> str {
     rpc_result(id, "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"isError\":$failed}")
 }
 
-priv fn rpc(mut s: forge.ForgeStore, cfg: McpConfig, auth: str, req: std.json.Value) -> str
+priv fn rpc(mut s: forge.ForgeStore, cfg: McpConfig, auth: str, identity: Option<Caller>, req: std.json.Value) -> str
     needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
+    let .Some(who) = identity else {
+        let id = req.get("id") ?? .Null
+        return rpc_error(if id.is_number() || id.is_str() { id.encode() } else { "null" }, -32001, "Invalid credentials")
+    }
     let method = field_text(req, "method")
     if field_text(req, "jsonrpc") != "2.0" || method.is_empty() {
         return rpc_error("null", -32600, "Invalid Request")
@@ -223,14 +227,18 @@ priv fn rpc(mut s: forge.ForgeStore, cfg: McpConfig, auth: str, req: std.json.Va
     }
     if method == "ping" { return rpc_result(id, "{}") }
     if method != "tools/list" && method != "tools/call" { return rpc_error(id, -32601, "Method not found") }
-    let who = caller(mut s, auth, cfg.admin_token) ?? return rpc_error(id, -32001, "Invalid credentials")
-    let read_only = cfg.read_only_server || who.token.read_only || (!who.admin && who.token.id == 0)
+    let anonymous = !who.admin && who.token.id == 0
+    let read_only = cfg.read_only_server || who.token.read_only || anonymous
     if method == "tools/list" { return rpc_result(id, list_tools(read_only)) }
     let params = req.get("params") ?? return rpc_error(id, -32602, "Missing tool parameters")
     let name = field_text(params, "name")
     for tool in catalog() {
         if tool.name != name { continue }
-        if read_only && tool.write { return tool_result(id, "read-only token cannot invoke write tool", true) }
+        if read_only && tool.write {
+            if anonymous { return tool_result(id, "authentication required", true) }
+            if who.token.read_only { return tool_result(id, "read-only token cannot invoke write tool", true) }
+            return tool_result(id, "read-only server cannot invoke write tool", true)
+        }
         let args = params.get("arguments") ?? std.json.object().finish()
         if !args.is_object() { return rpc_error(id, -32602, "Expected an arguments object") }
         let response = invoke(mut s, cfg, auth, who, name, args)
@@ -242,22 +250,32 @@ priv fn rpc(mut s: forge.ForgeStore, cfg: McpConfig, auth: str, req: std.json.Va
 
 pub fn handle_mcp_request(mut fstore: forge.ForgeStore, cfg: McpConfig, auth_hdr: str, body_json: str) -> http.Response
     needs { std.sys.Fs, std.sys.Clock, netffi.RawNet } {
-    let req = std.json.Value.parse(body_json) ?? return json(200, rpc_error("null", -32700, "Parse error"))
+    let lookup = try caller(mut fstore, auth_hdr, cfg.admin_token)
+    let identity: Option<Caller> = match lookup {
+        .Ok(who) => .Some(who)
+        .Err(e) => {
+            if e.status != 401 { return e }
+            .None
+        }
+    }
+    let req = std.json.Value.parse(body_json) ?? {
+        if identity.is_some() { return json(200, rpc_error("null", -32700, "Parse error")) }
+        std.json.Value.Null
+    }
     let result = ""
-    if req.is_array() {
-        if req.len() == 0 { return json(200, rpc_error("null", -32600, "Invalid Request")) }
+    if req.is_array() && req.len() > 0 {
         let items: Vec<str> = []
         for i in 0..req.len() {
             let .Some(item) = req.at_view(i) else { continue }
-            let reply = rpc(mut fstore, cfg, auth_hdr, item)
+            let reply = rpc(mut fstore, cfg, auth_hdr, identity, item)
             if !reply.is_empty() { items.push(reply) }
         }
         if !items.is_empty() { result = "[${std.text.join(items, ",")}]" }
     } else {
-        result = rpc(mut fstore, cfg, auth_hdr, req)
+        result = rpc(mut fstore, cfg, auth_hdr, identity, req)
     }
     if result.is_empty() { return http.Response.empty(202) }
-    json(200, move result).with_header("Cache-Control", "no-store")
+    json(if identity.is_none() { 401 } else { 200 }, move result).with_header("Cache-Control", "no-store")
 }
 
 priv fn parked_diagnostics(repo: forge.Repo, name: str) -> http.Response needs { std.sys.Fs, netffi.RawNet } {

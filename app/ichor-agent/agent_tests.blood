@@ -1,0 +1,37 @@
+namespace ichor_agent
+
+test "Forge dispatch accepts only HTTP and HTTPS clone URLs" {
+    let job = ForgeDispatch {
+        runner_id: "runner", clone_url: "https://portal.test/repo", context: "check", script: "true",
+        commit_sha: "0123456789abcdef0123456789abcdef01234567", report_url: "https://portal.test/report", auth_token: "fixture",
+    }
+    assert valid_forge_job(job)
+    job.clone_url = "http://127.0.0.1/repo"
+    assert valid_forge_job(job)
+    for url in ["file:///tmp/repo", "/tmp/repo", "../repo", "ssh://portal.test/repo", "git@portal.test:repo", ""] {
+        job.clone_url = url.clone()
+        assert !valid_forge_job(job)
+    }
+}
+
+test "strict macOS Seatbelt runs the system Git shim and confines file access" {
+    if std.os.target() is .MacOs {
+        provide { std.sys.Host, netffi.RawNet } {
+            let d = std.r#test.TempDir.new()?
+            defer d.close_quiet()
+            let dir = job_directory(d.path()) ?? ""
+            assert !dir.is_empty()
+            let sentinel = d.join("sentinel")?
+            std.sys.write_text(sentinel, "outside")?
+            let script = "/usr/bin/git --version && ! /bin/cat '$sentinel' && ! /usr/bin/touch '$sentinel.write' && /usr/bin/touch '$dir/tmp/ok'"
+            let cmd = sandbox_command(.Strict, dir, dir, job_env(dir, "test"), script)
+            assert cmd.is_some()
+            if cmd is .Some(run) {
+                let result = std.sys.Process.run_status(run)?
+                assert result.status is .Code(0) && result.stdout.contains("git version ")
+                assert std.sys.Fs.exists("$dir/tmp/ok")? && !std.sys.Fs.exists("$sentinel.write")?
+                assert std.sys.Fs.read_text(sentinel)? == "outside"
+            }
+        }
+    }
+}

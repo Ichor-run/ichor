@@ -18,12 +18,16 @@ const ROUTE_API_CI_CHECKS: u32 = 100
 const ROUTE_API_CI_OBSERVE: u32 = 101
 const ROUTE_API_CI_CANARY: u32 = 102
 const ROUTE_API_CI_STATS: u32 = 103
+priv const ROUTE_CI_CHECKS_REDIRECT: u32 = 140
+priv const ROUTE_CI_MAP_REDIRECT: u32 = 141
 
 priv fn register_ci_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/ci", ROUTE_CI)?
     b.add(.Get, "/ci/reviewer", ROUTE_CI_REVIEWER)?
     b.add(.Get, "/ci/flakes", ROUTE_CI_FLAKES)?
     b.add(.Get, "/ci/graph", ROUTE_CI_GRAPH)?
+    b.add(.Get, "/ci/map", ROUTE_CI_MAP_REDIRECT)?
+    b.add(.Get, "/ci/checks", ROUTE_CI_CHECKS_REDIRECT)?
     b.add(.Post, "/ci/checks", ROUTE_CI_ADD)?
     b.add(.Post, "/ci/proposals", ROUTE_CI_PROPOSE)?
     b.add(.Post, "/ci/proposals/{id}/approve", ROUTE_CI_APPROVE)?

@@ -2,6 +2,18 @@ namespace ichor
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, netffi.RawNet, netffi.TransportLive, netffi.Rs256Live } {
+        let args = std.os.args()
+        if !args.is_empty() {
+            let message = match args[0] {
+                "--help" | "-h" => "Usage: ichor [--help|-h] [--version|-v]\nEnvironment: PORT (8080), ICHOR_DB (./ichor.db), ICHOR_PUBLIC_URL, ICHOR_ADMIN_TOKEN\n"
+                "--version" | "-v" => "ichor 0.1.0 (blood v0.0.19)\n"
+                _ => ""
+            }
+            if !message.is_empty() {
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str(message).view_of())
+                return 0
+            }
+        }
         let port = std.num.parse_u64(env_or("PORT", "8080")) ?? 8080
         let db_path = env_or("ICHOR_DB", "./ichor.db")
         let cache_dir = env_or("ICHOR_CACHE_DIR", "./ichor-cache")

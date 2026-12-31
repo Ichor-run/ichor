@@ -250,7 +250,7 @@ priv fn local_endpoint(url: str) -> bool {
 
 priv fn valid_forge_job(job: ForgeDispatch) -> bool {
     if job.runner_id.is_empty() || sanitize_id(job.runner_id) != job.runner_id || job.context.trim().is_empty() ||
-        job.clone_url.is_empty() || job.clone_url.starts_with("-") || job.clone_url.contains("\x00") ||
+        (!job.clone_url.starts_with("http://") && !job.clone_url.starts_with("https://")) || job.clone_url.contains("\x00") ||
         (!job.report_url.starts_with("https://") && !job.report_url.starts_with("http://")) ||
         job.auth_token.is_empty() || job.auth_token.contains("\n") || job.auth_token.contains("\r") || job.auth_token.contains("\x00") ||
         (job.commands.is_empty() && job.script.trim().is_empty()) || (job.commit_sha.len() != 40 && job.commit_sha.len() != 64) { return false }
@@ -369,23 +369,27 @@ priv fn job_env(dir: str, runner_id: str) -> Vec<str> {
 
 priv fn sandbox_command(policy: SandboxPolicy, dir: str, cwd: str, env: Vec<str>, script: str, jit: str = "")
     -> Option<std.sys.Command> needs { std.sys.Fs } {
+    let vars = env.clone()
     let cmd = std.sys.Command {
-        program: "/bin/sh", cwd: cwd.clone(), env: .Some(env.clone()), stdout: .Capture, stderr: .MergeStdout,
+        program: "/bin/sh", cwd: cwd.clone(), stdout: .Capture, stderr: .MergeStdout,
         args: [], timeout_ns: 5_400_000_000_000,
     }
     if policy is .Strict {
         match std.os.target() {
             .MacOs => {
+                vars.push("GIT_CONFIG_NOSYSTEM=1")
                 let profile = "$dir/job.sb"
                 let access = if jit.is_empty() { "" } else { "(allow network-outbound) (allow mach-lookup)" }
                 let rules = """
 (version 1)
 (deny default)
 (allow process-fork process-exec sysctl-read)
-(allow file-read* (literal "/") (literal "/private/var/select/sh")
+(allow file-read-metadata (literal "/var") (literal "/Library") (literal "/Library/Developer")
+    (literal "/Applications") (literal "/Applications/Xcode.app") (literal "/Applications/Xcode.app/Contents"))
+(allow file-read* (literal "/") (subpath "/private/var/select")
     (subpath "/System/Library") (subpath "/usr/bin") (subpath "/usr/lib") (subpath "/usr/share")
-    (subpath "/bin") (subpath "/sbin") (subpath "/usr/sbin") (subpath "/Library/Developer")
-    (subpath "/Applications/Xcode.app") (subpath "/private/etc/ssl") (literal "/dev/random") (literal "/dev/urandom"))
+    (subpath "/bin") (subpath "/sbin") (subpath "/usr/sbin") (subpath "/Library/Developer/CommandLineTools")
+    (subpath "/Applications/Xcode.app/Contents/Developer") (subpath "/private/etc/ssl") (literal "/dev/random") (literal "/dev/urandom"))
 (allow file-read* file-write* (subpath ${std.json.encode(dir)}) (literal "/dev/null"))
 $access
 """
@@ -439,6 +443,7 @@ exec chroot "$root" /usr/bin/setpriv --bounding-set=-all --no-new-privs /bin/sh 
             _ => return .None
         }
     }
+    cmd.env = .Some(vars)
     cmd.args.append_cloned(["-ec", script.clone()])
     if !jit.is_empty() { cmd.args.append_cloned(["runner", jit.clone()]) }
     .Some(cmd)
@@ -475,7 +480,7 @@ priv fn execute_forge_job(cfg: AgentConfig, job: ForgeDispatch) -> ForgeReport
     let script = if job.commands.is_empty() { job.script.clone() } else { std.text.join(job.commands, "\n") }
     let env = job_env(dir, job.runner_id)
     let fetch_env = env.clone()
-    fetch_env.append_cloned(["GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_ALLOW_PROTOCOL=http:https:file"])
+    fetch_env.append_cloned(["GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_ALLOW_PROTOCOL=http:https"])
     if job.clone_url.starts_with("${cfg.portal_url}/") {
         fetch_env.append_cloned(["GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.extraHeader",
             "GIT_CONFIG_VALUE_0=Authorization: Bearer ${job.auth_token}"])
@@ -499,7 +504,7 @@ priv fn execute_forge_job(cfg: AgentConfig, job: ForgeDispatch) -> ForgeReport
     for entry in job.extra_env_vars {
         if entry.starts_with("ICHOR_JOB_") { env.push(entry.clone()) }
     }
-    let local = job.clone_url.starts_with("/") || job.clone_url.starts_with("${cfg.portal_url}/")
+    let local = job.clone_url.starts_with("${cfg.portal_url}/")
     let policy = sandbox_policy(job, cfg.host_opt_in_repo, local && !cfg.dispatch_token.is_empty())
     let .Some(run) = sandbox_command(policy, dir, cwd, env, script) else {
         result.log.push("Strict isolation unavailable. No job commands executed.")
@@ -717,11 +722,41 @@ tree=$(git write-tree)
 printf 'tree %s\nauthor User <user@example.test> 1700000000 +0000\ncommitter User <user@example.test> 1700000000 +0000\n\nseed\n' "$tree" | git hash-object -w -t commit --stdin"#], ["HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1"], tree, [])?
         assert init.exit_code == 0
         let tip = std.text.from_utf8(init.stdout)?.trim()
+        assert netffi.exec_pipe(["git", "update-ref", "HEAD", tip.clone()], [], tree, [])?.exit_code == 0
+        let server = std.sys.spawn_stdin(std.sys.Command {
+            program: "/usr/bin/env", cwd: tree.clone(), stdout: .Capture, stderr: .Inherit, timeout_ns: 60_000_000_000,
+            args: ["python3", "-c", """
+import os, subprocess
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class Git(BaseHTTPRequestHandler):
+    def do_GET(self):
+        path, _, query = self.path.partition('?')
+        if path not in ('/source.git/info/refs', '/source.git/git-upload-pack'):
+            return self.send_error(404)
+        size = self.headers.get('Content-Length', '0')
+        env = dict(os.environ, GIT_PROJECT_ROOT=os.getcwd(), GIT_HTTP_EXPORT_ALL='1',
+                   PATH_INFO=path.replace('/source.git/', '/.git/'),
+                   REQUEST_METHOD=self.command, QUERY_STRING=query, CONTENT_LENGTH=size,
+                   CONTENT_TYPE=self.headers.get('Content-Type', ''))
+        reply = subprocess.check_output(['git', 'http-backend'], env=env, input=self.rfile.read(int(size)))
+        self.send_response_only(200)
+        self.flush_headers()
+        self.wfile.write(reply)
+    do_POST = do_GET
+server = HTTPServer(('127.0.0.1', 0), Git)
+print(server.server_port, flush=True)
+server.serve_forever()
+"""],
+        })?
+        defer server.abort()
+        let port = std.bytes.Bytes.new()
+        assert server.read_within(mut port, 5_000_000_000)? > 0
+        let url = "http://127.0.0.1:${port.to_str()?.trim()}/source.git"
         let cfg = AgentConfig {
             portal_url: "http://127.0.0.1", node_id: "node", node_name: "worker", node_os: "linux", node_arch: "x64",
             endpoint: "", listen_port: 0, max_slots: 1, mem_total_gb: 1, runner_dir: "", work_dir: d.path().clone(), dispatch_token: "",
         }
-        let payload = "{\"runner_id\":\"runner\",\"clone_url\":${std.json.encode(tree)},\"commit_sha\":\"$tip\",\"report_url\":\"http://127.0.0.1/report\",\"auth_token\":\"fixture\",\"context\":\"unit\",\"script\":\"test -f obsolete && test -f file\"}"
+        let payload = "{\"runner_id\":\"runner\",\"clone_url\":\"$url\",\"commit_sha\":\"$tip\",\"report_url\":\"http://127.0.0.1/report\",\"auth_token\":\"fixture\",\"context\":\"unit\",\"script\":\"test -f obsolete && test -f file\"}"
         let legacy = std.json.decode<ForgeDispatch>(payload)?
         assert valid_forge_job(legacy) && execute_forge_job(cfg, legacy).state == "success"
         let sentinel = d.join(".ssh/ichor_sandbox_probe")?

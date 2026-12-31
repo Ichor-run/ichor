@@ -44,7 +44,7 @@ test "portal router compiles cleanly with all public endpoints" {
     let b = http.RouterBuilder.new()
     register_routes(mut b)?
     let r = b.compile()?
-    assert r.len() == 139
+    assert r.len() == 141
 }
 
 test "form parsing and url decoding handle special chars" {
@@ -1086,6 +1086,54 @@ test "portal import and mirror sync hydrate Git LFS objects into configured stor
     }
 }
 
+test "portal security headers cover authenticated pages, login, redirects and health" {
+    let raw = http.Response.text(200, "raw").with_content_type("text/html")
+        .with_header("content-security-policy", "sandbox").with_header("x-frame-options", "DENY")
+    let secured = with_security_headers("https://example.org", move raw, true)
+    assert secured.header("Content-Security-Policy") == .Some("sandbox")
+    assert secured.header("X-Frame-Options") == .Some("DENY")
+    assert !secured.headers.contains("default-src") && !secured.headers.contains("SAMEORIGIN")
+    provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let cfg = sso_config(dir.path())
+        cfg.admin_token = "test-operator"
+        let store = core.Store.open_and_migrate(cfg.db_path)?
+        defer store.close()
+        let fs = forge.ForgeStore.open_and_migrate(cfg.db_path)?
+        defer fs.close()
+        store.seed_defaults(10)?
+        provide { PortalApp(cfg.clone()) } {
+            for route in ["/", "/login", "/healthz", "/ci"] {
+                let req = http.TestReq.get(route)
+                if route == "/" || route == "/ci" { req = req.bearer("test-operator") }
+                let res = http.call_req(req)
+                assert res.status == 200
+                assert res.headers_all("X-Content-Type-Options") == ["nosniff"]
+                assert res.headers_all("X-Frame-Options") == ["SAMEORIGIN"]
+                assert res.headers_all("Referrer-Policy") == ["strict-origin-when-cross-origin"]
+                assert res.headers_all("Permissions-Policy") == ["camera=(), microphone=(), geolocation=()"]
+                assert res.headers_all("Strict-Transport-Security") == ["max-age=31536000; includeSubDomains"]
+                if route == "/healthz" {
+                    assert !res.has_header("Content-Security-Policy")
+                } else {
+                    assert res.headers_all("Content-Security-Policy") == ["default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; frame-ancestors 'self'; base-uri 'self'"]
+                }
+            }
+            let redirect = http.call_req(http.TestReq.get("/ci"))
+            assert redirect.status == 302 && redirect.header("X-Frame-Options") == .Some("SAMEORIGIN")
+        }
+        cfg.public_url = "http://127.0.0.1:8080"
+        cfg.oidc_client_id = ""
+        provide { PortalApp(cfg) } {
+            assert !http.call_req(http.TestReq.get("/login")).has_header("Strict-Transport-Security")
+            for route in ["/ci/checks", "/ci/map"] {
+                assert http.call(.Get, route).status == 401
+            }
+        }
+    }
+}
+
 test "CI portal keeps members read only and applies reviewed policy changes" {
     provide { std.sys.Host, netffi.RawNet, FakePortalTransport, FakePortalRs256 } {
         let dir = std.r#test.TempDir.new()?
@@ -1102,6 +1150,12 @@ test "CI portal keeps members read only and applies reviewed policy changes" {
         let admin = "Authorization: Bearer test-operator"
         let member = "Cookie: ichor_session=${test_signed("viewer||0|${now + 600}")}"
         provide { PortalApp(cfg.clone()) } {
+            for (target, dest) in [("/ci/checks", "/ci"), ("/ci/map", "/ci/graph")] {
+                let anon = http.call(.Get, target)
+                assert anon.status == 302 && anon.header("Location") == .Some("/auth/login?next=${providers.url_encode(target)}")
+                let redirect = http.call(.Get, target, member)
+                assert redirect.status == 303 && redirect.header("Location") == .Some(dest.clone())
+            }
             for target in ["/ci", "/ci/reviewer", "/ci/flakes", "/ci/graph"] {
                 assert http.call(.Get, target).status == 302
                 assert http.call(.Get, target, admin).status == 200
