@@ -34,7 +34,7 @@ final class PortalWebView: WKWebView {
 
 /// The signed-in view of the local portal.
 @MainActor
-final class Portal: NSObject, WKNavigationDelegate {
+final class Portal: NSObject, WKNavigationDelegate, WKUIDelegate {
     let web = PortalWebView(frame: .zero, configuration: WKWebViewConfiguration())
     private let node: NodeSupervisor
     private var pending: String?
@@ -43,6 +43,7 @@ final class Portal: NSObject, WKNavigationDelegate {
         self.node = node
         super.init()
         web.navigationDelegate = self
+        web.uiDelegate = self
         web.allowsBackForwardNavigationGestures = true
         web.onFolder = { [weak self] in self?.go("/onboarding?import=\(encoded($0.path))") }
     }
@@ -93,6 +94,12 @@ final class Portal: NSObject, WKNavigationDelegate {
             NSWorkspace.shared.open(url)
         }
         return .cancel
+    }
+
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if let url = action.request.url, ["http", "https", "mailto"].contains(url.scheme) { NSWorkspace.shared.open(url) }
+        return nil
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { nodeReady() }
